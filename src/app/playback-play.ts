@@ -51,6 +51,7 @@ import { errorMessage, safeErrorMessage } from "./controller-support.ts";
 import { holdPlaybackSessionSave } from "./playback-session.ts";
 import type { PlaybackContext } from "./playback.ts";
 import { beginQueueSetup } from "./queue-setup.ts";
+import { isUpdateRequired } from "../platform/min-version.ts";
 import type { QueueContinuation } from "./queue-continuation.ts";
 
 /** A Play that is not audible by then is not timed. */
@@ -112,6 +113,7 @@ export function createPlayRequests(context: PlaybackContext) {
       shuffleReady,
       mayStart: (): boolean =>
         intent === session.playIntent &&
+        !isUpdateRequired() &&
         (pauses === session.pauseCount ||
           session.playPressedAt === session.pauseCount),
     };
@@ -126,8 +128,12 @@ export function createPlayRequests(context: PlaybackContext) {
     request: ReturnType<typeof beginPlayRequest>,
     shouldStart = true,
   ): Promise<void> => {
-    if (request.mayStart() && shouldStart) await instance.play();
-    else if (request.current()) instance.pause();
+    if (request.mayStart() && shouldStart) {
+      await instance.play();
+      // A policy can arrive while MusicKit's asynchronous play call is still
+      // settling; pause again after it resolves so it cannot win that race.
+      if (isUpdateRequired()) instance.pause();
+    } else if (request.current()) instance.pause();
   };
 
   return { beginPlayRequest, startAudio, reportPlayFailure };

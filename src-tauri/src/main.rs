@@ -14,6 +14,7 @@ mod commands;
 mod hosted_token;
 mod library_cache;
 mod logging;
+mod min_version;
 mod mini_player;
 mod music_diagnostic;
 mod pins;
@@ -100,14 +101,15 @@ fn main() {
         .manage(library_cache::LibraryCacheState::default())
         .manage(window_state::WindowStateCache::default())
         .manage(hosted_token::HostedTokenState::default())
+        .manage(min_version::MinVersionState::default())
         .setup(|app| {
             // Read before the webview exists: its first log lines must
             // already follow Debug Mode.
             let appearance = settings::load_startup_appearance(app.handle());
             settings::set_debug_mode(appearance.debug_mode);
-            // Starts the hosted MusicKit token download before the window
-            // exists, so it overlaps webview and MusicKit loading. Command calls
-            // wait on it. Debug builds do no network in this call.
+            // Checks the signed minimum version before fetching the hosted
+            // MusicKit token. This overlaps webview loading; command calls wait
+            // on it. Debug builds retain the .env token and make no network call.
             tauri::async_runtime::spawn(hosted_token::prefetch(app.handle().clone()));
             // Rewrites the Run entry when the exe path has changed since it was written.
             if appearance.launch_at_startup {
@@ -236,6 +238,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::get_developer_token,
+            min_version::min_version_status,
             commands::get_beta_updater_target,
             commands::open_support_page,
             commands::open_about_link,

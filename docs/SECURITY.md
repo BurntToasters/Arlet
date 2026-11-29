@@ -211,9 +211,10 @@ any disk or OS call:
   `clear_windows_media_session`, `quit_ready`, `quit_app`, `restart_app`.
   Each command returns fixed data or acts on fixed paths.
   `get_developer_token` returns the verified hosted token and, in a release
-  build, downloads only the fixed hosted-token URL. No unauthenticated plain
-  text minimum-version file participates in token access; update installs use
-  Tauri's signed updater metadata and artifacts.
+  build, downloads only the fixed hosted-token URL. The release mandatory-
+  update check separately fetches the adjacent `min-version.json`; it enforces
+  only a policy whose exact domain-separated payload verifies against the
+  updater public key pinned in `tauri.conf.json`.
 
 Native events are not commands. Suspend and default-output-change pauses
 (`src-tauri/src/system_events.rs`) are triggered by Windows, not by the page,
@@ -230,9 +231,13 @@ clean.
 
 Windows Authenticode (Azure Artifact Signing), Tauri updater signatures, and
 GPG detached signatures are three independent mechanisms; one is never
-accepted as proof of another. The hosted MusicKit token reuses the Tauri
-updater key, but its signature covers a separate prefixed payload, so neither
-kind verifies as the other. See `docs/RELEASE.md`.
+accepted as proof of another. The hosted MusicKit token and minimum-version
+policy both use the Tauri updater key, but sign different domain-separated
+payloads; neither signature verifies as the other. The Apple Media Services
+`.p8` key signs MusicKit JWTs only. Rotating it requires publishing a new
+hosted token, while rotating the Tauri key changes the pinned updater trust
+root and affects artifact, token-envelope, and policy verification. See
+`docs/RELEASE.md` for the release and recovery procedure.
 
 ## Reporting
 

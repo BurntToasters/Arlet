@@ -53,6 +53,12 @@ import type {
 } from "../domain/music.ts";
 import type { DiagnosticsStore } from "../diagnostics/store.ts";
 import type { GateEnvironment } from "../phase0/gate-session.ts";
+import {
+  checkMinimumVersion,
+  isUpdateRequired,
+  startMinimumVersionChecks,
+  subscribeUpdateRequirement,
+} from "../platform/min-version.ts";
 import { openAppleMusicLink, openSubscribeLink } from "../platform/support.ts";
 import { createUpdaterService, type UpdaterService } from "../updater.ts";
 import {
@@ -380,6 +386,15 @@ export function createAppController(
     ...context,
     requireMusic: requirePlayableMusic,
   });
+  let stopMinimumVersionChecks: (() => void) | undefined;
+  const stopRequiredUpdatePause = subscribeUpdateRequirement(() => {
+    if (!isUpdateRequired()) return;
+    // The requirement can arrive while a queue is already playing or still
+    // being prepared. pause() also invalidates any pending start request.
+    void playback.pause().catch((error: unknown) => {
+      log(`Required-update pause failed: ${safeErrorMessage(error)}`);
+    });
+  });
   // Unattended playback cap: playing with no activity for hours is paused.
   const idle = createIdleGuard(() => {
     if (getState().playback.status !== "playing") return;
@@ -542,6 +557,8 @@ export function createAppController(
 
   const controller: AppController = {
     initialize: async (): Promise<void> => {
+      stopMinimumVersionChecks?.();
+      stopMinimumVersionChecks = startMinimumVersionChecks(invokeFn);
       await musicKit.initialize();
     },
 
@@ -813,6 +830,12 @@ export function createAppController(
     },
 
     async togglePlayback(): Promise<void> {
+      // Do not let a restored handoff queue start before playback's own gate
+      // can see the request.
+      if (isUpdateRequired()) {
+        await playback.pause();
+        return;
+      }
       // A second press while the restored queue starts means pause.
       if (playbackSession.isResuming()) return playback.pause();
       if (await playbackSession.resumePendingRestore()) return;
@@ -820,6 +843,10 @@ export function createAppController(
     },
 
     async play(): Promise<void> {
+      if (isUpdateRequired()) {
+        await playback.pause();
+        return;
+      }
       if (await playbackSession.resumePendingRestore()) return;
       return playback.play();
     },
@@ -917,7 +944,7 @@ export function createAppController(
     },
 
     checkForUpdates(): Promise<void> {
-      return updater.checkNow();
+      return checkMinimumVersion(invokeFn).then(() => updater.checkNow());
     },
 
     dismissUpdate(): void {
@@ -958,6 +985,9 @@ export function createAppController(
 
     dispose(): void {
       idle.dispose();
+      stopMinimumVersionChecks?.();
+      stopMinimumVersionChecks = undefined;
+      stopRequiredUpdatePause();
       musicKit.stopOnlineReloadListener();
       playbackSession.stop();
       stopPauseListener();

@@ -93,7 +93,95 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
    to a build that downloads the hosted token and open Library. Republish the
    hosted token before it expires (see Recurring duties).
 
-6. **GitHub CLI.** `gh auth login` with rights to create/edit releases in
+6. **Signed minimum-version policy.** Release builds fetch
+   `https://music-api.arlet.rosiecdn.win/musickit/min-version.json`, beside the
+   hosted MusicKit token. It is signed with the Tauri updater key and verified
+   against the public key in `src-tauri/tauri.conf.json`. Generate a candidate
+   with the existing `.env` key, then verify it locally. The example writes
+   under the ignored `release/` directory; create that directory first if it
+   is absent (`New-Item -ItemType Directory -Force release` in PowerShell):
+
+   ```text
+   npm run min-version:sign -- --stable 0.0.0 --beta 0.5.0-beta.2 --output release/min-version.json
+   npm run min-version:validate -- release/min-version.json
+   ```
+
+   `stable` must be a stable semver; `beta` may be stable or `-beta.N` semver.
+   `0.0.0` disables enforcement for that installed-version family. A stable
+   installation uses the stable floor and a beta installation uses the beta
+   floor, regardless of its selected updater channel. `issuedAt` is the
+   signed Unix-seconds revision. Clients accept only a newer verified policy,
+   and keep their last verified copy through outages. To lower a floor after
+   clients have seen a policy, publish a newly signed policy with a strictly
+   greater `issuedAt`; restoring the older file is ignored by those clients.
+   This file can affect only installations that already implement signed-policy
+   support. An older installation cannot be forced by this file alone. Beta1's
+   legacy unsigned mandatory-update behavior is separate and does not consume
+   this signed policy.
+
+   **Publish the successor before raising its floor.** From the checkout for
+   the successor release, run `npm run release:verify:published`. It verifies
+   the public channel manifests and the referenced signed installers. Confirm
+   that the release family affected by the floor has a downloadable successor
+   at or above that floor, then sign the policy. Do not point a floor at a draft
+   or a release that is not yet served by the affected clients' channel.
+
+   Upload the verified candidate to the Spaces origin and invalidate only its
+   CDN path. Configure AWS CLI once with a bucket-scoped Spaces key using
+   `aws configure --profile arlet-spaces` (enter the key and secret from
+   `.env`, and the configured Spaces region). `doctl` must be authenticated
+   with the CDN-scoped token as described in step 5. On the release VM, set
+   these PowerShell values from `.env`:
+
+   ```powershell
+   $bucket = "<ARLET_TOKEN_SPACES_BUCKET>"
+   $region = "<ARLET_TOKEN_SPACES_REGION>"
+   $cdnId = "<ARLET_TOKEN_CDN_ID>"
+   ```
+
+   Confirm the CDN origin with `doctl compute cdn get $cdnId --output json`,
+   then upload and read back the origin object:
+
+   ```powershell
+   aws s3 cp release/min-version.json "s3://$bucket/musickit/min-version.json" --profile arlet-spaces --endpoint-url "https://$region.digitaloceanspaces.com" --region $region --acl public-read --content-type application/json
+   aws s3 cp "s3://$bucket/musickit/min-version.json" release/min-version-origin.json --profile arlet-spaces --endpoint-url "https://$region.digitaloceanspaces.com" --region $region
+   if ((Get-FileHash release/min-version.json).Hash -ne (Get-FileHash release/min-version-origin.json).Hash) { throw "Spaces origin does not match the signed candidate" }
+   doctl compute cdn flush $cdnId --files "musickit/min-version.json"
+   Invoke-WebRequest "https://music-api.arlet.rosiecdn.win/musickit/min-version.json" -OutFile release/min-version-live.json
+   npm run min-version:validate -- release/min-version-live.json
+   if ((Get-FileHash release/min-version.json).Hash -ne (Get-FileHash release/min-version-live.json).Hash) { throw "CDN does not serve the signed candidate" }
+   ```
+
+   Both validation commands cryptographically check the exact policy payload
+   against the pinned updater public key. Do not consider publication complete
+   until the origin and public CDN copy match the candidate. The AWS CLI upload
+   uses the S3-compatible Spaces endpoint; `doctl` handles the CDN flush.
+   DigitalOcean documents the [Spaces upload flow](https://docs.digitalocean.com/products/spaces/how-to/add-and-remove-files/)
+   and [single-file CDN flush](https://docs.digitalocean.com/products/spaces/how-to/manage-cdn-cache/).
+
+   **Rollback:** keep the last live JSON file as a reference. Set the floors
+   to a known-good release (or `0.0.0` to disable that family), then sign a
+   newer revision and repeat the same verify, upload, flush, and public-download
+   checks:
+
+   ```powershell
+   $lastLive = Get-Content release/min-version-live.json -Raw | ConvertFrom-Json
+   $rollbackIssuedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+   if ($rollbackIssuedAt -le $lastLive.issuedAt) { $rollbackIssuedAt = $lastLive.issuedAt + 1 }
+   $rollbackStable = "0.0.0"
+   $rollbackBeta = "0.0.0"
+   npm run min-version:sign -- --stable $rollbackStable --beta $rollbackBeta --issued-at $rollbackIssuedAt --output release/min-version.json
+   npm run min-version:validate -- release/min-version.json
+   ```
+
+   The live timestamp must increase; clients ignore restored older policies.
+   A Media Services `.p8` key only mints Apple Music JWTs; it does not sign this
+   policy. Rotating that key requires publishing a fresh hosted token. The
+   Tauri updater key signs updater artifacts, hosted-token envelopes, and
+   minimum-version policies; changing it changes the app's pinned trust root
+   and is a separate updater migration, not a MusicKit-key rotation.
+
+7. **GitHub CLI.** `gh auth login` with rights to create/edit releases in
    `BurntToasters/Arlet`. `GH_REPO_OWNER`/`GH_REPO_NAME` retargeting is
    available only for beta/local recovery; stable runs require the canonical
    repository.
@@ -278,9 +366,11 @@ written down here.
   Arlet relies on" check lists anything Apple removed.
 - **Keep the updater key backed up.** If `TAURI_SIGNING_PRIVATE_KEY` is lost,
   existing installs can never auto-update again. The same key signs the hosted
-  MusicKit token, so losing it also ends Apple Music access for every install
-  within the token lifetime (180 days). Confirm the offline backup whenever the
-  release VM is rebuilt.
+  MusicKit token and minimum-version policy, so losing it also prevents token
+  renewal and policy changes. Existing cached MusicKit tokens remain usable
+  only until expiry (180 days maximum). Confirm the offline backup whenever the
+  release VM is rebuilt. Rotating the Apple Media Services `.p8` key only
+  changes the JWT minting key; it does not rotate the Tauri updater trust root.
 - **Recovering a bad hosted token.** Follow the recovery steps in step 5 above.
   Do not rely on republishing an older file.
 
