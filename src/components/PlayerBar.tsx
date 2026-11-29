@@ -191,6 +191,9 @@ export function PlayerBar(): JSX.Element {
         data-context-album={current?.albumTitle}
         data-context-resource-type={current?.resourceType}
         data-context-catalog-id={current?.catalogId}
+        data-context-explicit={
+          current?.explicit === undefined ? undefined : String(current.explicit)
+        }
         data-context-catalog-url={current?.catalogUrl}
         data-context-album-ref={refs.album}
         data-context-artist-refs={refs.artists}

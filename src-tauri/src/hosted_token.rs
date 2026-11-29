@@ -44,10 +44,9 @@ const FILE_VERSION: u64 = 1;
 /// The hosted file is under 1 KB; anything past this cap is refused unread.
 const MAX_FILE_BYTES: usize = 16 * 1024;
 /// Total budget for one download, body included.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_FILE_NAME: &str = "musickit-token.json";
-const USER_AGENT: &str = concat!("Arlet/", env!("CARGO_PKG_VERSION"));
-
+pub(crate) const USER_AGENT: &str = concat!("Arlet/", env!("CARGO_PKG_VERSION"));
 /// E2E-only overrides. Ordinary builds never read these variables.
 #[cfg(feature = "e2e")]
 const E2E_TOKEN_URL_ENV: &str = "ARLET_E2E_TOKEN_URL";
@@ -172,7 +171,7 @@ impl ServeError {
 /// Why a source is unusable or a download could not finish. Values are only
 /// compared in tests, so no field-level detail is carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SourceError {
+pub(crate) enum SourceError {
     InsecureUrl,
     PublicKey,
     CacheDir,
@@ -262,7 +261,7 @@ fn settings_for_app(app: &AppHandle) -> Result<Settings, SourceError> {
     })
 }
 
-fn validate_url(url: &str, allow_loopback_http: bool) -> Result<(), SourceError> {
+pub(crate) fn validate_url(url: &str, allow_loopback_http: bool) -> Result<(), SourceError> {
     let parsed = url::Url::parse(url).map_err(|_| SourceError::InsecureUrl)?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(SourceError::InsecureUrl);
@@ -393,7 +392,7 @@ fn write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// reqwest is built without a bundled crypto provider, as tauri-plugin-updater
 /// does, so ring becomes the process default before the first client exists.
-fn ensure_tls_provider() {
+pub(crate) fn ensure_tls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }

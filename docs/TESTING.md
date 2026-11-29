@@ -115,7 +115,10 @@ marker, removes it only after the E2E app exits, and never kills another
 attempts cleanup. A hard kill can leave only that run's marked temp profile;
 it cannot move or alter the real Arlet profile.
 
-The account-session scenario separately rejects `library_cache_clear`,
+The account-session scenario verifies that an expired session keeps local data
+until reauthorization, then checks that both expired-session and healthy
+**Sign in again** popups clear pins and the saved queue before the selected
+account is loaded. It separately rejects `library_cache_clear`,
 `delete_pins`, and `delete_playback_session`, reloads the app, and verifies the
 previous library, pins, and queue remain hidden behind the durable account
 fence. In the marked test data directory, `e2e-account-clear-fault.json` holds
@@ -643,8 +646,9 @@ closing the window quits.
   positive.
 - Expiry verification hammers Apple: more than one probe per cooldown, or
   `/v1/me` requests keep going out while expired.
-- An expired sign-in deletes the library cache, pins, saved queue, or
-  recents.
+- Expiry itself deletes the library cache, pins, saved queue, or recents.
+- A successful Sign in again reuses old pins or the parked queue, whether the
+  popup starts from an expired or a healthy session.
 - "Sign in again" reuses the stale token and never opens the sign-in window.
   Or the `authorizationStatusDidChange` caused by its own `unauthorize()` is
   treated as a revocation.
@@ -1955,6 +1959,27 @@ Failure modes 11, 12, and 17 are checked by reading the code and by the
 existing Home, curator, label, and activity checks staying green. They have no
 new check. Failure mode 18 is guarded by the polish scenario waiting for the
 theme transition before its dark screenshots.
+
+## Explicit content
+
+The `explicit-content` scenario in `scripts/e2e-explicit-content.js` covers the
+retired Allow setting and Arlet's local Clean queue filter. Run it with
+`node scripts/e2e-app.js --scenarios explicit-content` after a matching
+E2E-feature build is available.
+
+The scenario writes the legacy `explicitContent: "allow"` and
+`explicitFix: true` values through the native settings command, reloads the
+app, and verifies they normalize to Auto with no Allow option or consent
+control. It also checks that Clean filters explicit or unverified entries
+from an already-playing queue, preserves tracks rated clean, and never
+substitutes a different recording. The fixture trace confirms these paths never change
+MusicKit's account policy. In Auto, a `CONTENT_RESTRICTED` failure is described
+as a MusicKit restriction without guessing which account control caused it.
+
+The legacy override helper remains unimported by production code. The scenario
+checks rendered options, persisted legacy settings, queue transitions, and the
+absence of account-policy writes; it does not claim that a fixture proves
+Apple's protected playback behavior.
 
 ## Release-only evidence
 

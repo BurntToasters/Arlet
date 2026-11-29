@@ -32,6 +32,8 @@ export type UpdateChannel = "auto" | "stable" | "beta";
 export type AudioQuality = "high" | "standard" | "automatic";
 /** Apple Music subscription as far as MusicKit has reported it. */
 export type SubscriptionStatus = "unknown" | "active" | "none";
+/** Auto leaves playback to Apple Music; Clean filters explicit queue entries. */
+export type ExplicitContentPreference = "auto" | "clean";
 
 export type UpdateStatus =
   | "idle"
@@ -61,6 +63,7 @@ export interface AppSettings {
   launchAtStartup: boolean;
   /** Write the app log to disk (`arlet.log`). Off by default. */
   debugMode: boolean;
+  explicitContent: ExplicitContentPreference;
   /** Reserved for forward-compatible settings owned by other versions. */
   [key: string]: unknown;
 }

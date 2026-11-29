@@ -34,6 +34,7 @@ import {
   setUpdateState,
   subscribePlaybackPosition,
   type AudioQuality,
+  type ExplicitContentPreference,
   type LibraryEntity,
   type LibrarySection,
   type ThemePreference,
@@ -290,6 +291,8 @@ export interface AppController {
   setAutoplay(enabled: boolean): Promise<void>;
   /** Writes the MusicKit bitrate for the quality; saves only on success. */
   setAudioQuality(quality: AudioQuality): Promise<void>;
+  /** Saves Auto or the app-side Clean queue filter. */
+  setExplicitContent(preference: ExplicitContentPreference): Promise<void>;
   /** Opens Apple's subscribe page; throws when MusicKit has no link. */
   openSubscribe(): Promise<void>;
   /**
@@ -538,7 +541,9 @@ export function createAppController(
   });
 
   const controller: AppController = {
-    initialize: musicKit.initialize,
+    initialize: async (): Promise<void> => {
+      await musicKit.initialize();
+    },
 
     loadSettings: preferences.loadSettings,
 
@@ -866,6 +871,8 @@ export function createAppController(
     setAutoplay: preferences.setAutoplay,
 
     setAudioQuality: preferences.setAudioQuality,
+
+    setExplicitContent: preferences.setExplicitContent,
 
     async openSubscribe(): Promise<void> {
       const url = requireMusic().subscribeURL;

@@ -53,12 +53,17 @@ import { runAuditRegressions } from "./e2e-audit-regressions.js";
 import { runDeepRegressions } from "./e2e-deep-regressions.js";
 import { runHandoffSettingsRegressions } from "./e2e-handoff-settings-regressions.js";
 import { runUiAudit } from "./e2e-ui-audit.js";
+import { runExplicitContent } from "./e2e-explicit-content.js";
 import { runSessionRestore } from "./e2e-session-restore.js";
 import { sleep } from "./e2e-helpers.js";
 import { connectCdp, findPageTarget } from "./e2e-cdp.js";
 import { withE2eProfileSetup } from "./e2e-profile.js";
 import { startForegroundMonitor } from "./e2e-foreground.js";
 import { startHostedTokenFixture } from "./e2e-hosted-token.js";
+import {
+  isIgnorableReleaseDirtyPath,
+  porcelainPaths,
+} from "./release-session.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TARGET_DIR = path.join(root, "src-tauri", "target", "e2e");
@@ -188,6 +193,7 @@ const SCENARIO_REGISTRY = [
   // genre caches those scenarios assert on.
   ["musickit-parity", runMusicKitParity],
   ["ui-audit", runUiAudit],
+  ["explicit-content", runExplicitContent],
   // Last in the full suite because it signs out at the end.
   ["session-restore", runSessionRestore],
 ];
@@ -213,6 +219,8 @@ const FIXTURE_CONTROL_DEFAULTS = {
   rejectQueryKeys: [],
   rejectMeStatus: 0,
   rejectAuthorize: false,
+  startUnauthorized: false,
+  otherAccount: false,
   rejectPlay: false,
   rejectPlayTimes: 0,
   repeatPlaylistCursor: false,
@@ -231,6 +239,11 @@ const FIXTURE_CONTROL_DEFAULTS = {
   // Live MusicKit starts at STANDARD unless configured; the fixture keeps the
   // high setting the scenarios expect.
   startupBitrate: 256,
+  // Apple's explicit-content report (configure({ restricted })) and the songs
+  // the fixture marks explicit or clean in catalog and library results.
+  restricted: false,
+  explicitSongIds: [],
+  cleanSongIds: [],
 };
 
 /**
@@ -469,9 +482,40 @@ function fileSha256(file) {
   }
 }
 
+function releaseCheckoutState() {
+  const commit = spawnSync("git", ["rev-parse", "HEAD"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  const status = spawnSync(
+    "git",
+    ["status", "--porcelain=v1", "--untracked-files=all"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const changedPaths = porcelainPaths(status.stdout ?? "").filter(
+    (filePath) => !isIgnorableReleaseDirtyPath(filePath),
+  );
+  return {
+    commit: commit.status === 0 ? (commit.stdout ?? "").trim() : "",
+    dirtyWorktree:
+      Boolean(commit.error) ||
+      commit.status !== 0 ||
+      Boolean(status.error) ||
+      status.status !== 0 ||
+      changedPaths.length > 0,
+  };
+}
+
+function isSshSession() {
+  return Boolean(
+    process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY,
+  );
+}
+
 // The release binary embeds no token (the hosted token is downloaded at
 // launch), so the build needs none and its proof does not record one.
 function build() {
+  const source = releaseCheckoutState();
   const env = { ...process.env, CARGO_TARGET_DIR: TARGET_DIR };
   const result = spawnSync(
     "cmd.exe",
@@ -488,6 +532,7 @@ function build() {
     .createHash("sha256")
     .update(fs.readFileSync(EXE))
     .digest("hex");
+  const afterBuild = releaseCheckoutState();
   fs.writeFileSync(
     E2E_BUILD_PROOF,
     `${JSON.stringify(
@@ -495,6 +540,11 @@ function build() {
         feature: "e2e",
         builtAt: new Date().toISOString(),
         sha256,
+        commit: source.commit,
+        dirtyWorktree:
+          source.dirtyWorktree ||
+          afterBuild.dirtyWorktree ||
+          source.commit !== afterBuild.commit,
       },
       null,
       2,
@@ -587,6 +637,8 @@ function seedCorruptSettings() {
       theme: "light",
       windowEffect: "solid",
       volume: 0.37,
+      explicitContent: "allow",
+      explicitFix: true,
     }),
   );
 }
@@ -1258,7 +1310,7 @@ async function launchIsolatedApp({ profileRoot, tokenFixture }) {
     await stop();
     throw error;
   }
-  return { page, stop };
+  return { page, stop, pid: child.pid };
 }
 
 /** Runs `body` against a fresh isolated launch and stops that app afterwards. */
@@ -1274,6 +1326,50 @@ async function withIsolatedApp({ profileRoot, tokenFixture }, body) {
     }
   }
   return result;
+}
+
+/**
+ * Closes the page, waits for the old process to exit, and connects to the
+ * restarted process on the same debugging port. A restart is a new process, so
+ * the page's DevTools injections are gone until injectMusicFixture runs again.
+ */
+async function reconnectAfterRestart({ page: oldPage, pid }) {
+  oldPage?.close();
+  const exitDeadline = Date.now() + 30_000;
+  while (Date.now() < exitDeadline && processAlive(pid)) {
+    await sleep(250);
+  }
+  const exited = !processAlive(pid);
+  await sleep(1000);
+  const restarted = await findPageTarget({
+    port: DEBUG_PORT,
+    timeoutMs: 30_000,
+  });
+  const page = connectCdp(restarted.webSocketDebuggerUrl);
+  await page.opened;
+  if (!FOREGROUND) {
+    await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  }
+  return { page, exited };
+}
+
+/** Blocks Apple's MusicKit script and injects the fixture for the page's next load. */
+async function injectMusicFixture(page) {
+  await page.send("Network.enable");
+  await page.send("Network.setBlockedURLs", {
+    urls: ["*js-cdn.music.apple.com*"],
+  });
+  await page.send("Page.enable");
+  const fixtureScript = await page.send(
+    "Page.addScriptToEvaluateOnNewDocument",
+    {
+      source: musicFixtureSource,
+    },
+  );
+  await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: desktopEventRecorderSource,
+  });
+  return fixtureScript;
 }
 
 /** Records one check. A thrown error fails that check only; the others still run. */
@@ -1319,6 +1415,79 @@ const WELCOME_TRY_AGAIN_CLICK = `const button = [...document.querySelectorAll(".
   return true;`;
 
 /**
+ * The fixture serves an unsigned minimum above this build. Startup must ignore
+ * it, leave the blocking dialog closed, and serve the verified token.
+ */
+async function runUnsignedMinimumCheck({
+  check,
+  tokenFixture,
+  profileRoot,
+  artifactDir,
+}) {
+  const { tokens } = tokenFixture;
+  const appVersion = JSON.parse(
+    fs.readFileSync(path.join(root, "package.json"), "utf8"),
+  ).version;
+  const launch = (body) => withIsolatedApp({ profileRoot, tokenFixture }, body);
+  const dialogShown = `Boolean(document.getElementById("update-required-title"))`;
+  const fetchesSince = (before) => tokenFixture.minimumRequests - before;
+
+  try {
+    tokenFixture.setMode("valid");
+    tokenFixture.setMinimumVersion("99.0.0");
+    await hostedTokenCheck(
+      check,
+      "an unsigned minimum above this version cannot block the verified token or MusicKit",
+      async () => {
+        const before = tokenFixture.minimumRequests;
+        return launch(async (app) => {
+          const shell = await waitForShell(app.page);
+          const configured = await waitFor(
+            app.page,
+            "window.MusicKit?.getInstance?.()",
+            60_000,
+          );
+          await sleep(1_000);
+          const shown = await app.page.evaluate(`return ${dialogShown};`);
+          const result = await settle(app.page, "get_developer_token");
+          const minimumFetches = fetchesSince(before);
+          const shot = await app.page.send("Page.captureScreenshot", {
+            format: "png",
+          });
+          fs.writeFileSync(
+            path.join(artifactDir, "screenshot-unsigned-minimum-ignored.png"),
+            Buffer.from(shot.data, "base64"),
+          );
+          return {
+            passed:
+              shell &&
+              configured &&
+              !shown &&
+              result.ok &&
+              result.value === tokens.valid &&
+              minimumFetches === 0,
+            detail: {
+              shell,
+              musicKitConfigured: configured,
+              blockingDialogShown: shown,
+              ...(result.ok
+                ? { servedFingerprint: tokenFingerprint(result.value) }
+                : { error: result.error }),
+              expectedFingerprint: tokenFingerprint(tokens.valid),
+              minimumFetches,
+              appVersion,
+            },
+          };
+        });
+      },
+    );
+  } finally {
+    tokenFixture.setMinimumVersion(null);
+    tokenFixture.setMode("valid");
+  }
+}
+
+/**
  * Hosted-token checks (release builds). Each case seeds or removes the cache,
  * then runs in a fresh app; the fixture's request counts show the app really
  * downloaded the file under test. Failure modes they catch:
@@ -1335,10 +1504,16 @@ const WELCOME_TRY_AGAIN_CLICK = `const button = [...document.querySelectorAll(".
  * - a renewed file with a newer iat but an earlier exp loses to the cache
  *   (the app orders files by (iat, exp));
  * - the throwaway signing key or the fixture server outlives the run.
+ * The unsigned minimum resource is not fetched or enforced.
  * The served-token checks in run() cover the runtime env token and the origin
  * claim.
  */
-async function runHostedTokenChecks({ check, tokenFixture, profileRoot }) {
+async function runHostedTokenChecks({
+  check,
+  tokenFixture,
+  profileRoot,
+  artifactDir,
+}) {
   const cachePath = path.join(dataDirs().local, HOSTED_TOKEN_CACHE_FILE);
   const { tokens, requests } = tokenFixture;
   const seedCache = (bytes) => {
@@ -1599,6 +1774,14 @@ async function runHostedTokenChecks({ check, tokenFixture, profileRoot }) {
     },
   );
 
+  // Before the last case, which stops the fixture for good.
+  await runUnsignedMinimumCheck({
+    check,
+    tokenFixture,
+    profileRoot,
+    artifactDir,
+  });
+
   await hostedTokenCheck(
     check,
     "fixture down with a cache serves the cached token",
@@ -1672,7 +1855,7 @@ async function run() {
   let webviewDiagnostics;
   let appProcessRecord;
   let childOutput = { stdout: "", stderr: "" };
-  const startedAt = new Date().toISOString();
+  let startedAt = new Date().toISOString();
   const onInterrupt = () => {
     interrupted = true;
     console.error("[e2e-app] Interrupted; stopping this isolated E2E process.");
@@ -1709,7 +1892,7 @@ async function run() {
     if (process.platform !== "win32") fail("Windows only");
     // Windows OpenSSH sessions are elevated and have no interactive desktop;
     // WebView2 fails there with "Invalid window handle" after a long wait.
-    if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT) {
+    if (isSshSession()) {
       fail(
         "cannot run in an SSH session (WebView2 has no desktop there); run it from a terminal at the machine's desktop",
       );
@@ -1720,6 +1903,9 @@ async function run() {
     const skipBuild = process.argv.includes("--skip-build");
     if (!skipBuild) build();
     buildProof = verifyE2eBuildProof();
+    // The report's run interval covers scenarios; the separately recorded
+    // build proof must precede it to qualify for release publication.
+    startedAt = new Date().toISOString();
     // Serves the token files every launch of this run downloads. Closed in
     // the finally block, on every path.
     hostedTokenFixture = await startHostedTokenFixture({
@@ -2062,6 +2248,51 @@ async function run() {
       "corrupt settings restore backup (theme light, volume 0.37)",
       appearance.theme === "light" && Number(appearance.volume) === 0.37,
       appearance,
+    );
+    const legacyPreferences = await page.evaluate(`
+      return JSON.parse(await window.__TAURI_INTERNALS__.invoke("load_settings"));`);
+    check(
+      "native settings normalize legacy Allow and opt-in from the backup",
+      legacyPreferences.explicitContent === "auto" &&
+        legacyPreferences.explicitFix === false,
+      {
+        explicitContent: legacyPreferences.explicitContent ?? null,
+        explicitFix: legacyPreferences.explicitFix ?? null,
+      },
+    );
+    const legacySave = await page.evaluate(`
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const payload = {
+        ...JSON.parse(await invoke("load_settings")),
+        explicitContent: "allow",
+        explicitFix: true,
+      };
+      await invoke("save_settings", { json: JSON.stringify(payload) });
+      return JSON.parse(await invoke("load_settings"));`);
+    let legacyDiskSettings = null;
+    try {
+      legacyDiskSettings = JSON.parse(
+        fs.readFileSync(path.join(dataDirs().data, "settings.json"), "utf8"),
+      );
+    } catch {
+      // Details below show a failed normalization.
+    }
+    check(
+      "native settings do not persist legacy Allow or opt-in writes",
+      legacySave.explicitContent === "auto" &&
+        legacySave.explicitFix === false &&
+        legacyDiskSettings?.explicitContent === "auto" &&
+        legacyDiskSettings?.explicitFix === false,
+      {
+        loaded: {
+          explicitContent: legacySave.explicitContent ?? null,
+          explicitFix: legacySave.explicitFix ?? null,
+        },
+        disk: {
+          explicitContent: legacyDiskSettings?.explicitContent ?? null,
+          explicitFix: legacyDiskSettings?.explicitFix ?? null,
+        },
+      },
     );
 
     // Debug Mode: off by default, so startup wrote no log file. Turning it
@@ -2655,26 +2886,12 @@ async function run() {
     await page.evaluate(openReset);
     await waitFor(page, `document.querySelector("[role=alertdialog]")`, 5_000);
     await page.evaluate(clickInDialog("Reset and restart"));
-    page.close();
-    page = undefined;
     // request_restart exits this process and starts a new one with the same
     // environment, so the debugging port comes back on the new webview.
-    const restartDeadline = Date.now() + 30_000;
-    while (Date.now() < restartDeadline && processAlive(child.pid)) {
-      await sleep(250);
-    }
-    const oldProcessExited = !processAlive(child.pid);
-    await sleep(1000);
-    const restarted = await findPageTarget({
-      port: DEBUG_PORT,
-      timeoutMs: 30_000,
-    });
-    page = connectCdp(restarted.webSocketDebuggerUrl);
-    await page.opened;
+    const resetRestart = await reconnectAfterRestart({ page, pid: child.pid });
+    page = resetRestart.page;
+    const oldProcessExited = resetRestart.exited;
     appProcessRecord = readAppProcessRecord();
-    if (!FOREGROUND) {
-      await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
-    }
     const restartedShell = await waitFor(
       page,
       `document.querySelector(".app-shell .player-bar")`,
@@ -2752,18 +2969,7 @@ async function run() {
 
     // Exercise application behavior with a deterministic provider. The
     // fixture is injected only by DevTools; production code has no test hook.
-    await page.send("Network.enable");
-    await page.send("Network.setBlockedURLs", {
-      urls: ["*js-cdn.music.apple.com*"],
-    });
-    await page.send("Page.enable");
-    const fixtureScript = await page.send(
-      "Page.addScriptToEvaluateOnNewDocument",
-      { source: musicFixtureSource },
-    );
-    await page.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: desktopEventRecorderSource,
-    });
+    let fixtureScript = await injectMusicFixture(page);
     await page.evaluate('location.hash = "#/home";');
     await page.send("Page.reload", { ignoreCache: true });
     await sleep(1000);
@@ -2810,16 +3016,57 @@ async function run() {
           await page.evaluate(
             'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;',
           );
+          // The isolated app's own process, so native window helpers never
+          // touch another Arlet window open on this desktop.
+          let scenarioPid = runningArletPid();
           await scenario({
             page,
             check,
-            // The isolated app's own process, so native window helpers never
-            // touch another Arlet window open on this desktop.
-            appPid: runningArletPid(),
+            appPid: scenarioPid,
             dataDir: dataDirs().data,
             logDir: dataDirs().logs,
             profileRoot: dataDirs().root,
             artifactDir,
+            // A real process restart. The fixture is installed again in the
+            // new process, which the scenario continues on. The optional
+            // fixture options are applied before the app's first script runs.
+            restartApp: async (oldPage, fixtureOptions) => {
+              const restarted = await reconnectAfterRestart({
+                page: oldPage,
+                pid: scenarioPid,
+              });
+              page = restarted.page;
+              // A second restart in this scenario waits on the new process.
+              scenarioPid = runningArletPid();
+              appProcessRecord = readAppProcessRecord();
+              fixtureScript = await injectMusicFixture(page);
+              let injection;
+              if (fixtureOptions) {
+                injection = await page.send(
+                  "Page.addScriptToEvaluateOnNewDocument",
+                  {
+                    source: `window.__ARLET_E2E_MUSIC__?.configure(${JSON.stringify(fixtureOptions)});`,
+                  },
+                );
+              }
+              let ready;
+              try {
+                await page.send("Page.reload", { ignoreCache: true });
+                await sleep(1000);
+                ready = await waitFor(
+                  page,
+                  `window.__ARLET_E2E_MUSIC__ && document.querySelector(".app-shell .player-bar")`,
+                  30_000,
+                );
+              } finally {
+                if (injection) {
+                  await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+                    identifier: injection.identifier,
+                  });
+                }
+              }
+              return { page, exited: restarted.exited, ready };
+            },
           });
         } catch (error) {
           check(`${name} completes`, false, String(error?.message ?? error));
@@ -3060,6 +3307,7 @@ async function run() {
       check,
       tokenFixture: hostedTokenFixture,
       profileRoot: profile.root,
+      artifactDir,
     });
   } catch (error) {
     const native = profile
@@ -3270,28 +3518,33 @@ async function run() {
       String(error?.message ?? error),
     );
   }
-  const commitResult = spawnSync("git", ["rev-parse", "HEAD"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  const status = spawnSync("git", ["status", "--porcelain"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  const dirty = (status.stdout ?? "").trim().length > 0;
+  const checkout = releaseCheckoutState();
+  const dirty = checkout.dirtyWorktree;
   const report = {
     passed: checks.length > 0 && checks.every((entry) => entry.passed),
     finishedAt: new Date().toISOString(),
     startedAt,
-    commit: commitResult.stdout?.trim() ?? "",
+    commit: checkout.commit,
     dirtyWorktree: dirty,
     host: `${os.type()} ${os.release()} ${os.arch()}`,
+    platform: process.platform,
+    sshSession: isSshSession(),
     binary,
     e2eBuild: buildProof ?? null,
     tokenMode,
     selectedScenarios,
+    scenarioCount: selectedScenarios.length,
     fullSuite,
-    releaseProofEligible: fullSuite,
+    releaseProofEligible:
+      fullSuite &&
+      !scenarioSelectionError &&
+      process.platform === "win32" &&
+      !isSshSession() &&
+      !dirty &&
+      buildProof?.feature === "e2e" &&
+      buildProof?.commit === checkout.commit &&
+      buildProof?.dirtyWorktree === false &&
+      buildProof?.sha256 === binary.sha256,
     scenarioSelectionError,
     musicFixtureSeed: MUSIC_FIXTURE_SEED,
     musicRuntimeCapabilities,

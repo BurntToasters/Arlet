@@ -11,6 +11,7 @@ import {
   setWindowEffectState,
   type AppSettings,
   type AudioQuality,
+  type ExplicitContentPreference,
   type ThemePreference,
   type UpdateChannel,
   type WindowEffectPreference,
@@ -96,10 +97,19 @@ export function createControllerSettings(
   const applyAutoplaySetting = (instance: MusicKit.MusicKitInstance): void => {
     playback.syncPlaybackModes(instance);
     if (!getState().playback.modeCapabilities?.autoplay) return;
-    if (!setAutoplayEnabled(instance, getState().settings.autoplay)) {
+    const enabled =
+      getState().settings.explicitContent === "clean"
+        ? false
+        : getState().settings.autoplay;
+    if (!setAutoplayEnabled(instance, enabled)) {
       log("Autoplay setting could not be applied in this MusicKit runtime.");
     }
     playback.syncPlaybackModes(instance);
+    if (getState().settings.explicitContent === "clean") {
+      void playback.enforceCleanQueue().catch((error: unknown) => {
+        log(`Clean queue enforcement failed: ${errorMessage(error)}`);
+      });
+    }
   };
 
   /**
@@ -247,7 +257,9 @@ export function createControllerSettings(
 
   const setAutoplay = async (enabled: boolean): Promise<void> => {
     const instance = context.requireMusic();
-    if (!setAutoplayEnabled(instance, enabled)) {
+    const effective =
+      getState().settings.explicitContent === "clean" ? false : enabled;
+    if (!setAutoplayEnabled(instance, effective)) {
       playback.syncPlaybackModes(instance);
       throw new Error("Autoplay is not available in this MusicKit runtime.");
     }
@@ -263,6 +275,22 @@ export function createControllerSettings(
       );
     }
     await persistSettings({ ...getState().settings, audioQuality: quality });
+  };
+
+  /** Saves the local content filter and applies it to the current queue. */
+  const setExplicitContent = async (
+    preference: ExplicitContentPreference,
+  ): Promise<void> => {
+    if (preference !== "auto" && preference !== "clean") {
+      throw new Error("This explicit-content setting is not available.");
+    }
+    const save = persistSettings({
+      ...getState().settings,
+      explicitContent: preference,
+    });
+    const filter =
+      preference === "clean" ? playback.enforceCleanQueue() : Promise.resolve();
+    await Promise.all([save, filter]);
   };
 
   const setTrayIcon = async (enabled: boolean): Promise<void> => {
@@ -322,6 +350,7 @@ export function createControllerSettings(
     setAutoCheckUpdates,
     setAutoplay,
     setAudioQuality,
+    setExplicitContent,
     setTrayIcon,
     setLaunchAtStartup,
     setDebugMode,

@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   AudioLines,
+  Ban,
   Bug,
   Check,
   ClipboardCopy,
@@ -38,6 +39,7 @@ import {
   type NativeDiagnosticsInfo,
 } from "../diagnostics/native.ts";
 import type {
+  ExplicitContentPreference,
   RuntimeAppState,
   ThemePreference,
   UpdateChannel,
@@ -152,6 +154,17 @@ function updateChannelDescription(channel: UpdateChannel): string {
   }
 }
 
+function explicitContentDescription(
+  preference: ExplicitContentPreference,
+): string {
+  switch (preference) {
+    case "auto":
+      return "Leaves content decisions to Apple Music.";
+    case "clean":
+      return "Keeps songs rated clean; skips explicit or unverified songs without replacing recordings.";
+  }
+}
+
 function initializationCopy(status: RuntimeAppState["initialization"]): string {
   switch (status.status) {
     case "ready":
@@ -235,6 +248,15 @@ export function SettingsView(): JSX.Element {
       controller.setAudioQuality(event.currentTarget.value as AudioQuality),
     ).catch(reportActionError);
   };
+  const updateExplicitContent = (
+    event: TargetedEvent<HTMLSelectElement>,
+  ): void => {
+    void Promise.resolve(
+      controller.setExplicitContent(
+        event.currentTarget.value as ExplicitContentPreference,
+      ),
+    ).catch(reportActionError);
+  };
   const updateEffect = (event: TargetedEvent<HTMLSelectElement>): void => {
     void controller
       .setWindowEffect(event.currentTarget.value as WindowEffectPreference)
@@ -292,6 +314,12 @@ export function SettingsView(): JSX.Element {
                   ? ` · ${account.storefront} storefront`
                   : ""}
               </span>
+              {authorized ? (
+                <span>
+                  Sign in again may use another Apple Account, so Arlet clears
+                  saved library data, pins, and queue after sign-in.
+                </span>
+              ) : null}
             </div>
             {authorized ? (
               <>
@@ -523,17 +551,37 @@ export function SettingsView(): JSX.Element {
                 <option value="automatic">Automatic</option>
               </select>
             </label>
+            <label className="settings-field">
+              <span>
+                <Ban aria-hidden="true" size={16} strokeWidth={1.8} /> Explicit
+                content
+              </span>
+              <select
+                aria-label="Explicit content"
+                value={settings.explicitContent}
+                onChange={updateExplicitContent}
+              >
+                <option value="auto">Auto</option>
+                <option value="clean">Clean</option>
+              </select>
+            </label>
           </div>
           <p className="settings-field-help">
             Restores the last queue and position after restart, paused. Turning
             this off deletes the saved queue.
           </p>
-          <p className="settings-field-help">Applies from the next song.</p>
+          <p className="settings-field-help">
+            Clean filters the current queue and future playback on this device.
+            Auto leaves playback to Apple Music.
+          </p>
           {streamingBitrate !== undefined ? (
             <p className="settings-field-help" aria-live="polite">
               {`Streaming at ${streamingBitrate} kbps`}
             </p>
           ) : null}
+          <p className="settings-field-help">
+            {explicitContentDescription(settings.explicitContent)}
+          </p>
         </section>
 
         <section

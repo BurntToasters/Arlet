@@ -242,6 +242,8 @@ fn main() {
             commands::open_subscribe_link,
             clipboard_paste::paste_clipboard_text,
             tray::quit_ready,
+            tray::quit_app,
+            tray::restart_app,
             music_diagnostic::open_music_diagnostic,
             settings::load_settings,
             settings::save_settings,

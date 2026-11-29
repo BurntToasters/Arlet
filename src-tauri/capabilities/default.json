@@ -54,6 +54,8 @@
     "allow-clear-windows-media-session",
     "allow-set-mini-player",
     "allow-set-mini-player-on-top",
-    "allow-quit-ready"
+    "allow-quit-ready",
+    "allow-quit-app",
+    "allow-restart-app"
   ]
 }
