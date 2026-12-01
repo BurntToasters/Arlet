@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
+  buildCheckLiveOptions,
   buildHostedTokenFile,
   CDN_POLL_ATTEMPTS,
   CDN_POLL_INTERVAL_MS,
@@ -22,6 +23,7 @@ import {
   readPublishConfig,
   signAwsV4Request,
 } from "./publish-musickit-token.js";
+import { checkLiveMusicKitToken } from "./release-preflight.js";
 import { verifyUpdaterSignaturePayload } from "./updater-signature-verifier.js";
 
 // Failure modes this file guards, written before publish-musickit-token.js.
@@ -39,6 +41,12 @@ import { verifyUpdaterSignaturePayload } from "./updater-signature-verifier.js";
 //   invalid, origin-scoped, Apple-rejected, or unsigned; it skips at 61 days.
 // - Secrets reach logs, errors, or child output; children inherit stdio or receive the wrong env.
 // - SigV4 signing diverges from the AWS reference vector.
+
+// - token:check without --verify-signature installs a verifier (cargo would run on every check).
+// - --verify-signature installs no verifier, or one that never runs cargo with the pinned key.
+// - --verify-signature with a signature that does not verify still passes the live check.
+// - --verify-signature whose verifier cannot start (ENOENT) or whose cargo exits non-zero passes.
+// - The verifier child receives the signing key or Spaces secrets in its environment.
 
 const DAY = 86_400;
 const NOW_MS = Date.UTC(2026, 10, 12, 12, 0, 0);
@@ -968,4 +976,165 @@ test("package.json wires token:publish and token:check to the documented command
     scripts["token:check"],
     "node scripts/publish-musickit-token.js --check-live",
   );
+});
+
+test("token:check without --verify-signature installs no verifier", () => {
+  const options = buildCheckLiveOptions(["--check-live"], {
+    root: makeRoot(),
+    runner() {
+      assert.fail("no verifier may run without --verify-signature");
+    },
+  });
+  assert.equal("verifySignature" in options, false);
+});
+
+test("--verify-signature installs a verifier that runs cargo once with the pinned key", () => {
+  const root = makeRoot();
+  const tempRoot = mkdtempSync(path.join(tmpdir(), "arlet-check-temp-"));
+  const calls = [];
+  try {
+    const options = buildCheckLiveOptions(
+      ["--check-live", "--verify-signature"],
+      {
+        root,
+        tempRoot,
+        runner(cmd, args) {
+          calls.push({ cmd, args });
+          return { status: 0 };
+        },
+        env: ENV,
+      },
+    );
+    assert.equal(typeof options.verifySignature, "function");
+    options.verifySignature({
+      payload: Buffer.from("payload"),
+      signature: FAKE_SIGNATURE,
+    });
+    assert.deepEqual(
+      calls.map((call) => call.cmd),
+      ["cargo"],
+    );
+    assert.ok(calls[0].args.includes("verify_updater_signatures"));
+    assert.deepEqual(readdirSync(tempRoot), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("token:check --verify-signature refuses a signature that does not verify", async () => {
+  const world = makeWorld({ cdnContent: hostedBytes(), cargo: [1] });
+  const root = makeRoot();
+  const tempRoot = mkdtempSync(path.join(tmpdir(), "arlet-check-temp-"));
+  try {
+    const options = buildCheckLiveOptions(
+      ["--check-live", "--verify-signature"],
+      {
+        root,
+        tempRoot,
+        runner: world.runner,
+        env: ENV,
+      },
+    );
+    await assert.rejects(
+      checkLiveMusicKitToken({
+        fetchFn: world.fetchFn,
+        nowSeconds: NOW,
+        ...options,
+      }),
+      /does not verify against plugins\.updater\.pubkey/,
+    );
+    assert.equal(world.verifiedPayloads.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("token:check --verify-signature passes a valid signature", async () => {
+  const world = makeWorld({ cdnContent: hostedBytes() });
+  const root = makeRoot();
+  const tempRoot = mkdtempSync(path.join(tmpdir(), "arlet-check-temp-"));
+  try {
+    const options = buildCheckLiveOptions(
+      ["--check-live", "--verify-signature"],
+      {
+        root,
+        tempRoot,
+        runner: world.runner,
+        env: ENV,
+      },
+    );
+    const live = await checkLiveMusicKitToken({
+      fetchFn: world.fetchFn,
+      nowSeconds: NOW,
+      ...options,
+    });
+    assert.equal(live.daysLeft, 120);
+    assert.equal(world.verifiedPayloads.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("--verify-signature fails closed when the verifier cannot start", () => {
+  const root = makeRoot();
+  const tempRoot = mkdtempSync(path.join(tmpdir(), "arlet-check-temp-"));
+  try {
+    const options = buildCheckLiveOptions(["--verify-signature"], {
+      root,
+      tempRoot,
+      runner: () => ({
+        error: Object.assign(new Error("spawn"), { code: "ENOENT" }),
+      }),
+      env: ENV,
+    });
+    assert.throws(
+      () =>
+        options.verifySignature({
+          payload: Buffer.from("payload"),
+          signature: FAKE_SIGNATURE,
+        }),
+      /Could not run the updater signature verifier \(ENOENT\)/,
+    );
+    assert.deepEqual(readdirSync(tempRoot), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("the --verify-signature child never receives signing or Spaces secrets", () => {
+  const root = makeRoot();
+  const tempRoot = mkdtempSync(path.join(tmpdir(), "arlet-check-temp-"));
+  let childEnv;
+  try {
+    const options = buildCheckLiveOptions(["--verify-signature"], {
+      root,
+      tempRoot,
+      runner: (cmd, args, opts) => {
+        childEnv = opts.env;
+        return { status: 0 };
+      },
+      env: { ...ENV, MUSICKIT_DEVELOPER_TOKEN: fakeToken({ days: 180 }) },
+    });
+    options.verifySignature({
+      payload: Buffer.from("payload"),
+      signature: FAKE_SIGNATURE,
+    });
+    assert.ok(childEnv, "the verifier ran");
+    for (const key of [
+      "ARLET_TOKEN_SPACES_KEY",
+      "ARLET_TOKEN_SPACES_SECRET",
+      "TAURI_SIGNING_PRIVATE_KEY",
+      "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+      "MUSICKIT_DEVELOPER_TOKEN",
+    ]) {
+      assert.equal(childEnv[key], undefined, `${key} must not reach cargo`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

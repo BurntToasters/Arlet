@@ -3,7 +3,8 @@
 // channel feed. Stable releases remain the GitHub /releases/latest target;
 // beta releases keep prerelease=true and sync their beta manifests only after
 // GitHub returns the published prerelease. If that final sync fails, the
-// release:sync-beta-manifests command is the documented recovery path.
+// release:sync-beta-manifests command is the documented recovery path. A
+// stable publish fails (after publishing) if a newer beta still needs syncing.
 
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
@@ -12,7 +13,10 @@ const {
   assertExistingTagTargetsCommit,
   selectDraftRelease,
 } = require("./release-draft-metadata.cjs");
-const { assertStableReleaseOverridesAllowed } = require("./release-policy.cjs");
+const {
+  assertStableReleaseOverridesAllowed,
+  newestPublishedBetaAbove,
+} = require("./release-policy.cjs");
 
 try {
   require("dotenv").config();
@@ -126,24 +130,13 @@ function assetSnapshot(release) {
 }
 
 /**
- * After a stable publish the beta feed points at the stable version. A
- * newer published beta must be synced again, or beta users fall back.
+ * After a stable publish the beta feed points at the stable version. Returns
+ * the newest published beta above it (which must be synced again), or null.
+ * Throws if the release list cannot be read.
  */
-async function warnIfNewerBetaNeedsSync() {
-  const { compareReleaseVersions } = await import("./gpg-sign.js");
+function findNewerBetaNeedingSync() {
   const releases = githubApi("GET", `/repos/${REPO}/releases?per_page=100`);
-  const newerBeta = (Array.isArray(releases) ? releases : [])
-    .filter((release) => release?.prerelease && !release.draft)
-    .map((release) => String(release.tag_name ?? "").replace(/^v/, ""))
-    .filter((version) => /^\d+\.\d+\.\d+-beta\.\d+$/.test(version))
-    .filter((version) => compareReleaseVersions(version, VERSION) > 0)
-    .sort(compareReleaseVersions)
-    .at(-1);
-  if (newerBeta) {
-    console.warn(
-      `[release:publish] WARNING: beta v${newerBeta} is newer than this stable release, but the beta feed now points at ${VERSION}. Check out v${newerBeta} and run npm run release:sync-beta-manifests.`,
-    );
-  }
+  return newestPublishedBetaAbove(VERSION, releases);
 }
 
 async function main() {
@@ -213,11 +206,18 @@ async function main() {
       "[release:publish] Beta manifests synchronized after the published prerelease was confirmed.",
     );
   } else {
+    let newerBeta = null;
     try {
-      await warnIfNewerBetaNeedsSync();
+      newerBeta = findNewerBetaNeedingSync();
     } catch (error) {
       console.warn(
         `[release:publish] Could not check for a newer beta: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (newerBeta) {
+      // The stable release stays published; only this run fails.
+      throw new Error(
+        `Published ${TAG_NAME}, but beta v${newerBeta} is newer and the beta feed now points at ${VERSION}. Check out v${newerBeta} and run npm run release:sync-beta-manifests.`,
       );
     }
   }

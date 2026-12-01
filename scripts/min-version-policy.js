@@ -15,6 +15,7 @@ import {
 
 const DOMAIN = "arlet-minimum-version-v1";
 const SIGNER_TIMEOUT_MS = 120_000;
+const MAX_ISSUED_AT_SKEW_SECONDS = 86_400;
 const MAX_RUST_SEMVER_COMPONENT = 18_446_744_073_709_551_615n;
 const SIGNING_ENV_KEYS = [
   "TAURI_SIGNING_PRIVATE_KEY",
@@ -61,6 +62,18 @@ function validIssuedAt(value) {
   return value;
 }
 
+const currentUnixSeconds = () => Math.floor(Date.now() / 1000);
+
+// Refuses timestamps in milliseconds or other typos that would make every
+// later, correctly issued policy look older than the client's stored one.
+function assertNotFarFuture(issuedAt, now) {
+  if (issuedAt > now + MAX_ISSUED_AT_SKEW_SECONDS) {
+    throw new Error(
+      "issuedAt is more than 24 hours in the future; use Unix seconds.",
+    );
+  }
+}
+
 /** Builds the exact bytes covered by the Tauri minisign signature. */
 export function buildMinimumVersionPayload({ issuedAt, stable, beta }) {
   const timestamp = validIssuedAt(issuedAt);
@@ -73,7 +86,10 @@ export function buildMinimumVersionPayload({ issuedAt, stable, beta }) {
 }
 
 /** Validates the public envelope shape and returns its canonical field order. */
-export function validateMinimumVersionPolicy(policy) {
+export function validateMinimumVersionPolicy(
+  policy,
+  { now = currentUnixSeconds() } = {},
+) {
   if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
     throw new Error("Minimum-version policy must be a JSON object.");
   }
@@ -88,6 +104,7 @@ export function validateMinimumVersionPolicy(policy) {
     );
   }
   buildMinimumVersionPayload(policy);
+  assertNotFarFuture(policy.issuedAt, now);
   const signature = policy.signature;
   if (
     typeof signature !== "string" ||
@@ -126,15 +143,17 @@ function withoutSigningKeys(env) {
 
 /** Signs the exact payload using the repository's configured Tauri updater key. */
 export function signMinimumVersionPolicy({
-  issuedAt = Math.floor(Date.now() / 1000),
+  issuedAt = currentUnixSeconds(),
   stable,
   beta,
   env = process.env,
   runner = spawnSync,
   root = repoRoot,
   tempRoot = os.tmpdir(),
+  now = currentUnixSeconds(),
 }) {
   const payload = buildMinimumVersionPayload({ issuedAt, stable, beta });
+  assertNotFarFuture(issuedAt, now);
   if (!String(env.TAURI_SIGNING_PRIVATE_KEY ?? "").trim()) {
     throw new Error(
       "Set TAURI_SIGNING_PRIVATE_KEY in .env to sign minimum-version policy with the existing updater key.",
@@ -186,7 +205,7 @@ export function signMinimumVersionPolicy({
       beta: releaseVersion(beta, "beta"),
       signature,
     };
-    validateMinimumVersionPolicy(envelope);
+    validateMinimumVersionPolicy(envelope, { now });
     return envelope;
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
@@ -200,8 +219,9 @@ export function verifyMinimumVersionPolicy({
   runner = spawnSync,
   tempRoot = os.tmpdir(),
   env = process.env,
+  now = currentUnixSeconds(),
 }) {
-  const checked = validateMinimumVersionPolicy(policy);
+  const checked = validateMinimumVersionPolicy(policy, { now });
   try {
     return verifyUpdaterSignaturePayload({
       root,
@@ -220,6 +240,73 @@ export function verifyMinimumVersionPolicy({
     }
     throw error;
   }
+}
+
+// The live policy sits beside the hosted MusicKit token on the Spaces CDN.
+export const MINIMUM_VERSION_PUBLIC_URL =
+  "https://music-api.arlet.rosiecdn.win/musickit/min-version.json";
+const LIVE_TIMEOUT_MS = 20_000;
+
+/**
+ * Reads the live policy with a GET that bypasses caches. 403 and 404 mean
+ * nothing is published yet and return `{ published: false, httpStatus }`.
+ * Any other failure throws. A 200 body must be a valid policy whose signature
+ * verifies against plugins.updater.pubkey.
+ */
+export async function fetchLiveMinimumVersionPolicy({
+  fetchFn = globalThis.fetch,
+  url = MINIMUM_VERSION_PUBLIC_URL,
+  root = repoRoot,
+  runner = spawnSync,
+  tempRoot = os.tmpdir(),
+  env = process.env,
+  now = currentUnixSeconds(),
+} = {}) {
+  let response;
+  try {
+    response = await fetchFn(url, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(LIVE_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(
+      `${url} is unreachable (${error?.name ?? "request failed"}).`,
+    );
+  }
+  if (response.status === 403 || response.status === 404) {
+    return { published: false, httpStatus: response.status };
+  }
+  if (response.status !== 200) {
+    throw new Error(`${url} answered HTTP ${response.status}.`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(
+      Buffer.from(await response.arrayBuffer()).toString("utf8"),
+    );
+  } catch {
+    throw new Error(`${url} is not valid JSON.`);
+  }
+  const policy = validateMinimumVersionPolicy(parsed, { now });
+  verifyMinimumVersionPolicy({ root, policy, runner, tempRoot, env, now });
+  return { published: true, policy };
+}
+
+/**
+ * The `min-version:check` gate: the live file must exist (200), be a valid
+ * policy, and verify. Needs no secrets. A 403 or 404 means nothing is
+ * published yet.
+ */
+export async function checkLiveMinimumVersionPolicy(options = {}) {
+  const url = options.url ?? MINIMUM_VERSION_PUBLIC_URL;
+  const live = await fetchLiveMinimumVersionPolicy({ ...options, url });
+  if (!live.published) {
+    throw new Error(
+      `${url} is not published (HTTP ${live.httpStatus}). Publish it with npm run min-version:publish.`,
+    );
+  }
+  const { issuedAt, stable, beta } = live.policy;
+  return { issuedAt, stable, beta };
 }
 
 /**
@@ -278,12 +365,55 @@ function writePolicy(output, policy) {
   return fullPath;
 }
 
-async function main(argv) {
+/**
+ * @param {string[]} argv
+ * @param {{
+ *   now?: number,
+ *   fetchFn?: any,
+ *   runner?: any,
+ *   tempRoot?: string,
+ *   env?: Record<string, string | undefined>,
+ *   log?: (line: string) => void,
+ * }} [options]
+ */
+export async function main(
+  argv,
+  {
+    now = currentUnixSeconds(),
+    fetchFn,
+    runner,
+    tempRoot,
+    env,
+    log = (line) => console.log(line),
+  } = {},
+) {
   const [command, ...args] = argv;
+  if (command === "check-live") {
+    if (args.length > 0) {
+      throw new Error(
+        "Usage: min-version-policy.js check-live (no arguments).",
+      );
+    }
+    const live = await checkLiveMinimumVersionPolicy({
+      now,
+      fetchFn,
+      runner,
+      tempRoot,
+      env,
+    });
+    log(
+      `min-version:check: ok, the live policy is issuedAt ${live.issuedAt}, stable ${live.stable}, beta ${live.beta}, and its signature verifies.`,
+    );
+    return 0;
+  }
   if (command === "sign") {
     const options = parseSignArguments(args);
-    const policy = signMinimumVersionPolicy({ ...options, root: repoRoot });
-    verifyMinimumVersionPolicy({ root: repoRoot, policy });
+    const policy = signMinimumVersionPolicy({
+      ...options,
+      root: repoRoot,
+      now,
+    });
+    verifyMinimumVersionPolicy({ root: repoRoot, policy, now });
     const outputPath = writePolicy(options.output, policy);
     console.log(`Minimum-version policy signed and verified: ${outputPath}`);
     return 0;
@@ -299,13 +429,13 @@ async function main(argv) {
     } catch (error) {
       throw new Error(`Could not read policy JSON: ${messageOf(error)}`);
     }
-    validateMinimumVersionPolicy(policy);
-    verifyMinimumVersionPolicy({ root: repoRoot, policy });
+    validateMinimumVersionPolicy(policy, { now });
+    verifyMinimumVersionPolicy({ root: repoRoot, policy, now });
     console.log(`Minimum-version policy signature verified: ${policyPath}`);
     return 0;
   }
   throw new Error(
-    "Usage: min-version-policy.js sign --stable <semver> --beta <semver> --output <path> [--issued-at <unix-seconds>] | validate <policy.json>.",
+    "Usage: min-version-policy.js sign --stable <semver> --beta <semver> --output <path> [--issued-at <unix-seconds>] | validate <policy.json> | check-live.",
   );
 }
 

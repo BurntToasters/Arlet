@@ -102,6 +102,8 @@
     "release:updater-manifests": "dotenv -e .env -- node scripts/generate-updater-manifests.js",
     "min-version:sign": "dotenv -e .env -- node scripts/min-version-policy.js sign",
     "min-version:validate": "node scripts/min-version-policy.js validate",
+    "min-version:publish": "dotenv -e .env -- node scripts/publish-min-version.js",
+    "min-version:check": "node scripts/min-version-policy.js check-live",
     "validate:updater": "node scripts/validate-updater-manifest.js",
     "release:verify:draft": "dotenv -e .env -- node scripts/verify-release-draft.js",
     "release:verify:published": "dotenv -e .env -- node scripts/verify-release-published.js",

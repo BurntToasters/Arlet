@@ -119,7 +119,7 @@ jobs:
       - run: npm run licenses
       - name: Unsigned Tauri build (no bundle, no signing)
         # CI holds no release secrets; this binary is never published.
-        run: npx tauri build --no-bundle
+        run: npx tauri build --no-bundle -- --locked
       - name: Verify smoke binary
         shell: bash
         run: test -e "src-tauri/target/release/arlet.exe"
