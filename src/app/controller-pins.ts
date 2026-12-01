@@ -40,6 +40,25 @@ export function createControllerPins(
     }
   };
 
+  /**
+   * Shows `next` and saves it. A failed save restores `previous`, unless a
+   * later edit has already replaced the pins. setPins copies its input, so the
+   * check compares against the array the state actually holds.
+   */
+  const setAndPersistPins = async (
+    previous: readonly PinnedPlaylist[],
+    next: readonly PinnedPlaylist[],
+  ): Promise<void> => {
+    setPins(next);
+    const applied = getState().pins;
+    try {
+      await persistPins(next);
+    } catch (error) {
+      if (getState().pins === applied) setPins(previous);
+      throw error;
+    }
+  };
+
   const reload = async (): Promise<void> => {
     setPins(await loadPersistedPins(invokeFn));
     void resolveDetails();
@@ -183,8 +202,7 @@ export function createControllerPins(
     const next = pinned
       ? current.filter((pin) => pin.id !== trimmed)
       : [...current, { id: trimmed, source }];
-    setPins(next);
-    await persistPins(next);
+    await setAndPersistPins(current, next);
     void resolveDetails();
   };
 
@@ -192,8 +210,7 @@ export function createControllerPins(
     const current = getState().pins;
     if (!current.some((pin) => pin.id === id)) return;
     const next = current.filter((pin) => pin.id !== id);
-    setPins(next);
-    await persistPins(next);
+    await setAndPersistPins(current, next);
   };
 
   /**

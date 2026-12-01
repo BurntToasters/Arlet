@@ -264,14 +264,16 @@ export function LibraryDetailView({
     );
   }
 
+  const loadingNotice = (
+    <div className="library-feedback" role="status">
+      <LoaderCircle className="spin" aria-hidden="true" size={22} /> Loading{" "}
+      {copy.fallback.toLowerCase()}…
+    </div>
+  );
+
   if (loading) {
     if (kind === "artist") return <ArtistShelvesSkeleton />;
-    return (
-      <div className="library-feedback" role="status">
-        <LoaderCircle className="spin" aria-hidden="true" size={22} /> Loading{" "}
-        {copy.fallback.toLowerCase()}…
-      </div>
-    );
+    return loadingNotice;
   }
 
   if (detail.error && !resource && resources.length === 0) {
@@ -514,12 +516,17 @@ export function LibraryDetailView({
       ) : null}
       {isArtist ? (
         artistEmpty ? (
-          <EmptyState
-            icon={Disc3}
-            title="No albums found"
-            description="Apple Music did not return albums for this artist."
-            compact
-          />
+          // Albums and songs are still arriving; no empty state until they land.
+          detail.status === "loading" ? (
+            <ArtistShelvesSkeleton />
+          ) : (
+            <EmptyState
+              icon={Disc3}
+              title="No albums found"
+              description="Apple Music did not return albums for this artist."
+              compact
+            />
+          )
         ) : (
           <ArtistShelves
             shelves={artistShelves}
@@ -539,6 +546,8 @@ export function LibraryDetailView({
           parentId={id}
           parentSource={playbackSource}
         />
+      ) : detail.status === "loading" ? (
+        loadingNotice
       ) : (
         <EmptyState
           icon={DetailIcon}

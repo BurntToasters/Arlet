@@ -454,7 +454,7 @@ button.search-row {
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--accent-fill);
   color: #fff;
 }
 .song-row-artwork-overlay {

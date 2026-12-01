@@ -5,6 +5,8 @@
   --content-max: 1180px;
   --accent: #f06b58;
   --accent-strong: #dd513e;
+  --accent-fill: #c8402e;
+  --accent-fill-strong: #b23827;
   --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
   --accent-ink: #fff9f7;
   --surface-base: #f4f4f3;
@@ -22,7 +24,7 @@
   --surface-active: color-mix(in srgb, var(--accent) 12%, transparent);
   --text: #17181b;
   --text-muted: #67686e;
-  --text-faint: #8f9097;
+  --text-faint: #6e6f76;
   --border: rgba(21, 22, 24, 0.1);
   --border-strong: rgba(21, 22, 24, 0.17);
   --danger: #c83d38;
@@ -64,7 +66,7 @@
   --surface-active: color-mix(in srgb, var(--accent) 20%, transparent);
   --text: #f3f3f1;
   --text-muted: #a8a8aa;
-  --text-faint: #77787d;
+  --text-faint: #8b8c91;
   --border: rgba(255, 255, 255, 0.11);
   --border-strong: rgba(255, 255, 255, 0.18);
   --danger: #ff8175;
@@ -95,7 +97,7 @@
     --surface-active: color-mix(in srgb, var(--accent) 20%, transparent);
     --text: #f3f3f1;
     --text-muted: #a8a8aa;
-    --text-faint: #77787d;
+    --text-faint: #8b8c91;
     --border: rgba(255, 255, 255, 0.11);
     --border-strong: rgba(255, 255, 255, 0.18);
     --danger: #ff8175;

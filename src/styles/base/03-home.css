@@ -87,13 +87,13 @@
 
 .primary-button {
   padding: 0 14px;
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--accent-ink);
   box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
 .primary-button:hover:not(:disabled) {
-  background: var(--accent-strong);
+  background: var(--accent-fill-strong);
   transform: translateY(-1px);
 }
 

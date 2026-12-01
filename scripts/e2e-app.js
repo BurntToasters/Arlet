@@ -47,6 +47,7 @@ import { runPolish } from "./e2e-polish.js";
 import { runDiscovery } from "./e2e-discovery.js";
 import { runArtwork } from "./e2e-artwork.js";
 import { runAccountSession } from "./e2e-account-session.js";
+import { runCloudResilience } from "./e2e-cloud-resilience.js";
 import { runCatalogExtras } from "./e2e-catalog-extras.js";
 import { runAuditFixes } from "./e2e-audit-fixes.js";
 import { runAuditRegressions } from "./e2e-audit-regressions.js";
@@ -55,7 +56,7 @@ import { runHandoffSettingsRegressions } from "./e2e-handoff-settings-regression
 import { runUiAudit } from "./e2e-ui-audit.js";
 import { runExplicitContent } from "./e2e-explicit-content.js";
 import { runSessionRestore } from "./e2e-session-restore.js";
-import { sleep } from "./e2e-helpers.js";
+import { blockFixtureUrls, sleep } from "./e2e-helpers.js";
 import { connectCdp, findPageTarget } from "./e2e-cdp.js";
 import { withE2eProfileSetup } from "./e2e-profile.js";
 import { startForegroundMonitor } from "./e2e-foreground.js";
@@ -194,6 +195,7 @@ const SCENARIO_REGISTRY = [
   ["musickit-parity", runMusicKitParity],
   ["ui-audit", runUiAudit],
   ["explicit-content", runExplicitContent],
+  ["cloud-resilience", runCloudResilience],
   ["mandatory-update", runMandatoryUpdatePlayback],
   // Last in the full suite because it signs out at the end.
   ["session-restore", runSessionRestore],
@@ -1380,9 +1382,7 @@ async function reconnectAfterRestart({ page: oldPage, pid }) {
 /** Blocks Apple's MusicKit script and injects the fixture for the page's next load. */
 async function injectMusicFixture(page) {
   await page.send("Network.enable");
-  await page.send("Network.setBlockedURLs", {
-    urls: ["*js-cdn.music.apple.com*"],
-  });
+  await blockFixtureUrls(page);
   await page.send("Page.enable");
   const fixtureScript = await page.send(
     "Page.addScriptToEvaluateOnNewDocument",
@@ -3488,6 +3488,9 @@ async function run() {
         const scenario = scenarioByName.get(name);
         if (!scenario) continue;
         try {
+          // A scenario that lifted the CDN block (or a restart that left it
+          // off) must not hand the next scenario the real MusicKit.
+          await blockFixtureUrls(page);
           // A menu left open by the previous scenario would intercept clicks.
           await page.evaluate(
             'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;',

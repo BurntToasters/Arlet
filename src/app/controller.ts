@@ -108,6 +108,7 @@ import {
 import { createCatalogLoaders } from "./controller-catalog.ts";
 import { createMusicKitStartup } from "./controller-musickit.ts";
 import { createControllerDiagnostics } from "./controller-diagnostics.ts";
+import { exitMiniPlayer } from "./mini-player.ts";
 
 export type { DetailLoadOptions } from "./library-loader.ts";
 
@@ -387,8 +388,27 @@ export function createAppController(
     requireMusic: requirePlayableMusic,
   });
   let stopMinimumVersionChecks: (() => void) | undefined;
+  // Tracks the current activation so the leave-mini and check run once each
+  // per null-to-active change, not on every notification while it stays on.
+  let requirementActive = false;
   const stopRequiredUpdatePause = subscribeUpdateRequirement(() => {
-    if (!isUpdateRequired()) return;
+    if (!isUpdateRequired()) {
+      requirementActive = false;
+      return;
+    }
+    if (!requirementActive) {
+      requirementActive = true;
+      // The gate is not rendered in the mini player, so leave it first.
+      void exitMiniPlayer().catch((error: unknown) => {
+        log(
+          `Required-update mini player exit failed: ${safeErrorMessage(error)}`,
+        );
+      });
+      // Runs even with auto-check off, so the gate can resolve on its own.
+      void updater.checkNow().catch((error: unknown) => {
+        log(`Required-update check failed: ${safeErrorMessage(error)}`);
+      });
+    }
     // The requirement can arrive while a queue is already playing or still
     // being prepared. pause() also invalidates any pending start request.
     void playback.pause().catch((error: unknown) => {

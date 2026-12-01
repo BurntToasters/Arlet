@@ -8,6 +8,7 @@ import {
   type UpdateRequirement,
 } from "../platform/min-version.ts";
 import { quitArlet } from "../platform/quit.ts";
+import { openAboutLink } from "../platform/support.ts";
 import { reportActionError } from "./action-errors.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
 
@@ -55,6 +56,10 @@ export function UpdateRequiredDialog(): JSX.Element | null {
   const quit = (): void => {
     void quitArlet().catch(reportActionError);
   };
+  // Manual download is the fallback when the updater fails or finds nothing.
+  const downloadManually = (): void => {
+    void openAboutLink("releases").catch(reportActionError);
+  };
 
   return (
     <div className="update-modal-scrim" role="presentation">
@@ -63,6 +68,7 @@ export function UpdateRequiredDialog(): JSX.Element | null {
         className="update-modal"
         role="alertdialog"
         aria-modal="true"
+        tabIndex={-1}
         aria-busy={checking}
         aria-labelledby="update-required-title"
         aria-describedby="update-required-description"
@@ -99,6 +105,13 @@ export function UpdateRequiredDialog(): JSX.Element | null {
               className={checking ? "spin" : undefined}
             />
             Check for updates
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={downloadManually}
+          >
+            Download manually
           </button>
           <button className="secondary-button" type="button" onClick={quit}>
             Quit Arlet

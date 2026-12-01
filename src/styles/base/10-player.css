@@ -130,7 +130,8 @@
     background var(--duration-fast) var(--ease-standard);
 }
 .play-button:hover:not(:disabled) {
-  background: var(--accent);
+  background: var(--accent-fill);
+  color: var(--accent-ink);
   transform: scale(1.05);
 }
 .player-progress {

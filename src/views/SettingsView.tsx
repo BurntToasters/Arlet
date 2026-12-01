@@ -732,7 +732,10 @@ export function SettingsView(): JSX.Element {
           </div>
           <dl className="shortcut-list">
             {SHORTCUT_HELP.map((entry) => (
-              <div key={entry.keys} className="shortcut-row">
+              <div
+                key={`${entry.keys}:${entry.action}`}
+                className="shortcut-row"
+              >
                 <dt>
                   <kbd>{entry.keys}</kbd>
                 </dt>

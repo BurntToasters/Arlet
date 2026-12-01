@@ -403,6 +403,19 @@ function useAppControllerForLayout(): AppController {
   return useAppController();
 }
 
+function UpdateModals(): JSX.Element | null {
+  // The mini player is too small for these dialogs, so they render only in
+  // the normal shell; the required-update exit is handled by the controller.
+  const state = useAppSlices("ui");
+  if (state.ui.miniPlayer) return null;
+  return (
+    <>
+      <UpdateReadyModal />
+      <UpdateRequiredDialog />
+    </>
+  );
+}
+
 export function App({
   controller,
   router,
@@ -411,8 +424,7 @@ export function App({
   return (
     <AppProvider controller={controller} router={router}>
       <AppLayout diagnosticsStore={diagnosticsStore} />
-      <UpdateReadyModal />
-      <UpdateRequiredDialog />
+      <UpdateModals />
     </AppProvider>
   );
 }

@@ -1,6 +1,12 @@
 import { installAuthPopupProbe, isAuthorized } from "../musickit/auth.ts";
-import type { initializeMusicKit } from "../musickit/bootstrap.ts";
-import { developerTokenExpiry } from "../musickit/token.ts";
+import {
+  probeMusicKitScript,
+  type initializeMusicKit,
+} from "../musickit/bootstrap.ts";
+import {
+  createNativeTokenProvider,
+  developerTokenExpiry,
+} from "../musickit/token.ts";
 import { setUserTokenGuard } from "../musickit/catalog.ts";
 import { normalizeTrack } from "../musickit/normalize.ts";
 import { registerMusicKitEvents } from "../musickit/events.ts";
@@ -36,6 +42,34 @@ import type { createSleepTimer } from "./sleep-timer.ts";
 
 /** Reloads at most this often when the connection returns after a failed init. */
 const ONLINE_RELOAD_DEBOUNCE_MS = 30_000;
+
+/** Delay before each recovery tick after a failed start; the last one repeats. */
+const RECOVERY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000, 600_000];
+/** Bounds the script probe so a hung request cannot stall the schedule. */
+const RECOVERY_PROBE_TIMEOUT_MS = 10_000;
+/** Survives the reload a recovery tick triggers, so back-off continues. */
+const RECOVERY_ATTEMPT_KEY = "arlet-musickit-recovery-attempt";
+
+function readRecoveryAttempt(): number {
+  try {
+    const attempt = Number(sessionStorage.getItem(RECOVERY_ATTEMPT_KEY));
+    return Number.isInteger(attempt) && attempt >= 0 ? attempt : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeRecoveryAttempt(attempt: number): void {
+  try {
+    sessionStorage.setItem(RECOVERY_ATTEMPT_KEY, String(attempt));
+  } catch {
+    // Without storage the back-off restarts after a reload.
+  }
+}
+
+function isUpdateRequired(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "UPDATE_REQUIRED";
+}
 
 /**
  * Reloads the app when the window comes back online, so a MusicKit init that
@@ -105,6 +139,57 @@ export function createMusicKitStartup(
   let restoreAuthProbe: (() => void) | undefined;
   let stopMusicKitEvents: (() => void) | undefined;
   let stopOnlineReload: (() => void) | undefined;
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  // Bumped on every stop or reschedule so a tick already awaiting a token
+  // cannot act on a schedule that has since been replaced.
+  let recoveryGeneration = 0;
+
+  const stopRecovery = (): void => {
+    recoveryGeneration += 1;
+    clearTimeout(recoveryTimer);
+    recoveryTimer = undefined;
+  };
+
+  const scheduleRecovery = (): void => {
+    stopRecovery();
+    const attempt = readRecoveryAttempt();
+    const delay =
+      RECOVERY_DELAYS_MS[Math.min(attempt, RECOVERY_DELAYS_MS.length - 1)];
+    recoveryTimer = setTimeout(() => void runRecoveryTick(), delay);
+  };
+
+  /**
+   * Reloads only when a token can be fetched and Apple's script is reachable
+   * or already present. Otherwise the next, longer delay is scheduled.
+   */
+  const runRecoveryTick = async (): Promise<void> => {
+    recoveryTimer = undefined;
+    const generation = recoveryGeneration;
+    const attempt = readRecoveryAttempt();
+    writeRecoveryAttempt(attempt + 1);
+    let tokenReady = false;
+    try {
+      await createNativeTokenProvider().getToken();
+      tokenReady = true;
+    } catch (error) {
+      // An update is required, so reloading cannot help and would loop.
+      if (isUpdateRequired(error)) return;
+    }
+    if (generation !== recoveryGeneration) return;
+    const scriptReady =
+      tokenReady &&
+      (Boolean(window.MusicKit) ||
+        (await probeMusicKitScript(
+          AbortSignal.timeout(RECOVERY_PROBE_TIMEOUT_MS),
+        )));
+    if (generation !== recoveryGeneration) return;
+    if (scriptReady) {
+      log("Apple Music is reachable again. Reloading to retry.");
+      window.location.reload();
+      return;
+    }
+    scheduleRecovery();
+  };
 
   const initializeController = async (): Promise<void> => {
     playbackSession.start();
@@ -182,6 +267,8 @@ export function createMusicKitStartup(
       preferences.applyAutoplaySetting(instance);
       preferences.applyAudioQuality(instance);
       restoreAuthProbe = installAuthPopupProbe(log);
+      stopRecovery();
+      writeRecoveryAttempt(0);
       setInitializationState({ status: "ready" });
       log("MusicKit initialized successfully.");
       // Saved recents with no signed-in account belong to a session that
@@ -220,6 +307,8 @@ export function createMusicKitStartup(
       }
       stopOnlineReload?.();
       stopOnlineReload = reloadWhenOnline(now, log);
+      if (isUpdateRequired(error)) stopRecovery();
+      else scheduleRecovery();
       if (await library.enterOfflineMode()) {
         log("Showing the cached library offline.");
       }
@@ -228,7 +317,10 @@ export function createMusicKitStartup(
 
   return {
     initialize: initializeController,
-    stopOnlineReloadListener: (): void => stopOnlineReload?.(),
+    stopOnlineReloadListener: (): void => {
+      stopOnlineReload?.();
+      stopRecovery();
+    },
     stopMusicKitListeners: (): void => {
       stopMusicKitEvents?.();
       stopMusicKitEvents = undefined;

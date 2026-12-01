@@ -27,7 +27,10 @@ import {
   safeErrorMessage,
   type ControllerContext,
 } from "./controller-support.ts";
-import { createSessionHealth } from "./session-health.ts";
+import {
+  createSessionHealth,
+  isDeveloperTokenExpired,
+} from "./session-health.ts";
 import type { createCollectionPlayback } from "./collection-playback.ts";
 import type { createControllerPins } from "./controller-pins.ts";
 import type { createDiscovery } from "./discovery.ts";
@@ -262,12 +265,23 @@ export function createControllerAccount(
     if (clearError) throw clearError;
   };
 
+  const developerTokenExpired = (): boolean =>
+    isDeveloperTokenExpired(getState().developerTokenExpiresAt, now());
+
   /**
    * Apple rejected the sign-in (password change, revoked token). Playback is
    * handed back and the UI asks for a new sign-in. Nothing local is deleted.
    */
   /** Marks the session expired. Callers decide whether a transition blocks it. */
   const markSessionExpired = (reason: string): void => {
+    // An expired developer token makes Apple refuse every request, so the
+    // refusal is not a sign-in expiry and the user token stays valid.
+    if (developerTokenExpired()) {
+      log(
+        `Apple Music developer token expired; sign-in left as is (${reason}).`,
+      );
+      return;
+    }
     const { auth } = getState();
     if (auth.status !== "authorized" || auth.sessionExpired) return;
     collections.invalidate();
@@ -310,6 +324,7 @@ export function createControllerAccount(
   const sessionHealth = createSessionHealth({
     probe: () => probeUserToken(requireMusic()),
     onExpired: handleSessionExpired,
+    developerTokenExpired,
     epoch: () => accountGeneration,
     active: () => {
       const { auth } = getState();
@@ -370,7 +385,15 @@ export function createControllerAccount(
     handleSessionExpired("MusicKit no longer authorizes the session");
   };
 
+  const developerTokenExpiredError = (): Error =>
+    new Error(
+      "Arlet's Apple Music access has expired. Reconnect to refresh it.",
+    );
+
   const signIn = async (options: { reauth: boolean }): Promise<void> => {
+    // Checked before any state changes: the sign-in would fail anyway, and
+    // clearing account data first would lose it.
+    if (developerTokenExpired()) throw developerTokenExpiredError();
     if (
       getState().auth.pending ||
       signInAttempt !== undefined ||
@@ -430,6 +453,8 @@ export function createControllerAccount(
       const initialization = getState().initialization;
       const wasSessionExpired = getState().auth.sessionExpired === true;
       resetState();
+      // Recents are persisted; a switched Apple ID must not get them back.
+      clearRecentSearches();
       setPins([]);
       if (options.reauth) {
         // Keep the re-auth transition visible until every persisted category
@@ -528,6 +553,7 @@ export function createControllerAccount(
   };
 
   const reauthorize = async (): Promise<void> => {
+    if (developerTokenExpired()) throw developerTokenExpiredError();
     if (getState().auth.pending || accountTransitions > 0) return;
     const signOutAtStart = signOutGeneration;
     const instance = requireMusic();
