@@ -157,6 +157,11 @@ of the shell, or still has a fixture hold, delay, or rejection set. The runner
 then restores those fixture controls to defaults but does not repair app state,
 so the failing check names the scenario that leaked.
 
+Scenarios must restore network blocks with `blockFixtureUrls` from
+`scripts/e2e-helpers.js`, never `Network.setBlockedURLs` with `urls: []`, because
+the fixture depends on Apple's CDN block and lifting it lets the real MusicKit load
+on the next reload. The runner re-applies the fixture block before every scenario.
+
 It also writes `screenshot-offline.png`. CI runs this gate on Windows x64 and
 uploads the report as the `e2e-report` artifact.
 
@@ -1980,6 +1985,98 @@ The legacy override helper remains unimported by production code. The scenario
 checks rendered options, persisted legacy settings, queue transitions, and the
 absence of account-policy writes; it does not claim that a fixture proves
 Apple's protected playback behavior.
+
+## Mandatory update
+
+`runMandatoryUpdatePlayback` in `scripts/e2e-app.js` is the `mandatory-update`
+scenario. In the full suite it runs after `explicit-content` and before
+`session-restore`, which signs out. It drives the token fixture's signed
+minimum-version policy (`tokenFixture.setMinimumPolicy`), so it needs no Apple
+account and plays only the fixture.
+
+The scenario starts Fixture Album with **Play all**, then publishes a signed
+policy whose beta floor is `99.0.0-beta.1`, opens Settings, and clicks **Check
+now**. With the update-required dialog up, it checks that:
+
+- playback pauses and the Windows media session disables play, next, and
+  previous;
+- Ctrl+ArrowRight, the in-page Play and Next buttons, and the
+  `windows-media-control` play and next events cause no play or next transition
+  in the MusicKit fixture;
+- Escape does not dismiss the dialog;
+- the app fetched the policy again while the gate was shown.
+
+It then publishes a newer signed policy with beta floor `0.0.0-beta.1`, which
+turns enforcement off for the beta family, clicks **Check for updates** in the
+dialog, and expects the dialog to clear after another policy fetch. The policy
+is reset to `null` at the end.
+
+Checks recorded:
+
+- `mandatory-update scenario loads its playback fixture` (recorded only when
+  the album does not load);
+- `mandatory-update scenario starts active playback`;
+- `required policy pauses playback and blocks keyboard, app, and Windows media controls`;
+- `a newer signed policy clears the live listening gate`.
+
+The scenario writes `screenshot-mandatory-update-paused.png` to the artifact
+folder while the dialog is open. Its check details, including the fixture
+transitions, media-session state, and policy request counts, are in
+`report.json`.
+
+## Cloud resilience
+
+`runCloudResilience` in `scripts/e2e-cloud-resilience.js` is the
+`cloud-resilience` scenario. In the full suite it runs after `explicit-content`
+and before `mandatory-update`. It answers `get_developer_token` through an init
+script that reads a `sessionStorage` entry on each call (the IPC request is
+caught at `ipc.localhost`), and it shortens only the five-minute minimum-version
+poll. It needs no Apple account and plays only the fixture.
+
+Failure modes it guards against:
+
+- An expired developer token marks the sign-in expired: the "Sign in again"
+  notice or "Sign in needed" appears, or pins are cleared.
+- The expiry notice does not show "expired" with Reconnect at the token's
+  boundary.
+- A failed token command at startup shows no offline banner, or no recovery
+  tick reloads once the command works. The window is 75 s: the first tick is
+  30 s after the failure.
+- A required update leaves the window in the mini player, the dialog's three
+  actions fall outside the viewport, or a newer signed policy does not clear
+  the gate.
+
+The checks, in order:
+
+1. `expired developer token does not expire the sign-in`: a synthetic token
+   with `exp` about 25 s after the reload. After it expires, the connection
+   menu's **Refresh current view** runs with `/v1/me` refused as 401. Expects
+   the expiry notice (text with "expired" and a Reconnect button), no
+   "Sign in again" notice, no "Sign in needed", and the pins kept in the
+   sidebar and on disk.
+2. `failed token command recovers without a click`: the command fails with
+   `NETWORK`, which shows `.offline-banner`. The flag is cleared in the page
+   without a click, and the recovery tick reloads the app within 75 s. Expects
+   MusicKit configured and the title "Connected".
+3. `required update leaves the mini player`: enters mini mode with **Play all**
+   playing, publishes a signed policy with beta floor `99.0.0-beta.1`, and
+   waits for the shortened poll. Expects the normal shell and the update dialog,
+   with **Check for updates**, **Download manually**, and **Quit Arlet** inside
+   the window viewport.
+4. `a newer signed policy clears the required-update gate`: publishes
+   `0.0.0-beta.1`, clicks **Check for updates**, and expects the dialog gone.
+
+Every injection is removed, the policy is relaxed and then unset, and the app
+reloads signed in before the scenario ends. A final check,
+`cloud resilience ends signed in and healthy for the next scenario`, records
+that state.
+
+The scenario writes `screenshot-cloud-resilience-token-expired.png`,
+`screenshot-cloud-resilience-offline.png`,
+`screenshot-cloud-resilience-recovered.png`, and
+`screenshot-cloud-resilience-update-mini.png` to the artifact folder. Its
+details, including the recovery time, the `/v1/me` probes after expiry, and the
+dialog rectangles, are in `report.json`.
 
 ## Release-only evidence
 

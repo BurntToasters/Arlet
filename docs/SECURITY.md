@@ -4,16 +4,20 @@
 
 Tauri capabilities are a real boundary, not documentation. Permissions are
 granted per window label in `src-tauri/capabilities/`; the default set covers
-only version, window management, updater, clipboard text, the
-library cache (fixed Rust commands, no SQL), settings, pins, the saved
+only version, window management, updater, the signed minimum-version status
+(`min_version_status`), clipboard text (read only through `paste_clipboard_text`,
+written through `clipboard-manager:allow-write-text`), the library cache (fixed Rust commands, no SQL), settings, pins, the saved
 playback session (fixed load/save/delete commands, size- and item-capped),
 logging, window effects, the Windows media session, opening the diagnostic
 window, and full-screen toggling for Now Playing (`core:window:allow-set-fullscreen`
-and `core:window:allow-is-fullscreen`). Browser opening is limited to one fixed
+and `core:window:allow-is-fullscreen`), and the mini player on/off and
+always-on-top commands. Browser opening is limited to one fixed
 command and two validated links: `open_support_page` (no arguments,
 `https://rosie.run/support`), `open_about_link`, which accepts only
-`project`, `release_notes`, or `license` and builds its GitHub URL in
-Rust, so web content cannot choose a URL, and `open_subscribe_link`. All three
+`project`, `release_notes`, `license`, or `releases` and builds its GitHub URL in
+Rust, so web content cannot choose a URL, and `open_subscribe_link`. The
+`releases` link opens the fixed index `https://github.com/BurntToasters/Arlet/releases`,
+not a tag page. All three
 go through `open_in_default_browser`. `open_subscribe_link` takes one URL, the
 MusicKit subscription deeplink, and is the only command that opens a page
 chosen by the webview; its rules are below. It is also used for "Edit in Apple
@@ -76,7 +80,9 @@ first.
   `https://music-api.arlet.rosiecdn.win/musickit/arlet-token.json`, in
   `src-tauri/src/hosted_token.rs`. The request is made in Rust, not by the
   webview, so it needs no CSP or capability entry. It is the one outbound
-  request a release build adds on every launch. `get_developer_token` serves
+  request a release build makes on every launch. The signed minimum-version
+  policy is fetched from the same host; see "Minimum-version policy" below.
+  `get_developer_token` serves
   only the verified token, never the user's environment.
 - The download is HTTPS only, follows no redirects, sends no cookies, uses the
   system proxy settings, and is capped at 5 seconds and 16 KiB. The file is
@@ -113,6 +119,27 @@ first.
 - Mint on a machine that holds the `.p8`, and copy only the JWT to the machine
   that runs `npm run token:publish`.
 
+## Minimum-version policy
+
+Release builds fetch the signed minimum-version policy from the token host,
+`https://music-api.arlet.rosiecdn.win/musickit/min-version.json`, in Rust
+(`src-tauri/src/min_version.rs`). A refresh runs at launch, from the
+five-minute frontend poll in `src/platform/min-version.ts`, and before each
+`get_developer_token` call; Rust refreshes at most once per five minutes, and
+a failed fetch keeps the last verified policy. Debug builds make no request.
+The download uses the token's limits: HTTPS only, no redirects, a 5-second
+timeout, the system proxy settings, and a 16 KiB cap.
+
+The file is `{ "issuedAt", "stable", "beta", "signature" }`. The signature is
+made with the Tauri updater key over the prefix `arlet-minimum-version-v1`, a
+newline, and the issued time and the two floors, and is checked against the
+pinned updater public key. A cached copy in local app data is verified again
+on every read. Only a newer `issuedAt` replaces the policy in use. A stable
+install is held to the stable floor; a beta install is held to the beta
+floor. A floor of `0.0.0` disables enforcement for that family. When the
+installed version is below its floor, `get_developer_token` returns
+`UPDATE_REQUIRED`.
+
 ## Logging
 
 Auth data is toxic: Apple passwords, Music User Tokens, developer private
@@ -142,7 +169,9 @@ Subresource Integrity because Apple updates it in place. The mitigation is to
 keep the grant small: the webview has no generic SQL, filesystem, shell,
 dialog, notification, or process access, and the library cache is reachable
 only through fixed, size-bounded commands (`src-tauri/src/library_cache.rs`).
-Clipboard read remains for paste in the context menu. Window permissions are
+Clipboard text is read only through the fixed `paste_clipboard_text` command,
+which the context-menu Paste action calls; the generic clipboard read
+permission is not granted. Window permissions are
 the ones the custom title bar uses, the full-screen pair Now Playing uses
 (`set-fullscreen`, `is-fullscreen`), and `set-size` for the native E2E.
 Tauri's isolation pattern is the next step if the grant ever needs to grow.
@@ -191,8 +220,15 @@ any disk or OS call:
   rejected; positions are clamped to the duration.
 - `set_snap_overlay_bounds`: integers within ±1,000,000, dimensions up to 16,384.
 - `set_window_fx`: exactly `acrylic`, `mica`, or `solid`.
-- `open_about_link`: exactly `project`, `release_notes`, or `license`; the URL
-  is built in Rust.
+- `open_about_link`: exactly `project`, `release_notes`, `license`, or
+  `releases`; the URL is built in Rust.
+- `set_mini_player(enabled)` and `set_mini_player_on_top(on_top)`: one boolean
+  each. They change only the main window's geometry and always-on-top state,
+  and the on-top call does nothing outside mini mode
+  (`src-tauri/src/mini_player.rs`).
+- `paste_clipboard_text()`: no arguments. It returns the clipboard's text to
+  the context-menu Paste action, which calls it only after a trusted click in
+  an editable field (`src-tauri/src/clipboard_paste.rs`).
 - `open_subscribe_link(url)`: `subscribe_link_url` in `src-tauri/src/commands.rs`
   accepts only a URL that passes all of these: at most 2048 bytes; no spaces or
   control characters; an `https` scheme (case-insensitive); no `@` (userinfo);
@@ -206,7 +242,8 @@ any disk or OS call:
   and opens nothing. The "Edit in Apple Music" link passes the same checks; its
   playlist ID is validated in the controller before the URL is built.
 - No argument from the page: `open_support_page`, `open_music_diagnostic`,
-  `get_app_info`, `get_developer_token`, `get_beta_updater_target`,
+  `get_app_info`, `get_developer_token`, `min_version_status`,
+  `get_beta_updater_target`,
   `get_log_dir`, `clear_logs`, `supports_window_fx`, `reset_settings`,
   `clear_windows_media_session`, `quit_ready`, `quit_app`, `restart_app`.
   Each command returns fixed data or acts on fixed paths.
