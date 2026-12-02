@@ -318,12 +318,13 @@ npm run release:publish          # verifies, publishes, then syncs a beta feed a
 npm run release:verify:published # downloads live updater metadata and validates it
 ```
 
-For a beta, `release:sign:gpg` (part of `release:win`) signs and uploads the
-draft but does not change the beta feed. Beta clients poll `/releases/latest`,
-so the beta manifests are copied there only after the beta is published:
-`release:publish` runs the sync once GitHub confirms the published prerelease.
-If that sync fails, the publish exits non-zero; retry it with
-`npm run release:sync-beta-manifests`.
+For a beta, `release:sign:gpg` (part of `release:win`) copies the beta
+manifests to `/releases/latest` as soon as the beta is signed and uploaded, as
+Zinnia does, so beta users see it without a separate step. Until the draft is
+published its installer URLs return 404; the app's beta updater retries
+briefly and then reports the failure, so publish the draft promptly.
+`release:publish` syncs again after GitHub confirms the published prerelease.
+If a sync fails, retry it with `npm run release:sync-beta-manifests`.
 
 For a stable release, `release:publish` checks for a newer published beta after
 it publishes. Stable publishing moves `/releases/latest` to the stable version,
@@ -354,9 +355,8 @@ tag.
 
 Stable releases upload all six files to the published stable release, which
 is GitHub's `/releases/latest` alias. Beta releases upload all six files to
-their prerelease tag. After the beta is published, the four beta manifests are
-transactionally copied onto the latest stable release; this never happens while
-the beta is still a draft.
+their prerelease tag, and the signing step then transactionally copies the
+four beta manifests onto the latest stable release (again after publishing).
 A GitHub asset lock, staging names, adjacent rename swap,
 rollback, and orphan cleanup protect the live beta feed while multiple release
 VMs are active. If publication or the post-publish sync loses connectivity,

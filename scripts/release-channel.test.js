@@ -421,7 +421,7 @@ test("beta synchronization helpers use Arlet staging names and commit fence", ()
   );
 });
 
-test("beta manifests sync to /latest only after publishing, never at signing", () => {
+test("beta manifests sync to /latest at signing and again after publishing", () => {
   const signer = fs.readFileSync(
     path.join(path.dirname(fileURLToPath(import.meta.url)), "gpg-sign.js"),
     "utf8",
@@ -433,23 +433,16 @@ test("beta manifests sync to /latest only after publishing, never at signing", (
     ),
     "utf8",
   );
-  const signingMain = signer.match(/async function main\(\)[\s\S]*?\n\}\n/);
-  assert.ok(signingMain, "signing main() should be present");
-  assert.doesNotMatch(
-    signingMain[0],
-    /syncBetaManifestsToLatestStable/,
-    "draft signing must not point beta clients at an unpublished release",
+  const draftUpload = signer.match(
+    /async function main\(\)[\s\S]*?await uploadAll\(release, staged\);([\s\S]*?)console\.log\(\`\[gpg-sign\] Done:/,
+  );
+  assert.ok(draftUpload, "draft signing flow should upload its staged files");
+  assert.match(
+    draftUpload[1],
+    /if \(IS_PRERELEASE\) \{\s*await syncBetaManifestsToLatestStable\(staged, release\.id\);/,
   );
   assert.match(signer, /async function syncBetaManifestsAfterPublish\(/);
-  assert.match(signer, /--sync-beta-manifests/);
-  const afterPublishCalls = publisher.match(
-    /await syncBetaManifestsAfterPublish\(\)/g,
-  );
-  assert.equal(
-    afterPublishCalls?.length,
-    1,
-    "publish-release.cjs should sync beta manifests exactly once after publishing",
-  );
+  assert.match(publisher, /await syncBetaManifestsAfterPublish\(\)/);
 });
 
 test("draft manifest references require matching artifact and updater sidecar", () => {

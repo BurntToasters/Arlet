@@ -347,7 +347,7 @@ export async function verifyPublishedChecksums(manifestBodies) {
       ...[...group.artifacts.keys()].map((name) => `${name}.sig`),
       ...REQUIRED_MANIFEST_NAMES,
     ];
-    // Beta syncs replace a stable release's beta manifests after publishing,
+    // Beta syncs replace a stable release's beta manifests after signing,
     // so their signed checksums only held at publish time.
     const releaseTag = releaseKey.split("/").at(-1) ?? "";
     const mutable = releaseTag.includes("-beta.")
