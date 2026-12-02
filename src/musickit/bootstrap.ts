@@ -3,18 +3,59 @@ import {
   type DeveloperTokenProvider,
 } from "./token.ts";
 
+export const MUSICKIT_SCRIPT_URL =
+  "https://js-cdn.music.apple.com/musickit/v3/musickit.js";
+
+const MUSICKIT_LOAD_FAILED_MESSAGE =
+  "Arlet could not load Apple Music. Check your connection and try again.";
+
+/**
+ * Sends a HEAD request to Apple's script URL to learn whether it can be
+ * reached, so the script body is not downloaded again. Resolves true when the
+ * request completes and false when the network refuses it. The no-cors
+ * response is opaque, so a 404 also counts as reachable.
+ */
+export async function probeMusicKitScript(
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await fetch(MUSICKIT_SCRIPT_URL, {
+      method: "HEAD",
+      mode: "no-cors",
+      cache: "no-store",
+      signal,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function waitForMusicKit(timeoutMs = 10000): Promise<void> {
   if (window.MusicKit) return;
   return new Promise((resolve, reject) => {
-    const onLoaded = (): void => {
+    let settled = false;
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
       document.removeEventListener("musickitloaded", onLoaded);
-      reject(new Error("MusicKit JS did not load within timeout"));
-    }, timeoutMs);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onLoaded = (): void => finish();
+    const timer = setTimeout(
+      () => finish(new Error(MUSICKIT_LOAD_FAILED_MESSAGE)),
+      timeoutMs,
+    );
     document.addEventListener("musickitloaded", onLoaded, { once: true });
+    // A refused request means the script will not arrive, so fail now rather
+    // than at the timeout. The script may have loaded while the probe ran.
+    void probeMusicKitScript().then((reachable) => {
+      if (reachable) return;
+      if (window.MusicKit) finish();
+      else finish(new Error(MUSICKIT_LOAD_FAILED_MESSAGE));
+    });
   });
 }
 

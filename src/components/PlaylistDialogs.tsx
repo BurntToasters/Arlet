@@ -324,6 +324,13 @@ export function PlaylistDialogs(): JSX.Element | null {
       })
       .catch((reason: unknown) => {
         if (!isOpenDialog(generation)) return;
+        // Some batches were saved; leaving the form open would let a retry
+        // add them again. Close it and report how much was saved.
+        if (reason instanceof PlaylistPartialSaveError) {
+          closeDialog();
+          reportActionError(reason);
+          return;
+        }
         setBusy(false);
         setError(errorMessage(reason));
       });

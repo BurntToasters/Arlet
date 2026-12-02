@@ -23,25 +23,32 @@ frontend (src/, TS)  ──invoke()──▶  Rust commands (src-tauri/src/)
 `main.rs` is glue only (state registration, builder, command registry). Logic is
 split into focused modules:
 
-| Module                | Responsibility                                                                                                                                                           |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `commands.rs`         | App information, token serving, and the async `open_support_page` / `open_about_link` commands (URLs fixed in Rust)                                                      |
-| `hosted_token.rs`     | Release developer token: launch download from a fixed HTTPS URL, signature check, and the verified cache (`musickit-token.json`)                                         |
-| `token_policy.rs`     | Developer-token policy: ES256 JWT, integer `exp` not yet passed, no `origin` claim (hosted and debug tokens)                                                             |
-| `library_cache.rs`    | SQLite library cache behind fixed commands: WAL, a separate read-only connection for reads, immediate write transactions, schema migrations, deferred VACUUM when sparse |
-| `playback_session.rs` | Local-only queue snapshot with a size cap, restored paused after restart                                                                                                 |
-| `webview_recovery.rs` | Reloads/restarts after WebView2 process failures                                                                                                                         |
-| `pins.rs`             | Validated local playlist pins next to settings                                                                                                                           |
-| `windows_media.rs`    | System Media Transport Controls session and timeline                                                                                                                     |
-| `system_events.rs`    | Suspend and default-output-change pauses, emitted as the media "pause" command                                                                                           |
-| `music_diagnostic.rs` | Unprivileged `music.apple.com` webview (Phase 0 DRM probe)                                                                                                               |
-| `auth_popup.rs`       | Main-window creation and Apple auth popup allowlist                                                                                                                      |
-| `settings.rs`         | Settings load/save/reset with backup and startup parsing                                                                                                                 |
-| `window_state.rs`     | Main window size, position, and maximized state                                                                                                                          |
-| `tray.rs`             | System tray: playback commands, Show, and Quit                                                                                                                           |
-| `logging.rs`          | Opt-in (Debug Mode) rolling log with redaction; crash lines                                                                                                              |
-| `window_fx.rs`        | Windows Acrylic/Mica effects with Solid fallback                                                                                                                         |
-| `window_snap.rs`      | Native Windows Snap Layout maximize-button overlay                                                                                                                       |
+| Module                 | Responsibility                                                                                                                                                           |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `commands.rs`          | App information, token serving, and the async `open_support_page` / `open_about_link` commands (URLs fixed in Rust)                                                      |
+| `hosted_token.rs`      | Release developer token: launch download from a fixed HTTPS URL, signature check, and the verified cache (`musickit-token.json`)                                         |
+| `token_policy.rs`      | Developer-token policy: ES256 JWT, integer `exp` not yet passed, no `origin` claim (hosted and debug tokens)                                                             |
+| `min_version.rs`       | Signed minimum-version policy: floors verified with the updater key, a cached copy, and the `UPDATE_REQUIRED` gate in release builds                                     |
+| `library_cache.rs`     | SQLite library cache behind fixed commands: WAL, a separate read-only connection for reads, immediate write transactions, schema migrations, deferred VACUUM when sparse |
+| `playback_session.rs`  | Local-only queue snapshot with a size cap, restored paused after restart                                                                                                 |
+| `webview_recovery.rs`  | Reloads/restarts after WebView2 process failures                                                                                                                         |
+| `pins.rs`              | Validated local playlist pins next to settings                                                                                                                           |
+| `clipboard_paste.rs`   | The single fixed command that reads clipboard text for the context-menu Paste action                                                                                     |
+| `windows_media.rs`     | System Media Transport Controls session and timeline                                                                                                                     |
+| `system_events.rs`     | Suspend and default-output-change pauses, emitted as the media "pause" command                                                                                           |
+| `music_diagnostic.rs`  | Unprivileged `music.apple.com` webview (Phase 0 DRM probe)                                                                                                               |
+| `auth_popup.rs`        | Main-window creation and Apple auth popup allowlist                                                                                                                      |
+| `settings.rs`          | Settings load/save/reset with backup and startup parsing                                                                                                                 |
+| `app_paths.rs`         | App data, config, log, and WebView2 folders, with the isolated profile root for native E2E builds                                                                        |
+| `window_state.rs`      | Main window size, position, and maximized state                                                                                                                          |
+| `tray.rs`              | System tray: playback commands, Show, and Quit                                                                                                                           |
+| `autostart.rs`         | Launch at startup through the per-user `Run` key, started with `--autostart`                                                                                             |
+| `background_launch.rs` | E2E background launch (`ARLET_E2E_BACKGROUND=1`): the window never activates and stays behind other windows                                                              |
+| `logging.rs`           | Opt-in (Debug Mode) rolling log with redaction; crash lines                                                                                                              |
+| `window_fx.rs`         | Windows Acrylic/Mica effects with Solid fallback                                                                                                                         |
+| `window_snap.rs`       | Native Windows Snap Layout maximize-button overlay                                                                                                                       |
+| `mini_player.rs`       | Compact mini player: a size and always-on-top mode of the main window; the geometry is not saved                                                                         |
+| `thumbbar.rs`          | Taskbar thumbnail toolbar with Previous, Play/Pause, and Next, drawn at runtime                                                                                          |
 
 ## Frontend (`src/`)
 

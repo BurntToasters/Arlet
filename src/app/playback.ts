@@ -73,6 +73,7 @@ import { createPlayRequests, createPlayTracks } from "./playback-play.ts";
 import { createQueueInsert } from "./playback-insert.ts";
 import { createQueueContinuation } from "./queue-continuation.ts";
 import { beginQueueSetup } from "./queue-setup.ts";
+import { isUpdateRequired } from "../platform/min-version.ts";
 
 /**
  * Mutable playback bookkeeping shared by the playback modules. One instance
@@ -388,6 +389,15 @@ export function createPlayback(context: ControllerContext) {
     for (const listener of session.pauseListeners) listener();
   };
 
+  /** Cancels a transport continuation if policy changed while it awaited. */
+  const pauseIfUpdateRequired = (): boolean => {
+    if (!isUpdateRequired()) return false;
+    recordTransportIntent(false);
+    pausePlayback();
+    getMusic()?.pause();
+    return true;
+  };
+
   // Continuation refills go through `insert`, which is declared below; the
   // lookup happens only when a refill runs, after both exist.
   const continuation = createQueueContinuation(shared, {
@@ -396,7 +406,15 @@ export function createPlayback(context: ControllerContext) {
   });
   const { clearContinuation, maybeRefillQueue, appendContinuation, setRest } =
     continuation;
-  const { playTracks } = createPlayTracks(shared, continuation, requests);
+  const { playTracks: startTracks } = createPlayTracks(
+    shared,
+    continuation,
+    requests,
+  );
+  // This is the shared entry point for collection, restore, retry, and queue
+  // navigation plays, so one gate covers every path into MusicKit setQueue.
+  const playTracks: typeof startTracks = (...args) =>
+    isUpdateRequired() ? Promise.resolve(undefined) : startTracks(...args);
   const insert = createQueueInsert(shared, { playTracks });
   const { insertTracks } = insert;
 
@@ -961,6 +979,7 @@ export function createPlayback(context: ControllerContext) {
     currentStation: (): Station | undefined => session.station,
 
     async playStation(station: Station): Promise<void> {
+      if (pauseIfUpdateRequired()) return;
       if (getState().settings.explicitContent === "clean") {
         throw new Error(
           "Stations cannot be verified clean and will not play while Clean is on.",
@@ -1015,10 +1034,12 @@ export function createPlayback(context: ControllerContext) {
     },
 
     async playQueueItem(index: number): Promise<void> {
+      if (pauseIfUpdateRequired()) return;
       const instance = requireMusic();
       if (getState().settings.explicitContent === "clean") {
         const before = getState().playback;
         await enforceCleanQueue();
+        if (pauseIfUpdateRequired()) return;
         const after = getState().playback;
         if (!sameTrackIds(before.queue, after.queue)) {
           if (after.queue.length > 0 && before.status !== "playing") {
@@ -1186,6 +1207,7 @@ export function createPlayback(context: ControllerContext) {
     },
 
     async togglePlayback(): Promise<void> {
+      if (pauseIfUpdateRequired()) return;
       try {
         const instance = requireMusic();
         // A song still loading already shows as playing, so the press means
@@ -1201,6 +1223,7 @@ export function createPlayback(context: ControllerContext) {
           pausePlayback();
         } else {
           await enforceCleanQueue();
+          if (pauseIfUpdateRequired()) return;
           if (
             getState().settings.explicitContent === "clean" &&
             getState().playback.queue.length === 0
@@ -1211,6 +1234,7 @@ export function createPlayback(context: ControllerContext) {
           session.playPressedAt = session.pauseCount;
         }
         await toggle(instance);
+        pauseIfUpdateRequired();
       } catch (error) {
         log(`Toggle failed: ${errorMessage(error)}`);
         throw error;
@@ -1218,8 +1242,10 @@ export function createPlayback(context: ControllerContext) {
     },
 
     async play(): Promise<void> {
+      if (pauseIfUpdateRequired()) return;
       const instance = requireMusic();
       await enforceCleanQueue();
+      if (pauseIfUpdateRequired()) return;
       if (
         getState().settings.explicitContent === "clean" &&
         getState().playback.queue.length === 0
@@ -1229,6 +1255,7 @@ export function createPlayback(context: ControllerContext) {
       recordTransportIntent(true);
       session.playPressedAt = session.pauseCount;
       await instance.play();
+      pauseIfUpdateRequired();
     },
 
     async pause(): Promise<void> {
@@ -1298,10 +1325,12 @@ export function createPlayback(context: ControllerContext) {
     },
 
     async previous(): Promise<void> {
+      if (pauseIfUpdateRequired()) return;
       try {
         const before = getState().playback;
         if (getState().settings.explicitContent === "clean") {
           await enforceCleanQueue();
+          if (pauseIfUpdateRequired()) return;
           const after = getState().playback;
           if (
             (before.current || after.current) &&
@@ -1384,10 +1413,12 @@ export function createPlayback(context: ControllerContext) {
     },
 
     async next(): Promise<void> {
+      if (pauseIfUpdateRequired()) return;
       try {
         const before = getState().playback;
         if (getState().settings.explicitContent === "clean") {
           await enforceCleanQueue();
+          if (pauseIfUpdateRequired()) return;
           const after = getState().playback;
           if (
             (before.current || after.current) &&
@@ -1428,6 +1459,7 @@ export function createPlayback(context: ControllerContext) {
           if (session.queueRest.length > 0 || session.refilling) {
             maybeRefillQueue(true);
             await continuation.settleRefills();
+            if (pauseIfUpdateRequired()) return;
             const now = getState().playback;
             if (now.queueIndex + 1 < now.queue.length) {
               await playback.playQueueItem(now.queueIndex + 1);
@@ -1437,6 +1469,7 @@ export function createPlayback(context: ControllerContext) {
           log("Next with Repeat One: no next song.");
           return;
         }
+        if (pauseIfUpdateRequired()) return;
         await skipToNext(requireMusic());
       } catch (error) {
         log(`Next failed: ${errorMessage(error)}`);
@@ -1486,18 +1519,25 @@ export function createPlayback(context: ControllerContext) {
       }
     } else {
       const resumeAfterAuto =
-        policyChanged && shouldResumeAfterCleanVerification();
+        policyChanged &&
+        shouldResumeAfterCleanVerification() &&
+        !isUpdateRequired();
       if (policyChanged || autoplayChanged) {
         syncEffectiveAutoplay(getMusic());
       }
       cleanResumeIntent = undefined;
       const instance = getMusic();
       if (resumeAfterAuto && current.status === "paused" && instance) {
-        void instance.play().catch((error: unknown) => {
-          log(
-            `Resuming after Auto was selected failed: ${errorMessage(error)}`,
-          );
-        });
+        void instance
+          .play()
+          .then(() => {
+            if (isUpdateRequired()) instance.pause();
+          })
+          .catch((error: unknown) => {
+            log(
+              `Resuming after Auto was selected failed: ${errorMessage(error)}`,
+            );
+          });
       }
     }
   });

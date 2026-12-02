@@ -10,6 +10,36 @@
 | ------------------------ | --------------- |
 | `js-cdn.music.apple.com` | MusicKit JS CDN |
 
+### Startup Probe and Recovery Probe
+
+Before MusicKit has loaded, `probeMusicKitScript` (`src/musickit/bootstrap.ts`)
+sends one request to `https://js-cdn.music.apple.com/musickit/v3/musickit.js`
+with `method: "HEAD"`, `mode: "no-cors"`, and `cache: "no-store"`. It runs in
+the startup wait (`waitForMusicKit`) when `window.MusicKit` is not present yet,
+so a refused connection fails the wait early instead of at the 10-second
+timeout. The probe does not download the script body. A no-cors response is
+opaque, so any response, including a 404, counts as reachable; only a network
+failure counts as unreachable. The request is allowed by the `connect-src`
+`https://*.apple.com` entry in `src-tauri/tauri.conf.json`.
+
+The recovery timer in `src/app/controller-musickit.ts` sends the same probe
+(see Recovery After a Failed Start below).
+
+### Recovery After a Failed Start
+
+After a failed MusicKit start, `src/app/controller-musickit.ts` schedules
+recovery ticks 30 s, 60 s, 2 min, and 5 min later, then every 10 min. The
+attempt count is kept in `sessionStorage` under `arlet-musickit-recovery-attempt`,
+so the back-off continues across the reload a tick can trigger. A successful
+start stops the timer and resets the count to 0.
+
+Each tick asks the token provider for a developer token (`get_developer_token`).
+If MusicKit is not present, it also sends the probe above, bounded by a 10 s
+abort. The window reloads only when the token request succeeds and either
+MusicKit is present or the probe reports the script reachable. Otherwise the
+next tick is scheduled. A token failure with `UPDATE_REQUIRED` stops the timer,
+because a reload cannot clear an update gate.
+
 ## Connect/API Endpoints
 
 | Domain                      | Purpose         |
@@ -103,6 +133,24 @@ The request is HTTPS only, with no redirects, no cookies, a 5 s total timeout,
 and a 16 KiB body cap. A verified copy is cached locally, so the app can serve
 the token offline until it expires. E2E builds can point this at a loopback
 HTTP fixture; ordinary builds cannot.
+
+## Native Minimum-Version Policy (Rust, Release Builds)
+
+Rust also makes this request, from `src-tauri/src/min_version.rs`. It runs at
+launch (the frontend starts its policy check from `src/platform/min-version.ts`
+when the controller initializes), on each five-minute poll after that, and
+before each release `get_developer_token` call. Rust refreshes at most once per
+five minutes, and a failed fetch is retried on the next check. Debug builds
+make no request.
+
+| Domain                         | Purpose                                                         |
+| ------------------------------ | --------------------------------------------------------------- |
+| `music-api.arlet.rosiecdn.win` | Signed minimum-version policy, `GET /musickit/min-version.json` |
+
+It uses the same client as the token download: HTTPS only, no redirects, a 5 s
+total timeout, the system proxy settings, and a 16 KiB body cap. The file is
+verified against the updater public key before it is used, and the last
+verified copy is cached locally and kept through outages.
 
 ## Notes
 

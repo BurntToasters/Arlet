@@ -376,12 +376,23 @@ mod platform {
         }
     }
 
+    /// Byte length of a `size` x `size` 1-bit mask, with each row padded to a 16-bit boundary.
+    fn monochrome_mask_len(size: i32) -> Option<usize> {
+        let size = u32::try_from(size).ok().filter(|size| *size > 0)?;
+        let row_bytes = size.checked_add(15)? / 16 * 2;
+        let len = row_bytes.checked_mul(size)?;
+        usize::try_from(len).ok()
+    }
+
     /// Builds a square icon from a white glyph, with its coverage as alpha.
     fn create_icon(size: i32, draw: fn(HDC, i32)) -> Result<HICON, String> {
+        let mask_len =
+            monochrome_mask_len(size).ok_or_else(|| "Invalid taskbar icon size".to_string())?;
         let color = create_color_bitmap(size, draw)?;
         // A 32-bit icon takes its transparency from alpha, so the mask stays clear.
-        let mask_bits = vec![0u8; (size * 4) as usize];
-        // SAFETY: `mask_bits` holds word-aligned monochrome rows for sizes up to 32.
+        let mask_bits = vec![0u8; mask_len];
+        // SAFETY: `mask_bits` holds `size` rows, each padded to a 16-bit boundary, which is
+        // the layout CreateBitmap reads for a 1-bpp mask of this size.
         let mask = unsafe { CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast())) };
         if mask.0.is_null() {
             // SAFETY: `color` was created above and is not yet owned by an icon.
@@ -539,5 +550,39 @@ mod platform {
                 Shape::Rect(11, 3, 13, 13),
             ],
         );
+    }
+
+    // Failure modes the mask-length tests must catch:
+    // - a row length without the 16-bit (WORD) padding gives a buffer that is too
+    //   small for sizes that are not multiples of 16 (20, 24, 36, 40), so
+    //   CreateBitmap reads past the end of the buffer;
+    // - rounding that is off by one row for exact multiples of 16 (16, 32, 48);
+    // - accepting zero or negative sizes, which would yield a zero-length or bogus buffer;
+    // - unchecked multiplication for huge sizes, which wraps instead of failing.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn mask_len_pads_rows_to_word_boundary() {
+            assert_eq!(monochrome_mask_len(16), Some(32));
+            assert_eq!(monochrome_mask_len(20), Some(80));
+            assert_eq!(monochrome_mask_len(24), Some(96));
+            assert_eq!(monochrome_mask_len(32), Some(128));
+            assert_eq!(monochrome_mask_len(36), Some(216));
+            assert_eq!(monochrome_mask_len(40), Some(240));
+            assert_eq!(monochrome_mask_len(48), Some(288));
+        }
+
+        #[test]
+        fn mask_len_rejects_non_positive_sizes() {
+            assert_eq!(monochrome_mask_len(0), None);
+            assert_eq!(monochrome_mask_len(-1), None);
+        }
+
+        #[test]
+        fn mask_len_rejects_overflow() {
+            assert_eq!(monochrome_mask_len(i32::MAX), None);
+        }
     }
 }

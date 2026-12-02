@@ -42,7 +42,7 @@ pub const PRODUCTION_TOKEN_URL: &str =
 const SIGNED_PREFIX: &str = "arlet-musickit-developer-token-v1\n";
 const FILE_VERSION: u64 = 1;
 /// The hosted file is under 1 KB; anything past this cap is refused unread.
-const MAX_FILE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 16 * 1024;
 /// Total budget for one download, body included.
 pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_FILE_NAME: &str = "musickit-token.json";
@@ -137,6 +137,15 @@ impl TokenError {
             message,
         }
     }
+
+    pub fn update_required(current: String, minimum: String) -> Self {
+        Self {
+            code: "UPDATE_REQUIRED",
+            message: format!(
+                "Arlet {current} is no longer supported. Update to version {minimum} or later."
+            ),
+        }
+    }
 }
 
 impl From<ServeError> for TokenError {
@@ -193,25 +202,46 @@ struct Settings {
     clock: fn() -> u64,
 }
 
+/// URL and pinned updater key shared by the signed hosted files. E2E builds
+/// resolve the same synthetic URL/key overrides as the MusicKit token.
+pub(crate) struct HostedSource {
+    pub(crate) url: String,
+    pub(crate) public_key: PublicKey,
+    pub(crate) allow_loopback_http: bool,
+}
+
 impl Settings {
     /// Ordinary builds use the fixed production URL and the public key from
     /// tauri.conf.json. E2E builds may override both through `lookup`.
+    #[cfg(test)]
     fn for_build(
         config_public_key: &str,
         cache_path: PathBuf,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, SourceError> {
-        let (url, public_key, allow_loopback_http) = build_source(config_public_key, lookup);
-        validate_url(&url, allow_loopback_http)?;
+        let source = source_for_build(config_public_key, lookup)?;
+        validate_url(&source.url, source.allow_loopback_http)?;
         Ok(Self {
-            url,
-            public_key: decode_public_key(&public_key)?,
+            url: source.url,
+            public_key: source.public_key,
             cache_path,
             timeout: FETCH_TIMEOUT,
-            allow_loopback_http,
+            allow_loopback_http: source.allow_loopback_http,
             clock: unix_now,
         })
     }
+}
+
+fn source_for_build(
+    config_public_key: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<HostedSource, SourceError> {
+    let (url, public_key, allow_loopback_http) = build_source(config_public_key, lookup);
+    Ok(HostedSource {
+        url,
+        public_key: decode_public_key(&public_key)?,
+        allow_loopback_http,
+    })
 }
 
 /// (URL, base64 public key, loopback HTTP allowed) for this build.
@@ -244,9 +274,9 @@ fn build_source(
     )
 }
 
-/// Settings for the running app: the updater public key from tauri.conf.json
-/// (`plugins.updater.pubkey`) and the cache under the local data directory.
-fn settings_for_app(app: &AppHandle) -> Result<Settings, SourceError> {
+/// The hosted token URL and updater public key from tauri.conf.json
+/// (`plugins.updater.pubkey`), with the existing isolated E2E overrides.
+pub(crate) fn source_for_app(app: &AppHandle) -> Result<HostedSource, SourceError> {
     let config = app.config();
     let config_key = config
         .plugins
@@ -255,9 +285,20 @@ fn settings_for_app(app: &AppHandle) -> Result<Settings, SourceError> {
         .and_then(|updater| updater.get("pubkey"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
+    source_for_build(config_key, |name| std::env::var(name).ok())
+}
+
+fn settings_for_app(app: &AppHandle) -> Result<Settings, SourceError> {
+    let source = source_for_app(app)?;
+    validate_url(&source.url, source.allow_loopback_http)?;
     let dir = app_paths::local_data_dir(app).map_err(|_| SourceError::CacheDir)?;
-    Settings::for_build(config_key, dir.join(CACHE_FILE_NAME), |name| {
-        std::env::var(name).ok()
+    Ok(Settings {
+        url: source.url,
+        public_key: source.public_key,
+        cache_path: dir.join(CACHE_FILE_NAME),
+        timeout: FETCH_TIMEOUT,
+        allow_loopback_http: source.allow_loopback_http,
+        clock: unix_now,
     })
 }
 
@@ -274,7 +315,7 @@ pub(crate) fn validate_url(url: &str, allow_loopback_http: bool) -> Result<(), S
 }
 
 /// Decodes a key in the tauri.conf.json format: base64 of minisign text.
-fn decode_public_key(base64_text: &str) -> Result<PublicKey, SourceError> {
+pub(crate) fn decode_public_key(base64_text: &str) -> Result<PublicKey, SourceError> {
     let bytes = STANDARD
         .decode(base64_text.trim())
         .map_err(|_| SourceError::PublicKey)?;
@@ -292,7 +333,7 @@ struct TokenFile {
     signature: String,
 }
 
-fn decode_signature(field: &str) -> Option<Signature> {
+pub(crate) fn decode_signature(field: &str) -> Option<Signature> {
     let bytes = STANDARD.decode(field.trim()).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     Signature::decode(&text).ok()
@@ -369,7 +410,7 @@ fn should_replace(fetched: &VerifiedToken, cached: &Verdict) -> bool {
 /// Writes a temp file beside the cache, flushes it, then renames it over the
 /// cache. An interrupted write leaves the old cache or a stray temp file, and
 /// neither is ever read as the cache.
-fn write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("cache path has no directory"))?;
@@ -400,22 +441,27 @@ pub(crate) fn ensure_tls_provider() {
 
 /// One HTTPS GET within the total timeout. Redirects are not followed, cookies
 /// are never sent, and only a 200 body up to the cap is returned.
-async fn fetch(settings: &Settings) -> Result<Vec<u8>, SourceError> {
-    validate_url(&settings.url, settings.allow_loopback_http)?;
+async fn fetch_with_limit(
+    url: &str,
+    allow_loopback_http: bool,
+    timeout: Duration,
+    max_file_bytes: usize,
+) -> Result<Vec<u8>, SourceError> {
+    validate_url(url, allow_loopback_http)?;
     ensure_tls_provider();
     let mut builder = reqwest::Client::builder()
-        .https_only(!settings.allow_loopback_http)
+        .https_only(!allow_loopback_http)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(settings.timeout)
+        .timeout(timeout)
         .user_agent(USER_AGENT);
-    if settings.allow_loopback_http {
+    if allow_loopback_http {
         // Loopback test and E2E servers must not be routed through a proxy.
         builder = builder.no_proxy();
     }
     let client = builder.build().map_err(|_| SourceError::Network)?;
     let mut response = client
-        .get(&settings.url)
+        .get(url)
         .send()
         .await
         .map_err(|_| SourceError::Network)?;
@@ -424,7 +470,7 @@ async fn fetch(settings: &Settings) -> Result<Vec<u8>, SourceError> {
     }
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_FILE_BYTES as u64)
+        .is_some_and(|length| length > max_file_bytes as u64)
     {
         return Err(SourceError::TooLarge);
     }
@@ -434,12 +480,31 @@ async fn fetch(settings: &Settings) -> Result<Vec<u8>, SourceError> {
         .await
         .map_err(|_| SourceError::Interrupted)?
     {
-        if body.len() + chunk.len() > MAX_FILE_BYTES {
+        if body.len() + chunk.len() > max_file_bytes {
             return Err(SourceError::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+async fn fetch(settings: &Settings) -> Result<Vec<u8>, SourceError> {
+    fetch_with_limit(
+        &settings.url,
+        settings.allow_loopback_http,
+        settings.timeout,
+        MAX_FILE_BYTES,
+    )
+    .await
+}
+
+/// Fetches the sibling policy with the same HTTPS, redirect, timeout, proxy,
+/// user-agent, and body-size protections as the hosted token.
+pub(crate) async fn fetch_signed_file(
+    url: &str,
+    allow_loopback_http: bool,
+) -> Result<Vec<u8>, SourceError> {
+    fetch_with_limit(url, allow_loopback_http, FETCH_TIMEOUT, MAX_FILE_BYTES).await
 }
 
 /// Downloads and verifies, and caches the file if it is valid and no older
@@ -537,10 +602,16 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Serves the hosted token for `get_developer_token` (release builds). An
-/// unavailable token is logged only in Debug Mode, by category only, and never
-/// with the token, body, or signature.
+/// Checks the signed minimum floor before serving the hosted token, including
+/// one already fetched or present in cache. An unavailable token is logged
+/// only in Debug Mode, by category only, and never with token material.
 pub async fn token(app: &AppHandle, state: &HostedTokenState) -> Result<String, TokenError> {
+    let minimum = crate::min_version::status(app).await;
+    if minimum.required {
+        if let Some(floor) = minimum.minimum {
+            return Err(TokenError::update_required(minimum.current, floor));
+        }
+    }
     let outcome = match settings_for_app(app) {
         Ok(settings) => state.serve(&settings).await,
         Err(_) => Err(ServeError::Unavailable),

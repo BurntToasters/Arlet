@@ -136,12 +136,12 @@
 .mini-player .mini-player-play {
   width: 40px;
   height: 40px;
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--accent-ink);
 }
 
 .mini-player .mini-player-play:hover:not(:disabled) {
-  background: var(--accent-strong);
+  background: var(--accent-fill-strong);
   color: var(--accent-ink);
 }
 
@@ -165,6 +165,21 @@
   height: 100%;
   background: var(--accent);
   transition: width var(--duration-normal) linear;
+}
+
+/* Action toasts stay mounted beside the mini player. The normal shell's
+   placement sits above a 106 px player bar, which is off-window at 132 px, so
+   they sit at the bottom of the window and span its width. */
+.mini-player ~ .action-toasts {
+  right: 12px;
+  bottom: 10px;
+  left: 12px;
+  width: auto;
+}
+
+.mini-player ~ .action-toasts .action-toast-message {
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 @media (forced-colors: active) {

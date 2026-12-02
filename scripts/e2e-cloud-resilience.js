@@ -1,0 +1,717 @@
+// Cloud resilience (docs/TESTING.md "Cloud resilience"): an expired developer
+// token does not expire the sign-in; a failed token command at startup recovers
+// without a click once the command works; a required update leaves the mini
+// player and its dialog fits the window. Everything is driven from the E2E side:
+// the token command is answered by an init script that reads sessionStorage on
+// each call, and the five-minute minimum-version poll is shortened by an init
+// script that only remaps that one delay. Every injection is removed and the
+// app is reloaded signed in before the scenario returns.
+
+import {
+  blockFixtureUrls,
+  fixtureCall,
+  sleep,
+  waitFor as pollFor,
+} from "./e2e-helpers.js";
+import {
+  FIXTURE_PIN_ID,
+  pinFixturePlaylist,
+  pinKept,
+  storedPinIds,
+} from "./e2e-account-session.js";
+import { syntheticMusicKitToken } from "./e2e-hosted-token.js";
+import fs from "node:fs";
+import path from "node:path";
+
+const FIXTURE = "window.__ARLET_E2E_MUSIC__";
+const STATUS = ".titlebar-status";
+const BANNER = ".offline-banner";
+const TOKEN_NOTICE = ".token-expiry-notice";
+const SESSION_NOTICE = ".session-expired-notice";
+const GATE_ID = "update-required-title";
+const TOKEN_ANSWER_KEY = "arlet-e2e-cloud-token";
+// Survives reloads; the recovery back-off starts from it (controller-musickit.ts).
+const RECOVERY_ATTEMPT_KEY = "arlet-musickit-recovery-attempt";
+// MIN_VERSION_RECHECK_INTERVAL_MS in src/platform/min-version.ts.
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const SHORT_POLL_MS = 3000;
+// Token lifetime from the moment the reload starts; the reload takes a few seconds.
+const TOKEN_LIFETIME_S = 25;
+// The first recovery tick is 30 s after the failed start; this leaves room for it.
+const RECOVERY_TIMEOUT_MS = 75_000;
+const UPDATE_ACTIONS = ["Check for updates", "Download manually", "Quit Arlet"];
+const REQUIRED_BETA = "99.0.0-beta.1";
+const RELAXED_BETA = "0.0.0-beta.1";
+const ALBUM_ID = "album-1";
+
+const q = (value) => JSON.stringify(value);
+const waitFor = (page, expression, timeoutMs = 10_000) =>
+  pollFor(page, expression, timeoutMs, 50);
+const signedInUi = `document.querySelector(${q(STATUS)})?.textContent.includes("Connected") === true`;
+const shellReady = `Boolean(window.__ARLET_E2E_MUSIC__) && Boolean(document.querySelector(".app-shell .player-bar"))`;
+
+// Answers get_developer_token from the sessionStorage entry, read on every call:
+// {mode: "token", token} answers success with that token, {mode: "error", code,
+// message} answers the native error shape, and no entry passes through to the
+// real command. Tauri's IPC reads "Tauri-Response: ok" as success (ipc-protocol.js).
+const TOKEN_SCRIPT = `(() => {
+  const key = ${q(TOKEN_ANSWER_KEY)};
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    try {
+      const url = new URL(String(input?.url ?? input));
+      if (
+        url.hostname === "ipc.localhost" &&
+        decodeURIComponent(url.pathname.slice(1)) === "get_developer_token"
+      ) {
+        const answer = JSON.parse(sessionStorage.getItem(key) ?? "null");
+        if (answer?.mode === "token") {
+          return Promise.resolve(
+            new Response(JSON.stringify(answer.token), {
+              headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+            }),
+          );
+        }
+        if (answer?.mode === "error") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ code: answer.code, message: answer.message }), {
+              headers: { "Content-Type": "application/json", "Tauri-Response": "error" },
+            }),
+          );
+        }
+      }
+    } catch {}
+    return nativeFetch(input, init);
+  };
+  // The fixture's instance carries a fixed developer token. Live MusicKit keeps
+  // the token it was configured with, so the answered token is copied onto the
+  // instance that configure() returns: the app reads its expiry from there.
+  const music = window.MusicKit;
+  if (music && typeof music.configure === "function") {
+    const nativeConfigure = music.configure.bind(music);
+    music.configure = (options) => {
+      const instance = nativeConfigure(options);
+      try {
+        const answer = JSON.parse(sessionStorage.getItem(key) ?? "null");
+        if (answer?.mode === "token" && instance) {
+          instance.developerToken = answer.token;
+        }
+      } catch {}
+      return instance;
+    };
+  }
+})();`;
+
+// Remaps only the five-minute poll; every other interval keeps its delay.
+const INTERVAL_SCRIPT = `(() => {
+  const nativeSetInterval = window.setInterval.bind(window);
+  window.setInterval = (callback, delay, ...rest) =>
+    nativeSetInterval(callback, delay === ${FIVE_MINUTES_MS} ? ${SHORT_POLL_MS} : delay, ...rest);
+})();`;
+
+// The three dialog actions and the window, read from the page. An action
+// "inside" the window has a box that lies within innerWidth and innerHeight.
+const UPDATE_RECTS = `(() => {
+  const plain = (rect) => ({
+    left: Math.round(rect.left),
+    top: Math.round(rect.top),
+    right: Math.round(rect.right),
+    bottom: Math.round(rect.bottom),
+  });
+  const inside = (rect) =>
+    rect.width > 0 &&
+    rect.height > 0 &&
+    rect.left >= 0 &&
+    rect.top >= 0 &&
+    rect.right <= window.innerWidth &&
+    rect.bottom <= window.innerHeight;
+  const buttons = [...document.querySelectorAll(".update-modal button")];
+  const actions = ${q(UPDATE_ACTIONS)}.map((label) => {
+    const node = buttons.find((item) => item.textContent.trim() === label);
+    if (!node) return { label, found: false, inside: false };
+    const rect = node.getBoundingClientRect();
+    return { label, found: true, inside: inside(rect), rect: plain(rect) };
+  });
+  const modal = document.querySelector(".update-modal");
+  const modalRect = modal ? modal.getBoundingClientRect() : null;
+  return {
+    viewport: { width: window.innerWidth, height: window.innerHeight },
+    modal: modalRect ? { inside: inside(modalRect), rect: plain(modalRect) } : null,
+    actions,
+    allInside: actions.every((item) => item.inside),
+  };
+})()`;
+
+// What the page holds right now: which document, which MusicKit, and whether
+// the fixture was configured. Each read is isolated so one failure is recorded
+// instead of hiding the rest. The CDN entries show whether Apple's real
+// musickit.js loaded in this document (the fixture never does).
+const RECOVERY_DIAGNOSTICS = `(() => {
+  const attempt = (read) => {
+    try {
+      return read();
+    } catch (error) {
+      return "threw: " + String(error?.message ?? error);
+    }
+  };
+  return {
+    href: attempt(() => location.href),
+    readyState: attempt(() => document.readyState),
+    timeOrigin: attempt(() => performance.timeOrigin),
+    fixtureDefined: attempt(() => typeof window.__ARLET_E2E_MUSIC__),
+    musicKitDefined: attempt(() => typeof window.MusicKit),
+    musicKitConfigure: attempt(() =>
+      String(window.MusicKit?.configure).slice(0, 48),
+    ),
+    fixtureConfigure: attempt(() =>
+      window.__ARLET_E2E_MUSIC__.snapshot().configure,
+    ),
+    fixtureAuthorized: attempt(() =>
+      window.__ARLET_E2E_MUSIC__.snapshot().authorized,
+    ),
+    cdnResources: attempt(() =>
+      performance
+        .getEntriesByType("resource")
+        .map((entry) => entry.name)
+        .filter((name) => name.includes("js-cdn.music.apple.com")),
+    ),
+    banner: attempt(() => Boolean(document.querySelector(".offline-banner"))),
+    status: attempt(
+      () => document.querySelector(".titlebar-status")?.textContent.trim() ?? null,
+    ),
+  };
+})()`;
+
+/** Runs one check group; a throw becomes one failed check instead of a lost run. */
+async function group(check, name, body) {
+  try {
+    return await body();
+  } catch (error) {
+    check(`${name} completes`, false, String(error?.message ?? error));
+    return undefined;
+  }
+}
+
+const setTokenAnswer = (page, answer) =>
+  page.evaluate(
+    answer === null
+      ? `sessionStorage.removeItem(${q(TOKEN_ANSWER_KEY)}); return true;`
+      : `sessionStorage.setItem(${q(TOKEN_ANSWER_KEY)}, ${q(JSON.stringify(answer))}); return true;`,
+  );
+
+const clearRecoveryAttempt = (page) =>
+  page.evaluate(
+    `sessionStorage.removeItem(${q(RECOVERY_ATTEMPT_KEY)}); return true;`,
+  );
+
+/** Reloads and waits for the shell and the MusicKit fixture. */
+async function reloadShell(page) {
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1000);
+  return waitFor(page, shellReady, 30_000);
+}
+
+/**
+ * Polls across a reload the app starts itself. An evaluate that lands while
+ * the document is being replaced throws, and the poll simply tries again.
+ */
+async function waitAcrossReload(page, expression, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  let evaluations = 0;
+  while (Date.now() < deadline) {
+    await sleep(500);
+    evaluations += 1;
+    try {
+      if (await page.evaluate(`return Boolean(${expression});`)) {
+        return { ok: true, lastError, evaluations };
+      }
+    } catch (error) {
+      // The old document is going away; poll the new one. The last error is
+      // kept so a page that never answers is distinguishable from a false wait.
+      lastError = String(error?.message ?? error);
+    }
+  }
+  return { ok: false, lastError, evaluations };
+}
+
+async function saveScreenshot(page, artifactDir, name) {
+  try {
+    const shot = await page.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(
+      path.join(artifactDir, name),
+      Buffer.from(shot.data, "base64"),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Publishes a signed policy with a beta floor, issuedAt rising on every call. */
+function policyMaker(tokenFixture) {
+  // Same base as the other policy scenarios; the native cache accepts only a
+  // strictly newer issuedAt, so each publish takes the next second.
+  let issuedAt = Math.floor(Date.now() / 1000) - 60;
+  return (beta) =>
+    tokenFixture.signMinimumPolicy({
+      issuedAt: ++issuedAt,
+      stable: "0.0.0",
+      beta,
+    });
+}
+
+/**
+ * An expired developer token is not a sign-in expiry.
+ * Failure modes: the expired token marks the sign-in expired, so the
+ * "Sign in again" notice (or "Sign in needed") appears and pins are cleared;
+ * the expiry notice does not show "expired" with Reconnect at its boundary;
+ * an expiry-refused /v1/me probe is acted on.
+ */
+async function expiredDeveloperToken(page, check, artifactDir) {
+  await fixtureCall(page, "reset");
+  const pinned = await pinFixturePlaylist(page);
+  const pinsBefore = await pinKept(page);
+  const savedBefore = await storedPinIds(page);
+
+  const expSeconds = Math.floor(Date.now() / 1000) + TOKEN_LIFETIME_S;
+  const token = syntheticMusicKitToken({
+    iat: expSeconds - 3600,
+    exp: expSeconds,
+  });
+  await setTokenAnswer(page, { mode: "token", token });
+  const reloaded = await reloadShell(page);
+  const expiresInMsAtReload = expSeconds * 1000 - Date.now();
+  const warned = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(TOKEN_NOTICE)}))`,
+    20_000,
+  );
+  const warning = await page.evaluate(
+    `return document.querySelector(${q(TOKEN_NOTICE)})?.textContent ?? null;`,
+  );
+
+  await sleep(Math.max(0, expSeconds * 1000 + 1500 - Date.now()));
+  const expiredShown = await waitFor(
+    page,
+    `document.querySelector(${q(TOKEN_NOTICE)})?.textContent.includes("expired") === true`,
+    10_000,
+  );
+
+  // The same probe path as account-session's expiry: the connection menu's
+  // "Refresh current view" asks /v1/me, and Apple refuses it with 401.
+  const requestsBefore = (await fixtureCall(page, "snapshot")).requests.length;
+  await fixtureCall(page, "configure", [{ rejectMeStatus: 401 }]);
+  await page.evaluate(
+    `document.querySelector(${q(STATUS)})?.click(); return true;`,
+  );
+  const menuOpen = await waitFor(
+    page,
+    `Boolean(document.querySelector(".connection-popover"))`,
+    8000,
+  );
+  await page.evaluate(`
+    [...document.querySelectorAll(".connection-popover [role=menuitem]")]
+      .find((node) => node.textContent.trim() === "Refresh current view")?.click();
+    return true;`);
+  await sleep(2500);
+  const trace = await fixtureCall(page, "snapshot");
+  const meProbes = trace.requests
+    .slice(requestsBefore)
+    .map((request) => String(request.path).split("?", 1)[0])
+    .filter((route) => route.startsWith("/v1/me"));
+  await fixtureCall(page, "configure", [{ rejectMeStatus: 0 }]);
+  await setTokenAnswer(page, null);
+
+  const ui = await page.evaluate(`return {
+    sessionNotice: Boolean(document.querySelector(${q(SESSION_NOTICE)})),
+    status: document.querySelector(${q(STATUS)})?.textContent.trim() ?? null,
+    tokenNotice: document.querySelector(${q(TOKEN_NOTICE)})?.textContent ?? null,
+    reconnect: [...document.querySelectorAll(${q(`${TOKEN_NOTICE} button`)})]
+      .some((node) => node.textContent.trim() === "Reconnect"),
+  };`);
+  const pinsAfter = await pinKept(page);
+  const savedAfter = await storedPinIds(page);
+  const screenshot = await saveScreenshot(
+    page,
+    artifactDir,
+    "screenshot-cloud-resilience-token-expired.png",
+  );
+  const pinIdsKept =
+    Array.isArray(savedBefore) &&
+    savedBefore.includes(FIXTURE_PIN_ID) &&
+    Array.isArray(savedAfter) &&
+    savedAfter.includes(FIXTURE_PIN_ID);
+  check(
+    "expired developer token does not expire the sign-in",
+    reloaded &&
+      pinned &&
+      pinsBefore &&
+      pinsAfter &&
+      pinIdsKept &&
+      expiredShown &&
+      String(ui.tokenNotice ?? "").includes("expired") &&
+      ui.reconnect &&
+      !ui.sessionNotice &&
+      !String(ui.status ?? "").includes("Sign in needed"),
+    {
+      reloaded,
+      expiresInMsAtReload,
+      warned,
+      warning,
+      pinned,
+      pinsBefore,
+      pinsAfter,
+      savedBefore,
+      savedAfter,
+      menuOpen,
+      meProbes,
+      expiredShown,
+      ui,
+      screenshot,
+    },
+  );
+}
+
+/**
+ * A failed token command at startup recovers without a click.
+ * Failure modes: the non-expiry error does not show the offline banner (the
+ * failure is taken for a healthy start); no recovery tick runs after the
+ * failure, or a stale back-off count delays it past the window; the tick
+ * reloads while the command still fails, or the reloaded page comes up with
+ * the banner still shown or MusicKit unconfigured; a signed-in session that
+ * the reload loses (the fixture starts unauthorized, so the app skips the
+ * "Already authorized" restore); Apple's real musickit.js replacing the fixture
+ * in the reloaded document (the CDN is unblocked by an earlier scenario), which
+ * leaves the fixture unconfigured. Sign-in is asserted after recovery only when
+ * it was established before the failure.
+ */
+async function failedTokenRecovers(page, check, artifactDir) {
+  // Start from a known signed-in state: the token answer is cleared, the
+  // refusal from the previous check is off, and a normal reload connects.
+  await setTokenAnswer(page, null);
+  await fixtureCall(page, "configure", [{ rejectMeStatus: 0 }]);
+  await clearRecoveryAttempt(page);
+  const readyBefore = await reloadShell(page);
+  const signedInBefore =
+    readyBefore && (await waitFor(page, signedInUi, 20_000));
+  const beforeSnapshot = await fixtureCall(page, "snapshot");
+  const authorizedBefore = beforeSnapshot.authorized;
+
+  await setTokenAnswer(page, {
+    mode: "error",
+    code: "NETWORK",
+    message: "Arlet couldn't reach its token service.",
+  });
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1000);
+  const banner = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(BANNER)}))`,
+    30_000,
+  );
+  const failing = await page.evaluate(
+    `return ${FIXTURE}.snapshot().configure === null;`,
+  );
+  const bannerOrigin = await page.evaluate("return performance.timeOrigin;");
+  const offlineShot = await saveScreenshot(
+    page,
+    artifactDir,
+    "screenshot-cloud-resilience-offline.png",
+  );
+
+  // Nothing is clicked: the flag clears in the page and the recovery tick
+  // does the reload by itself.
+  const clearedAt = Date.now();
+  await setTokenAnswer(page, null);
+  // The app's own reload: a new document, MusicKit configured, no banner.
+  const reloadWait = await waitAcrossReload(
+    page,
+    `performance.timeOrigin !== ${q(bannerOrigin)} && !document.querySelector(${q(BANNER)}) && ${FIXTURE}.snapshot().configure !== null`,
+    RECOVERY_TIMEOUT_MS,
+  );
+  const recovered = reloadWait.ok;
+  const elapsedMs = Date.now() - clearedAt;
+  const diagnostics = await page
+    .evaluate(`return ${RECOVERY_DIAGNOSTICS};`)
+    .catch((error) => ({ error: String(error?.message ?? error) }));
+  // Recorded from the recovered document: its authorization, the transitions
+  // it made, and the title, so a sign-in lost on the reload is diagnosable.
+  const afterSnapshot = recovered
+    ? await fixtureCall(page, "snapshot").catch(() => null)
+    : null;
+  const signedInAfter = recovered
+    ? await waitFor(page, signedInUi, 10_000)
+    : false;
+  const recoveredShot = recovered
+    ? await saveScreenshot(
+        page,
+        artifactDir,
+        "screenshot-cloud-resilience-recovered.png",
+      )
+    : false;
+  // Sign-in is asserted after recovery only when it was established first.
+  const signInKept = signedInBefore ? signedInAfter : true;
+  check(
+    "failed token command recovers without a click",
+    banner && failing && recovered && signInKept,
+    {
+      banner,
+      failing,
+      recovered,
+      elapsedMs,
+      timeoutMs: RECOVERY_TIMEOUT_MS,
+      readyBefore,
+      signedInBefore,
+      authorizedBefore,
+      signedInAfter,
+      authorizedAfter: afterSnapshot?.authorized ?? null,
+      startUnauthorizedAfter:
+        afterSnapshot?.controls?.startUnauthorized ?? null,
+      transitionsAfter: afterSnapshot
+        ? afterSnapshot.transitions.map((item) => item.type)
+        : null,
+      reloadWaitError: reloadWait.lastError,
+      reloadWaitEvaluations: reloadWait.evaluations,
+      diagnostics,
+      offlineShot,
+      recoveredShot,
+    },
+  );
+}
+
+/**
+ * A required update in mini mode leaves the mini player and its dialog fits.
+ * Failure modes: the gate is hidden behind the mini player (the requirement
+ * reaction does not leave mini mode, or the dialog only renders in the shell);
+ * the requirement is never seen because the five-minute poll does not run; the
+ * window stays at mini size, so the dialog's actions fall outside the viewport;
+ * a newer signed policy does not clear the gate afterwards.
+ */
+async function requiredUpdateLeavesMini(
+  page,
+  check,
+  artifactDir,
+  tokenFixture,
+  state,
+) {
+  await fixtureCall(page, "reset");
+  await setTokenAnswer(page, null);
+  await clearRecoveryAttempt(page);
+  const shortener = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: INTERVAL_SCRIPT,
+  });
+  state.injected.push(shortener.identifier);
+  const reloaded = await reloadShell(page);
+  const connected = await waitFor(page, signedInUi, 20_000);
+
+  await page.evaluate(`location.hash = "#/album/${ALBUM_ID}"; return true;`);
+  const albumReady = await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-row").length >= 2 && document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album"`,
+    15_000,
+  );
+  await page.evaluate(`
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => node.textContent?.trim() === "Play all");
+    button?.click();
+    return Boolean(button);`);
+  const playing = await waitFor(
+    page,
+    `document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+    10_000,
+  );
+
+  await page.evaluate(
+    `document.querySelector("[data-mini-player-toggle]")?.click(); return true;`,
+  );
+  const entered = await waitFor(
+    page,
+    `Boolean(document.querySelector(".mini-player")) && !document.querySelector(".app-shell")`,
+    8000,
+  );
+
+  const publishedAt = Date.now();
+  state.denyPublished = true;
+  tokenFixture.setMinimumPolicy(state.makePolicy(REQUIRED_BETA));
+  const gateShown = await waitFor(
+    page,
+    `Boolean(document.getElementById(${q(GATE_ID)})) && Boolean(document.querySelector(".app-shell")) && !document.querySelector(".mini-player")`,
+    20_000,
+  );
+  const shownInMs = Date.now() - publishedAt;
+  const fitted = await waitFor(
+    page,
+    `${UPDATE_RECTS}.allInside === true`,
+    5000,
+  );
+  const rects = await page.evaluate(`return ${UPDATE_RECTS};`);
+  const shot = await saveScreenshot(
+    page,
+    artifactDir,
+    "screenshot-cloud-resilience-update-mini.png",
+  );
+  check(
+    "required update leaves the mini player",
+    reloaded &&
+      connected &&
+      albumReady &&
+      playing &&
+      entered &&
+      gateShown &&
+      fitted &&
+      rects.actions.every((item) => item.found),
+    {
+      reloaded,
+      connected,
+      albumReady,
+      playing,
+      entered,
+      gateShown,
+      shownInMs,
+      rects,
+      screenshot: shot,
+    },
+  );
+
+  // The shortened poll is only for this check: remove it before the gate clears.
+  await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+    identifier: shortener.identifier,
+  });
+  state.injected.splice(state.injected.indexOf(shortener.identifier), 1);
+
+  // Clears the gate the way mandatory-update does: a newer policy, then the
+  // dialog's own Check for updates.
+  const requestsBefore = tokenFixture.minimumRequests;
+  tokenFixture.setMinimumPolicy(state.makePolicy(RELAXED_BETA));
+  await sleep(1100);
+  const clicked = await page.evaluate(`
+    const button = [...document.querySelectorAll(".update-modal button")]
+      .find((node) => node.textContent.trim() === "Check for updates");
+    button?.click();
+    return Boolean(button);`);
+  const cleared = await waitFor(
+    page,
+    `!document.getElementById(${q(GATE_ID)})`,
+    15_000,
+  );
+  check(
+    "a newer signed policy clears the required-update gate",
+    clicked && cleared && tokenFixture.minimumRequests > requestsBefore,
+    {
+      clicked,
+      cleared,
+      policyRequests: tokenFixture.minimumRequests - requestsBefore,
+    },
+  );
+}
+
+/**
+ * Ends signed in on the normal shell with no injection left and the policy
+ * relaxed or unset. Failure modes: a reload that leaves the token failing or the
+ * shortened poll running; a leftover deny that keeps the gate up for the next
+ * scenario and for the next launch (the native cache keeps the latest accepted
+ * policy); a sign-in lost to the fixture.
+ */
+async function restoreSignedIn(page, check, restartApp, tokenFixture, state) {
+  if (state.denyPublished) {
+    // A newer relaxed policy replaces the deny in the native cache. The status
+    // call forces the fetch: a 404 keeps the last accepted policy, so the null
+    // must come only after it lands.
+    tokenFixture.setMinimumPolicy(state.makePolicy(RELAXED_BETA));
+    await sleep(1100);
+    await page.evaluate(
+      `return await window.__TAURI_INTERNALS__.invoke("min_version_status");`,
+    );
+  }
+  tokenFixture.setMinimumPolicy(null);
+  await fixtureCall(page, "reset");
+  let current = page;
+  let ready = await reloadShell(current);
+  if (!ready && restartApp) {
+    const restarted = await restartApp(current);
+    current = restarted.page;
+    ready = restarted.ready === true;
+  }
+  const connected = ready && (await waitFor(current, signedInUi, 20_000));
+  const trace = await fixtureCall(current, "snapshot");
+  const gateGone = !(await current.evaluate(
+    `return Boolean(document.getElementById(${q(GATE_ID)}));`,
+  ));
+  check(
+    "cloud resilience ends signed in and healthy for the next scenario",
+    ready && connected && gateGone && trace.authorized === true,
+    { ready, connected, gateGone, authorized: trace.authorized },
+  );
+  return current;
+}
+
+/** Cloud resilience checks (see the header). */
+export async function runCloudResilience({
+  page,
+  check,
+  artifactDir,
+  tokenFixture,
+  restartApp,
+}) {
+  const state = {
+    injected: [],
+    denyPublished: false,
+    makePolicy: policyMaker(tokenFixture),
+  };
+  let current = page;
+  try {
+    await current.send("Page.enable");
+    // injectMusicFixture blocks Apple's script so the fixture is the only
+    // MusicKit. If a block were lifted, the static script tag in index.html
+    // could load the real MusicKit into a document the app reloads. Blocked
+    // here for the whole scenario, as injectMusicFixture sets it, and restored
+    // to the fixture block at the end (never cleared).
+    await current.send("Network.enable");
+    await blockFixtureUrls(current);
+    const tokenScript = await current.send(
+      "Page.addScriptToEvaluateOnNewDocument",
+      { source: TOKEN_SCRIPT },
+    );
+    state.injected.push(tokenScript.identifier);
+    await group(
+      check,
+      "expired developer token does not expire the sign-in",
+      () => expiredDeveloperToken(current, check, artifactDir),
+    );
+    await group(check, "failed token command recovers without a click", () =>
+      failedTokenRecovers(current, check, artifactDir),
+    );
+    await group(check, "required update leaves the mini player", () =>
+      requiredUpdateLeavesMini(
+        current,
+        check,
+        artifactDir,
+        tokenFixture,
+        state,
+      ),
+    );
+  } finally {
+    for (const identifier of state.injected.splice(0)) {
+      await current
+        .send("Page.removeScriptToEvaluateOnNewDocument", { identifier })
+        .catch(() => undefined);
+    }
+    await current
+      .evaluate(
+        `sessionStorage.removeItem(${q(TOKEN_ANSWER_KEY)}); sessionStorage.removeItem(${q(RECOVERY_ATTEMPT_KEY)}); return true;`,
+      )
+      .catch(() => undefined);
+    await group(check, "cloud resilience cleanup", async () => {
+      current = await restoreSignedIn(
+        current,
+        check,
+        restartApp,
+        tokenFixture,
+        state,
+      );
+    });
+    // The run loop re-applies the fixture block before every scenario too.
+    await blockFixtureUrls(current).catch(() => undefined);
+  }
+}

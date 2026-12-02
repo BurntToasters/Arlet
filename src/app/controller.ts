@@ -53,6 +53,12 @@ import type {
 } from "../domain/music.ts";
 import type { DiagnosticsStore } from "../diagnostics/store.ts";
 import type { GateEnvironment } from "../phase0/gate-session.ts";
+import {
+  checkMinimumVersion,
+  isUpdateRequired,
+  startMinimumVersionChecks,
+  subscribeUpdateRequirement,
+} from "../platform/min-version.ts";
 import { openAppleMusicLink, openSubscribeLink } from "../platform/support.ts";
 import { createUpdaterService, type UpdaterService } from "../updater.ts";
 import {
@@ -102,6 +108,7 @@ import {
 import { createCatalogLoaders } from "./controller-catalog.ts";
 import { createMusicKitStartup } from "./controller-musickit.ts";
 import { createControllerDiagnostics } from "./controller-diagnostics.ts";
+import { exitMiniPlayer } from "./mini-player.ts";
 
 export type { DetailLoadOptions } from "./library-loader.ts";
 
@@ -380,6 +387,34 @@ export function createAppController(
     ...context,
     requireMusic: requirePlayableMusic,
   });
+  let stopMinimumVersionChecks: (() => void) | undefined;
+  // Tracks the current activation so the leave-mini and check run once each
+  // per null-to-active change, not on every notification while it stays on.
+  let requirementActive = false;
+  const stopRequiredUpdatePause = subscribeUpdateRequirement(() => {
+    if (!isUpdateRequired()) {
+      requirementActive = false;
+      return;
+    }
+    if (!requirementActive) {
+      requirementActive = true;
+      // The gate is not rendered in the mini player, so leave it first.
+      void exitMiniPlayer().catch((error: unknown) => {
+        log(
+          `Required-update mini player exit failed: ${safeErrorMessage(error)}`,
+        );
+      });
+      // Runs even with auto-check off, so the gate can resolve on its own.
+      void updater.checkNow().catch((error: unknown) => {
+        log(`Required-update check failed: ${safeErrorMessage(error)}`);
+      });
+    }
+    // The requirement can arrive while a queue is already playing or still
+    // being prepared. pause() also invalidates any pending start request.
+    void playback.pause().catch((error: unknown) => {
+      log(`Required-update pause failed: ${safeErrorMessage(error)}`);
+    });
+  });
   // Unattended playback cap: playing with no activity for hours is paused.
   const idle = createIdleGuard(() => {
     if (getState().playback.status !== "playing") return;
@@ -542,6 +577,8 @@ export function createAppController(
 
   const controller: AppController = {
     initialize: async (): Promise<void> => {
+      stopMinimumVersionChecks?.();
+      stopMinimumVersionChecks = startMinimumVersionChecks(invokeFn);
       await musicKit.initialize();
     },
 
@@ -813,6 +850,12 @@ export function createAppController(
     },
 
     async togglePlayback(): Promise<void> {
+      // Do not let a restored handoff queue start before playback's own gate
+      // can see the request.
+      if (isUpdateRequired()) {
+        await playback.pause();
+        return;
+      }
       // A second press while the restored queue starts means pause.
       if (playbackSession.isResuming()) return playback.pause();
       if (await playbackSession.resumePendingRestore()) return;
@@ -820,6 +863,10 @@ export function createAppController(
     },
 
     async play(): Promise<void> {
+      if (isUpdateRequired()) {
+        await playback.pause();
+        return;
+      }
       if (await playbackSession.resumePendingRestore()) return;
       return playback.play();
     },
@@ -917,7 +964,7 @@ export function createAppController(
     },
 
     checkForUpdates(): Promise<void> {
-      return updater.checkNow();
+      return checkMinimumVersion(invokeFn).then(() => updater.checkNow());
     },
 
     dismissUpdate(): void {
@@ -958,6 +1005,9 @@ export function createAppController(
 
     dispose(): void {
       idle.dispose();
+      stopMinimumVersionChecks?.();
+      stopMinimumVersionChecks = undefined;
+      stopRequiredUpdatePause();
       musicKit.stopOnlineReloadListener();
       playbackSession.stop();
       stopPauseListener();

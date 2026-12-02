@@ -13,7 +13,12 @@
 import { writeFile } from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import {
+  blockFixtureUrls,
+  fixtureCall,
+  sleep,
+  waitFor,
+} from "./e2e-helpers.js";
 
 const CHECKS = {
   upNext:
@@ -531,7 +536,7 @@ async function licensesCheck(page, check, trace, artifactDir) {
     );
 
     // A failed inventory request (both files blocked) must read as an error.
-    await page.send("Network.setBlockedURLs", { urls: LICENSE_URLS });
+    await blockFixtureUrls(page, LICENSE_URLS);
     try {
       await page.evaluate(`
         [...document.querySelectorAll("button")].find((node) => node.textContent.trim() === "Open-source licenses")?.click();
@@ -557,7 +562,7 @@ async function licensesCheck(page, check, trace, artifactDir) {
         "screenshot-ui-audit-licenses-failed.png",
       );
     } finally {
-      await page.send("Network.setBlockedURLs", { urls: [] });
+      await blockFixtureUrls(page);
       await pressEscape(page);
       await waitFor(page, `!document.querySelector(".licenses-dialog")`, 5000);
     }
@@ -1124,7 +1129,7 @@ async function readyForNext(page, check, trace, baseline) {
   let passed = false;
   try {
     await fixtureCall(page, "reset");
-    await page.send("Network.setBlockedURLs", { urls: [] });
+    await blockFixtureUrls(page);
     await page.send("Emulation.clearDeviceMetricsOverride", {});
     await closeOverlays(page);
     await page.evaluate(`

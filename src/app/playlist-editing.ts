@@ -59,6 +59,17 @@ export function createPlaylistEditing(
   const { log } = context;
   const { requireLibrary } = library;
 
+  /** Reloads the edited playlist after a write; a failed reload only logs. */
+  const refreshEditedPlaylist = async (playlistId: string): Promise<void> => {
+    try {
+      await library.loadPlaylist(playlistId, "library", { refresh: true });
+    } catch (error) {
+      log(
+        `Playlist refresh failed after adding tracks: ${safeErrorMessage(error)}`,
+      );
+    }
+  };
+
   return {
     async searchPlaylists(query: string): Promise<LibraryEntity[]> {
       const trimmed = query.trim();
@@ -178,17 +189,30 @@ export function createPlaylistEditing(
           throw new Error(`Track cannot be added to playlist: ${track.title}`);
         }
       }
-      await libraryMethod(requireLibrary(), "addTracksToPlaylist")(
-        playlistId,
-        trackRefs(tracks),
-      );
+      const refs = trackRefs(tracks);
+      // Same chunking as createPlaylist. A failure in the first chunk wrote
+      // nothing, so its error is rethrown; a later failure keeps the batches
+      // that arrived and reports the count, without retrying the request.
+      let saved = 0;
       try {
-        await library.loadPlaylist(playlistId, "library", { refresh: true });
+        for (
+          let start = 0;
+          start < refs.length;
+          start += PLAYLIST_TRACK_CHUNK_SIZE
+        ) {
+          const chunk = refs.slice(start, start + PLAYLIST_TRACK_CHUNK_SIZE);
+          await libraryMethod(requireLibrary(), "addTracksToPlaylist")(
+            playlistId,
+            chunk,
+          );
+          saved += chunk.length;
+        }
       } catch (error) {
-        log(
-          `Playlist refresh failed after adding tracks: ${safeErrorMessage(error)}`,
-        );
+        if (saved === 0) throw error;
+        await refreshEditedPlaylist(playlistId);
+        throw new PlaylistPartialSaveError(saved, refs.length, playlistId);
       }
+      await refreshEditedPlaylist(playlistId);
     },
   };
 }

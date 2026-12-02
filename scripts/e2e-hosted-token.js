@@ -27,7 +27,8 @@ const TAURI_CLI = path.join(
 );
 const TOKEN_PATH = "/arlet-token.json";
 // The fixture serves this unsigned file as bait; startup must not request it.
-const MINIMUM_PATH = "/min_ver.txt";
+const MINIMUM_PATH = "/min-version.json";
+const MINIMUM_DOMAIN = "arlet-minimum-version-v1";
 const HOUR_SECONDS = 3_600;
 const DAY_SECONDS = 86_400;
 const GENERATE_TIMEOUT_MS = 60_000;
@@ -136,8 +137,9 @@ function signTokenFile(key, token) {
  *   renewed  iat now, exp +30 days, served in "renewed" mode (replaces a cache with a later exp)
  *   bad      iat -2 h, exp +120 days, served in "badSignature" mode, signed by another key
  *
- * `/min_ver.txt` answers 404 until setMinimumVersion(body) sets a body, which
- * is then served as text/plain. Its request count is minimumRequests.
+ * `/min-version.json` answers 404 until setMinimumPolicy(policy) sets a body.
+ * Policies can be signed with the throwaway token key, the throwaway impostor
+ * key, or the token-purpose bytes. Its request count is minimumRequests.
  */
 export async function startHostedTokenFixture({
   realToken = "",
@@ -195,22 +197,50 @@ export async function startHostedTokenFixture({
       renewed: signFile(tokens.renewed),
       badSignature: signTokenFile(impostor, tokens.bad),
     };
+    const signMinimumPolicy = (
+      { issuedAt, stable = "0.0.0", beta = "0.0.0-beta.1" },
+      { signer = "fixture", purpose = "minimum" } = {},
+    ) => {
+      let signature;
+      if (purpose === "token") {
+        signature = JSON.parse(
+          signFile(tokens.valid).toString("utf8"),
+        ).signature;
+      } else {
+        const key = signer === "impostor" ? impostor : signing;
+        const payload = Buffer.from(
+          `${MINIMUM_DOMAIN}\n${issuedAt}\n${stable}\n${beta}`,
+          "utf8",
+        );
+        signature = signMusicKitTokenPayload({
+          payload,
+          env: signingEnv(key),
+        });
+      }
+      return { issuedAt, stable, beta, signature };
+    };
     const requests = Object.fromEntries(
       HOSTED_TOKEN_MODES.map((name) => [name, 0]),
     );
     let mode = "valid";
     let minimumBody = null;
+    let minimumUnavailable = false;
     let minimumRequests = 0;
     server = http.createServer((request, response) => {
       if (request.method === "GET" && request.url === MINIMUM_PATH) {
         minimumRequests += 1;
+        if (minimumUnavailable) {
+          response.writeHead(503, { Connection: "close" });
+          response.end();
+          return;
+        }
         if (minimumBody === null) {
           response.writeHead(404, { Connection: "close" });
           response.end();
           return;
         }
         response.writeHead(200, {
-          "Content-Type": "text/plain",
+          "Content-Type": "application/json",
           "Content-Length": String(Buffer.byteLength(minimumBody)),
           Connection: "close",
         });
@@ -258,18 +288,36 @@ export async function startHostedTokenFixture({
         }
         mode = next;
       },
-      /** The body of /min_ver.txt, or null to answer 404 again. */
-      setMinimumVersion(body) {
-        if (body !== null && typeof body !== "string") {
-          throw new Error("minimum version body must be a string or null");
+      /** Signed policy object, raw body string, or null to answer 404. */
+      setMinimumPolicy(policy) {
+        if (
+          policy !== null &&
+          typeof policy !== "string" &&
+          typeof policy !== "object"
+        ) {
+          throw new Error("minimum policy must be an object, string, or null");
         }
-        minimumBody = body;
+        minimumBody =
+          policy === null
+            ? null
+            : typeof policy === "string"
+              ? policy
+              : JSON.stringify(policy);
+      },
+      setMinimumUnavailable(unavailable) {
+        if (typeof unavailable !== "boolean") {
+          throw new Error("minimum unavailable flag must be boolean");
+        }
+        minimumUnavailable = unavailable;
       },
       get minimumRequests() {
         return minimumRequests;
       },
       /** A file signed with the fixture key, for seeding the app's cache. */
       signFile,
+      /** A policy signer for valid, wrong-key, and cross-purpose E2E cases. */
+      signMinimumPolicy,
+      minimumPolicyRequestPath: MINIMUM_PATH,
       /** Closes the listener, so the app's next download is refused. */
       stop: stopServer,
       /** Stops the server and deletes the keys. Safe to call more than once. */

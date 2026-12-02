@@ -13,11 +13,25 @@ const SUSPECT_REASONS = new Set([
 ]);
 const REJECTED_REASONS = new Set(["UNAUTHORIZED_ERROR", "ACCESS_DENIED"]);
 
+/**
+ * True once the embedded developer token has run out. Apple then refuses
+ * every request, including the sign-in probe, so that refusal says nothing
+ * about the user's sign-in.
+ */
+export function isDeveloperTokenExpired(
+  expiresAt: number | undefined,
+  now: number,
+): boolean {
+  return expiresAt !== undefined && expiresAt <= now;
+}
+
 export interface SessionHealthDependencies {
   /** One cheap user-scoped request, sent past the expiry guard. */
   probe(): Promise<unknown>;
   /** The probe was refused with 401 or 403. */
   onExpired(reason: string): void;
+  /** An expired developer token makes probe refusals meaningless. */
+  developerTokenExpired(): boolean;
   /** False when expiry is already known or sign-in is in flux. */
   active(): boolean;
   /** Account ownership for probes and deferred checks. */
@@ -66,6 +80,7 @@ export function createSessionHealth(
   const verify = (): Promise<void> => {
     const epoch = dependencies.epoch();
     syncEpoch(epoch);
+    if (dependencies.developerTokenExpired()) return Promise.resolve();
     if (inFlight?.epoch === epoch) return inFlight.promise;
     if (!dependencies.active()) {
       deferredEpoch = epoch;

@@ -4,6 +4,7 @@
   *::after {
     scroll-behavior: auto !important;
     animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
 }
@@ -14,6 +15,8 @@
     --border-strong: CanvasText;
     --accent: Highlight;
     --accent-strong: Highlight;
+    --accent-fill: Highlight;
+    --accent-fill-strong: Highlight;
     --accent-ink: HighlightText;
   }
   .app-shell,

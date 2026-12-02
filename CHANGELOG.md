@@ -25,7 +25,7 @@ Arlet! An Apple Music client for Windows built on Tauri V2!
 
 ## Changes in `v0.5.0-beta.2:`
 
-- **Security:** Removed the unsigned plain-text minimum-version gate. Update installs continue to use signed Tauri updater metadata and artifacts.
+- **Security:** Added a Tauri-key-signed minimum-version policy. Release builds retain the last verified policy when offline; update installs still verify signed Tauri metadata and artifacts.
 - **Security:** Bounded local settings and pinned-playlist reads, and normalized saved legacy override choices to safe defaults.
 - **Security:** `Allow` remains disabled when reading legacy settings.
 - **UI:** Clean skips explicit and unverified songs without substituting another song.

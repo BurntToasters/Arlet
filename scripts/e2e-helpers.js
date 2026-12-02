@@ -3,6 +3,20 @@
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** URLs blocked while the MusicKit fixture is the only MusicKit (Apple's CDN script). */
+export const FIXTURE_BLOCKED_URLS = ["*js-cdn.music.apple.com*"];
+
+/**
+ * Sets the page's blocked URLs to the fixture block plus any extra patterns.
+ * Scenarios restore with this, never with `urls: []`: the fixture depends on
+ * the CDN block, and lifting it lets the real MusicKit load on the next reload.
+ */
+export async function blockFixtureUrls(page, extra = []) {
+  await page.send("Network.setBlockedURLs", {
+    urls: [...FIXTURE_BLOCKED_URLS, ...extra],
+  });
+}
+
 /** Calls one method on the injected MusicKit fixture and returns its result. */
 export function fixtureCall(page, method, args = []) {
   return page.evaluate(`

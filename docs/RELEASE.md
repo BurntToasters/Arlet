@@ -93,7 +93,129 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
    to a build that downloads the hosted token and open Library. Republish the
    hosted token before it expires (see Recurring duties).
 
-6. **GitHub CLI.** `gh auth login` with rights to create/edit releases in
+6. **Signed minimum-version policy.** Release builds fetch
+   `https://music-api.arlet.rosiecdn.win/musickit/min-version.json`, beside the
+   hosted MusicKit token. It is signed with the Tauri updater key and verified
+   against the public key in `src-tauri/tauri.conf.json`. To inspect a
+   candidate without publishing it, sign and validate it locally. The example
+   writes under the ignored `release/` directory; create that directory first if
+   it is absent (`New-Item -ItemType Directory -Force release` in PowerShell):
+
+   ```text
+   npm run min-version:sign -- --stable 0.0.0 --beta 0.5.0-beta.2 --output release/min-version.json
+   npm run min-version:validate -- release/min-version.json
+   ```
+
+   Publishing signs its own candidate with the same `.env` key, so the file
+   above is not an input to publication.
+
+   `stable` must be a stable semver; `beta` may be stable or `-beta.N` semver.
+   `0.0.0` disables enforcement for that installed-version family. A stable
+   installation uses the stable floor and a beta installation uses the beta
+   floor, regardless of its selected updater channel. `issuedAt` is the
+   signed Unix-seconds revision. Clients accept only a newer verified policy,
+   and keep their last verified copy through outages. To lower a floor after
+   clients have seen a policy, publish a newly signed policy with a strictly
+   greater `issuedAt`; restoring the older file is ignored by those clients.
+   This file can affect only installations that already implement signed-policy
+   support. An older installation cannot be forced by this file alone. Beta1's
+   legacy unsigned mandatory-update behavior is separate and does not consume
+   this signed policy.
+
+   **Publish the successor before raising its floor.** From the checkout for
+   the successor release, run `npm run release:verify:published`. It verifies
+   the public channel manifests and the referenced signed installers. Confirm
+   that the release family affected by the floor has a downloadable successor
+   at or above that floor, then sign the policy. Do not point a floor at a draft
+   or a release that is not yet served by the affected clients' channel.
+
+   **Beta floor and the Stable channel.** A beta installation is held to the
+   beta floor even when its update channel is set to Stable
+   (`status_for` in `src-tauri/src/min_version.rs` picks the beta floor for any
+   prerelease build). Its update check still reads the stable feed: `resolveFeed`
+   in `src/updater.ts` sends the `stable` channel to the default stable target,
+   while `auto` and `beta` read the beta target. If the beta floor is raised
+   above every published stable release, those installations are locked behind
+   the update gate. Until the stable feed serves a release at or above the floor,
+   only **Download manually** helps. Raise the beta floor only when a release
+   that satisfies it is on every feed the affected installations read, including
+   the stable feed for installations set to Stable.
+
+   Publish with `min-version:publish`. It signs the candidate with the `.env`
+   updater key, verifies that signature, and runs the checks below before any
+   upload. It then uploads to the Spaces origin, reads the object back, flushes
+   only `musickit/min-version.json` on the CDN, and polls the public URL until it
+   serves the same bytes. Run the dry run first; it signs and checks but uploads
+   nothing and prints only the non-secret fields:
+
+   ```powershell
+   npm run min-version:publish -- --stable 0.0.0 --beta 0.5.0-beta.2 --dry-run
+   npm run min-version:publish -- --stable 0.0.0 --beta 0.5.0-beta.2
+   npm run min-version:check
+   ```
+
+   The publish refuses, before any upload, when:
+
+   - the live file is unreachable, answers other than 403 or 404, is not a
+     valid policy, or does not verify. A 403 or 404 means nothing is published
+     yet (the first publish);
+   - `--issued-at` (default: now) is not newer than the live `issuedAt`;
+   - a floor is lower than the live floor, unless `--allow-lower` is passed.
+     `0.0.0` counts as lower;
+   - a non-zero stable floor is above either `latest-windows-x86_64.json` or
+     `latest-windows-aarch64.json` on `releases/latest`, or a non-zero beta floor
+     is above any of the four `latest-windows-beta-*.json` manifests, or a
+     needed feed manifest cannot be read. `0.0.0` skips that check;
+   - the configured CDN endpoint's origin is not the configured Space.
+
+   A beta floor above the stable feed version prints a warning and still
+   publishes (see the beta floor note above).
+
+   **First publish.** Before the first publish, confirm that the beta floor is
+   a released, installable beta: the beta feed manifests must already serve that
+   version or higher. Until the first successful publish, `min-version:check`
+   fails with "is not published" (HTTP 403 or 404); that is expected.
+
+   `npm run min-version:check` is read-only and needs no secrets. It requires
+   the live file to answer 200, be a valid policy, and verify against the pinned
+   updater key. Run it after every publish.
+
+   Publishing needs `doctl` authenticated with the CDN-scoped token (step 5) and
+   the Spaces keys and signing key in `.env`. The AWS CLI is no longer used for
+   this file.
+
+   Both the publish and `min-version:check` verify the exact policy payload
+   against the pinned updater public key. Publication is complete only when
+   `min-version:publish` reports that the CDN serves the new file and
+   `min-version:check` passes afterward. DigitalOcean documents the
+   [Spaces upload flow](https://docs.digitalocean.com/products/spaces/how-to/add-and-remove-files/)
+   and [single-file CDN flush](https://docs.digitalocean.com/products/spaces/how-to/manage-cdn-cache/).
+
+   **Rollback:** keep the last live JSON file as a reference. Set the floors
+   to a known-good release (or `0.0.0` to disable that family), then publish a
+   newer revision with the same checks. Rollback lowers the floors, so it needs
+   `--allow-lower`:
+
+   ```powershell
+   Invoke-WebRequest "https://music-api.arlet.rosiecdn.win/musickit/min-version.json" -OutFile release/min-version-live.json
+   $lastLive = Get-Content release/min-version-live.json -Raw | ConvertFrom-Json
+   $rollbackIssuedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+   if ($rollbackIssuedAt -le $lastLive.issuedAt) { $rollbackIssuedAt = $lastLive.issuedAt + 1 }
+   $rollbackStable = "0.0.0"
+   $rollbackBeta = "0.0.0"
+   npm run min-version:publish -- --stable $rollbackStable --beta $rollbackBeta --issued-at $rollbackIssuedAt --allow-lower --dry-run
+   npm run min-version:publish -- --stable $rollbackStable --beta $rollbackBeta --issued-at $rollbackIssuedAt --allow-lower
+   npm run min-version:check
+   ```
+
+   The live timestamp must increase; clients ignore restored older policies.
+   A Media Services `.p8` key only mints Apple Music JWTs; it does not sign this
+   policy. Rotating that key requires publishing a fresh hosted token. The
+   Tauri updater key signs updater artifacts, hosted-token envelopes, and
+   minimum-version policies; changing it changes the app's pinned trust root
+   and is a separate updater migration, not a MusicKit-key rotation.
+
+7. **GitHub CLI.** `gh auth login` with rights to create/edit releases in
    `BurntToasters/Arlet`. `GH_REPO_OWNER`/`GH_REPO_NAME` retargeting is
    available only for beta/local recovery; stable runs require the canonical
    repository.
@@ -196,13 +318,18 @@ npm run release:publish          # verifies, publishes, then syncs a beta feed a
 npm run release:verify:published # downloads live updater metadata and validates it
 ```
 
-For a beta, `release:sign:gpg` (part of `release:win`) copies the beta
-manifests to `/releases/latest` as soon as the beta is signed and uploaded, as
-Zinnia does, so beta users see it without a separate step. Until the draft is
-published its installer URLs return 404; the app's beta updater retries
-briefly and then reports the failure, so publish the draft promptly.
-`release:publish` syncs again after GitHub confirms the published prerelease.
-If a sync fails, retry it with `npm run release:sync-beta-manifests`.
+For a beta, `release:sign:gpg` (part of `release:win`) signs and uploads the
+draft but does not change the beta feed. Beta clients poll `/releases/latest`,
+so the beta manifests are copied there only after the beta is published:
+`release:publish` runs the sync once GitHub confirms the published prerelease.
+If that sync fails, the publish exits non-zero; retry it with
+`npm run release:sync-beta-manifests`.
+
+For a stable release, `release:publish` checks for a newer published beta after
+it publishes. Stable publishing moves `/releases/latest` to the stable version,
+so a newer beta would fall back to the stable feed. If one exists, the publish
+fails after the stable release is published, naming the beta. Check out that
+beta tag and run `npm run release:sync-beta-manifests` to restore the beta feed.
 
 ## Updater channels and manifest assets
 
@@ -227,8 +354,9 @@ tag.
 
 Stable releases upload all six files to the published stable release, which
 is GitHub's `/releases/latest` alias. Beta releases upload all six files to
-their prerelease tag, and the signing step then transactionally copies the
-four beta manifests onto the latest stable release (again after publishing).
+their prerelease tag. After the beta is published, the four beta manifests are
+transactionally copied onto the latest stable release; this never happens while
+the beta is still a draft.
 A GitHub asset lock, staging names, adjacent rename swap,
 rollback, and orphan cleanup protect the live beta feed while multiple release
 VMs are active. If publication or the post-publish sync loses connectivity,
@@ -278,9 +406,11 @@ written down here.
   Arlet relies on" check lists anything Apple removed.
 - **Keep the updater key backed up.** If `TAURI_SIGNING_PRIVATE_KEY` is lost,
   existing installs can never auto-update again. The same key signs the hosted
-  MusicKit token, so losing it also ends Apple Music access for every install
-  within the token lifetime (180 days). Confirm the offline backup whenever the
-  release VM is rebuilt.
+  MusicKit token and minimum-version policy, so losing it also prevents token
+  renewal and policy changes. Existing cached MusicKit tokens remain usable
+  only until expiry (180 days maximum). Confirm the offline backup whenever the
+  release VM is rebuilt. Rotating the Apple Media Services `.p8` key only
+  changes the JWT minting key; it does not rotate the Tauri updater trust root.
 - **Recovering a bad hosted token.** Follow the recovery steps in step 5 above.
   Do not rely on republishing an older file.
 

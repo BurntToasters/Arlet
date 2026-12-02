@@ -48,12 +48,13 @@ function readTokenError(error: unknown): {
     typeof record.message === "string" && record.message.trim()
       ? record.message
       : TOKEN_UNAVAILABLE_MESSAGE;
-  // Only an expired token is TOKEN_EXPIRED: it shows the expiry notice. A
-  // token that cannot be downloaded is MUSICKIT_INIT_FAILED.
+  // Preserve the native policy gate distinctly from token-fetch failures.
   return {
     message,
     code:
-      record.code === "TOKEN_EXPIRED" ? record.code : "MUSICKIT_INIT_FAILED",
+      record.code === "TOKEN_EXPIRED" || record.code === "UPDATE_REQUIRED"
+        ? record.code
+        : "MUSICKIT_INIT_FAILED",
   };
 }
 

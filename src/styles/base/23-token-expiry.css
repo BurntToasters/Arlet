@@ -18,7 +18,22 @@
   margin-top: 1px;
   color: var(--danger);
 }
-.token-expiry-notice button {
+.token-expiry-notice > span {
+  flex: 1;
+  min-width: 0;
+}
+.token-expiry-action {
+  flex: none;
+  padding: 3px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.token-expiry-notice > button[aria-label="Dismiss"] {
   display: grid;
   flex: none;
   width: 22px;

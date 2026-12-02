@@ -47,6 +47,7 @@ import { runPolish } from "./e2e-polish.js";
 import { runDiscovery } from "./e2e-discovery.js";
 import { runArtwork } from "./e2e-artwork.js";
 import { runAccountSession } from "./e2e-account-session.js";
+import { runCloudResilience } from "./e2e-cloud-resilience.js";
 import { runCatalogExtras } from "./e2e-catalog-extras.js";
 import { runAuditFixes } from "./e2e-audit-fixes.js";
 import { runAuditRegressions } from "./e2e-audit-regressions.js";
@@ -55,7 +56,7 @@ import { runHandoffSettingsRegressions } from "./e2e-handoff-settings-regression
 import { runUiAudit } from "./e2e-ui-audit.js";
 import { runExplicitContent } from "./e2e-explicit-content.js";
 import { runSessionRestore } from "./e2e-session-restore.js";
-import { sleep } from "./e2e-helpers.js";
+import { blockFixtureUrls, sleep } from "./e2e-helpers.js";
 import { connectCdp, findPageTarget } from "./e2e-cdp.js";
 import { withE2eProfileSetup } from "./e2e-profile.js";
 import { startForegroundMonitor } from "./e2e-foreground.js";
@@ -194,6 +195,8 @@ const SCENARIO_REGISTRY = [
   ["musickit-parity", runMusicKitParity],
   ["ui-audit", runUiAudit],
   ["explicit-content", runExplicitContent],
+  ["cloud-resilience", runCloudResilience],
+  ["mandatory-update", runMandatoryUpdatePlayback],
   // Last in the full suite because it signs out at the end.
   ["session-restore", runSessionRestore],
 ];
@@ -724,6 +727,21 @@ async function waitFor(page, expression, timeoutMs) {
   return false;
 }
 
+/** Clicks the update-gate action after a startup updater check releases it. */
+async function clickRequiredUpdateCheck(page, timeoutMs = 45_000) {
+  const enabled = await waitFor(
+    page,
+    `[...document.querySelectorAll(".update-modal button")].some((node) => node.textContent.trim() === "Check for updates" && !node.disabled)`,
+    timeoutMs,
+  );
+  if (!enabled) return false;
+  return page.evaluate(`
+    const button = [...document.querySelectorAll(".update-modal button")]
+      .find((node) => node.textContent.trim() === "Check for updates");
+    button?.click();
+    return Boolean(button);`);
+}
+
 async function openAdvancedSettings(page) {
   const toggle =
     'document.querySelector(\'.settings-section[aria-labelledby="advanced-heading"] button[aria-controls="advanced-details"]\')';
@@ -1063,6 +1081,13 @@ async function settle(page, command, args) {
   );
 }
 
+/** Like settle, with the structured error code used by native token gates. */
+async function settleWithCode(page, command, args) {
+  return page.evaluate(
+    `try { return { ok: true, value: await ${invoke(command, args)} }; } catch (error) { return { ok: false, code: error?.code ?? null, error: String(error?.message ?? error) }; }`,
+  );
+}
+
 // Run folders are named by the stamp written in run() (ISO time with ':' and
 // '.' replaced by '-'), so only names of that exact shape are ever pruned.
 const RUN_STAMP_PATTERN = /^\d{4}(?:-\d{2}){2}T(?:\d{2}-){2}\d{2}-\d{3}Z$/u;
@@ -1260,6 +1285,7 @@ function appLaunchEnv({ profileRoot, tokenFixture, webview2Args }) {
     WEBVIEW2_USER_DATA_FOLDER: path.join(profileRoot, "webview"),
     ARLET_E2E_TOKEN_URL: tokenFixture.url,
     ARLET_E2E_TOKEN_PUBKEY: tokenFixture.publicKey,
+    ARLET_E2E_MIN_VERSION_REFRESH_SECS: "1",
     ...BACKGROUND_ENV,
     ...(webview2Args && {
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: webview2Args,
@@ -1356,9 +1382,7 @@ async function reconnectAfterRestart({ page: oldPage, pid }) {
 /** Blocks Apple's MusicKit script and injects the fixture for the page's next load. */
 async function injectMusicFixture(page) {
   await page.send("Network.enable");
-  await page.send("Network.setBlockedURLs", {
-    urls: ["*js-cdn.music.apple.com*"],
-  });
+  await blockFixtureUrls(page);
   await page.send("Page.enable");
   const fixtureScript = await page.send(
     "Page.addScriptToEvaluateOnNewDocument",
@@ -1414,11 +1438,19 @@ const WELCOME_TRY_AGAIN_CLICK = `const button = [...document.querySelectorAll(".
   button.click();
   return true;`;
 
-/**
- * The fixture serves an unsigned minimum above this build. Startup must ignore
- * it, leave the blocking dialog closed, and serve the verified token.
+/* Mandatory-update E2E failure expectations, recorded before implementation:
+ * - Signed deny blocks tokens/playback; Escape and ordinary controls cannot resume.
+ * - Unsigned, malformed, tampered, wrong-key, or cross-purpose policy cannot block; signed allow permits startup.
+ * - A cached deny survives refresh outage; a newer signed allow recovers it.
+ * - Gate pauses playback and blocks app, keyboard, Windows media, and queue-start controls.
+ * - An update during transport waits cannot start playback or advance tracks; restore stays paused.
+ * - Startup denial recovers through Try again after the signed policy relaxes.
+ * - Normal updater check stays available; its ready dialog takes over; Quit exits.
+ * - Artifacts record cases, request counts, screenshots, and key cleanup without secrets.
  */
-async function runUnsignedMinimumCheck({
+
+/** Exercises signed minimum-policy startup, denial, outage, recovery, and quit. */
+async function runMinimumVersionChecks({
   check,
   tokenFixture,
   profileRoot,
@@ -1431,49 +1463,164 @@ async function runUnsignedMinimumCheck({
   const launch = (body) => withIsolatedApp({ profileRoot, tokenFixture }, body);
   const dialogShown = `Boolean(document.getElementById("update-required-title"))`;
   const fetchesSince = (before) => tokenFixture.minimumRequests - before;
+  let issuedAt = Math.floor(Date.now() / 1000) - 60;
+  const signedPolicy = (beta, options) =>
+    tokenFixture.signMinimumPolicy(
+      { issuedAt: ++issuedAt, stable: "0.0.0", beta },
+      options,
+    );
+  const allowedPolicy = () => signedPolicy("0.0.0-beta.1");
+  const deniedPolicy = () => signedPolicy("99.0.0-beta.1");
+  const capture = async (page, name) => {
+    const shot = await page.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(
+      path.join(artifactDir, name),
+      Buffer.from(shot.data, "base64"),
+    );
+  };
 
   try {
     tokenFixture.setMode("valid");
-    tokenFixture.setMinimumVersion("99.0.0");
+    tokenFixture.setMinimumUnavailable(false);
+
+    const invalidPolicies = [
+      ["unsigned legacy text cannot block startup", "99.0.0"],
+      [
+        "tampered signed policy cannot block startup",
+        (() => {
+          const policy = signedPolicy("99.0.0-beta.1");
+          return { ...policy, beta: "99.0.0-beta.2" };
+        })(),
+      ],
+      [
+        "a wrong-key signed policy cannot block startup",
+        signedPolicy("99.0.0-beta.1", { signer: "impostor" }),
+      ],
+      [
+        "a token-purpose signature cannot authorize a minimum policy",
+        signedPolicy("99.0.0-beta.1", { purpose: "token" }),
+      ],
+    ];
+    for (const [name, policy] of invalidPolicies) {
+      tokenFixture.setMinimumPolicy(policy);
+      await hostedTokenCheck(check, name, async () => {
+        const before = tokenFixture.minimumRequests;
+        return launch(async (app) => {
+          const shell = await waitForShell(app.page);
+          await sleep(500);
+          const shown = await app.page.evaluate(`return ${dialogShown};`);
+          const status = await settle(app.page, "min_version_status");
+          const result = await settleWithCode(app.page, "get_developer_token");
+          const minimumFetches = fetchesSince(before);
+          await capture(app.page, `screenshot-minimum-${before}.png`);
+          return {
+            passed:
+              shell &&
+              !shown &&
+              status.ok &&
+              status.value.required === false &&
+              result.ok &&
+              result.value === tokens.valid &&
+              minimumFetches > 0,
+            detail: {
+              shell,
+              blockingDialogShown: shown,
+              status: status.ok ? status.value : status.error,
+              token: result.ok
+                ? { servedFingerprint: tokenFingerprint(result.value) }
+                : { code: result.code, error: result.error },
+              expectedFingerprint: tokenFingerprint(tokens.valid),
+              minimumFetches,
+              appVersion,
+            },
+          };
+        });
+      });
+    }
+
+    tokenFixture.setMinimumPolicy(allowedPolicy());
     await hostedTokenCheck(
       check,
-      "an unsigned minimum above this version cannot block the verified token or MusicKit",
+      "a valid signed policy at or below this build leaves the token available",
+      async () =>
+        launch(async (app) => {
+          const shell = await waitForShell(app.page);
+          const status = await settle(app.page, "min_version_status");
+          const result = await settleWithCode(app.page, "get_developer_token");
+          await sleep(500);
+          const shown = await app.page.evaluate(`return ${dialogShown};`);
+          return {
+            passed:
+              shell &&
+              status.ok &&
+              status.value.required === false &&
+              result.ok &&
+              result.value === tokens.valid &&
+              !shown,
+            detail: {
+              shell,
+              status: status.ok ? status.value : status.error,
+              token: result.ok
+                ? { servedFingerprint: tokenFingerprint(result.value) }
+                : { code: result.code, error: result.error },
+              blockingDialogShown: shown,
+              appVersion,
+            },
+          };
+        }),
+    );
+
+    tokenFixture.setMinimumPolicy(deniedPolicy());
+    await hostedTokenCheck(
+      check,
+      "a valid signed minimum blocks the hosted token and opens a non-dismissible gate",
       async () => {
         const before = tokenFixture.minimumRequests;
         return launch(async (app) => {
           const shell = await waitForShell(app.page);
-          const configured = await waitFor(
-            app.page,
-            "window.MusicKit?.getInstance?.()",
-            60_000,
+          const shown = await waitFor(app.page, dialogShown, 30_000);
+          const checkVisible = await app.page.evaluate(
+            `return [...document.querySelectorAll(".update-modal button")].some((node) => node.textContent.trim() === "Check for updates");`,
           );
-          await sleep(1_000);
-          const shown = await app.page.evaluate(`return ${dialogShown};`);
-          const result = await settle(app.page, "get_developer_token");
-          const minimumFetches = fetchesSince(before);
-          const shot = await app.page.send("Page.captureScreenshot", {
-            format: "png",
+          await app.page.send("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
           });
-          fs.writeFileSync(
-            path.join(artifactDir, "screenshot-unsigned-minimum-ignored.png"),
-            Buffer.from(shot.data, "base64"),
+          await app.page.send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
+          });
+          await sleep(300);
+          const escapeIgnored = await app.page.evaluate(
+            `return ${dialogShown};`,
           );
+          const status = await settle(app.page, "min_version_status");
+          const token = await settleWithCode(app.page, "get_developer_token");
+          const minimumFetches = fetchesSince(before);
+          await capture(app.page, "screenshot-update-required.png");
           return {
             passed:
               shell &&
-              configured &&
-              !shown &&
-              result.ok &&
-              result.value === tokens.valid &&
-              minimumFetches === 0,
+              shown &&
+              checkVisible &&
+              escapeIgnored &&
+              status.ok &&
+              status.value.required === true &&
+              !token.ok &&
+              token.code === "UPDATE_REQUIRED" &&
+              minimumFetches > 0,
             detail: {
               shell,
-              musicKitConfigured: configured,
-              blockingDialogShown: shown,
-              ...(result.ok
-                ? { servedFingerprint: tokenFingerprint(result.value) }
-                : { error: result.error }),
-              expectedFingerprint: tokenFingerprint(tokens.valid),
+              dialogShown: shown,
+              checkForUpdatesShown: checkVisible,
+              escapeIgnored,
+              status: status.ok ? status.value : status.error,
+              tokenErrorCode: token.code ?? null,
+              tokenError: token.error,
               minimumFetches,
               appVersion,
             },
@@ -1481,10 +1628,338 @@ async function runUnsignedMinimumCheck({
         });
       },
     );
+
+    await hostedTokenCheck(
+      check,
+      "an unavailable refresh keeps the newest cached signed deny active",
+      async () => {
+        const denied = deniedPolicy();
+        tokenFixture.setMinimumPolicy(denied);
+        return launch(async (app) => {
+          const shown = await waitFor(app.page, dialogShown, 30_000);
+          const beforeOutage = tokenFixture.minimumRequests;
+          tokenFixture.setMinimumUnavailable(true);
+          await sleep(1_100);
+          const refreshClicked = await clickRequiredUpdateCheck(app.page);
+          await sleep(500);
+          const stillShown = await app.page.evaluate(`return ${dialogShown};`);
+          const status = await settle(app.page, "min_version_status");
+          const minimumFetches = fetchesSince(beforeOutage);
+          return {
+            passed:
+              shown &&
+              refreshClicked &&
+              stillShown &&
+              status.ok &&
+              status.value.required === true &&
+              minimumFetches > 0,
+            detail: {
+              shown,
+              refreshClicked,
+              stillShown,
+              status: status.ok ? status.value : status.error,
+              minimumFetches,
+            },
+          };
+        });
+      },
+    );
+    tokenFixture.setMinimumUnavailable(false);
+
+    tokenFixture.setMinimumPolicy(deniedPolicy());
+    await hostedTokenCheck(
+      check,
+      "a newer signed allow recovers the gate through the normal updater action",
+      async () =>
+        launch(async (app) => {
+          const shown = await waitFor(app.page, dialogShown, 30_000);
+          const deniedToken = await settleWithCode(
+            app.page,
+            "get_developer_token",
+          );
+          const before = tokenFixture.minimumRequests;
+          tokenFixture.setMinimumPolicy(allowedPolicy());
+          await sleep(1_100);
+          const clickStarted = await clickRequiredUpdateCheck(app.page);
+          const recovered = await waitFor(app.page, `!${dialogShown}`, 20_000);
+          const status = await settle(app.page, "min_version_status");
+          const token = await settleWithCode(app.page, "get_developer_token");
+          const minimumFetches = fetchesSince(before);
+          const retryShown = await waitFor(
+            app.page,
+            WELCOME_TRY_AGAIN_SHOWN,
+            10_000,
+          );
+          const retryClicked = retryShown
+            ? await app.page.evaluate(WELCOME_TRY_AGAIN_CLICK)
+            : false;
+          const musicKitRecovered =
+            retryClicked && (await waitForReconnectedApp(app.page, 90_000));
+          const signInEnabled = musicKitRecovered
+            ? await waitFor(app.page, WELCOME_SIGN_IN_ENABLED, 60_000)
+            : false;
+          return {
+            passed:
+              shown &&
+              !deniedToken.ok &&
+              deniedToken.code === "UPDATE_REQUIRED" &&
+              clickStarted &&
+              recovered &&
+              status.ok &&
+              status.value.required === false &&
+              minimumFetches > 0 &&
+              token.ok &&
+              token.value === tokens.valid &&
+              retryShown &&
+              retryClicked &&
+              musicKitRecovered &&
+              signInEnabled,
+            detail: {
+              shown,
+              startupTokenErrorCode: deniedToken.code ?? null,
+              updaterActionStarted: clickStarted,
+              recovered,
+              minimumFetches,
+              status: status.ok ? status.value : status.error,
+              token: token.ok
+                ? { servedFingerprint: tokenFingerprint(token.value) }
+                : { code: token.code, error: token.error },
+              retryShown,
+              retryClicked,
+              musicKitRecovered,
+              signInEnabled,
+            },
+          };
+        }),
+    );
+
+    tokenFixture.setMinimumPolicy(deniedPolicy());
+    await hostedTokenCheck(
+      check,
+      "Quit Arlet on Update required exits the isolated process",
+      async () =>
+        launch(async (app) => {
+          const shell = await waitForShell(app.page);
+          const shown = await waitFor(app.page, dialogShown, 30_000);
+          const quitButton = `[...document.querySelectorAll(".update-modal button")].find((node) => node.textContent.trim() === "Quit Arlet")`;
+          const quitShown = await app.page.evaluate(
+            `return Boolean(${quitButton});`,
+          );
+          await app.page.evaluate(`${quitButton}?.click(); return true;`);
+          const exited = await waitUntil(() => !processAlive(app.pid), 15_000);
+          return {
+            passed: shell && shown && quitShown && exited,
+            detail: { shell, dialogShown: shown, quitShown, exited },
+          };
+        }),
+    );
   } finally {
-    tokenFixture.setMinimumVersion(null);
+    tokenFixture.setMinimumUnavailable(false);
+    tokenFixture.setMinimumPolicy(allowedPolicy());
     tokenFixture.setMode("valid");
   }
+
+  await hostedTokenCheck(
+    check,
+    "minimum-policy fixture restores the allowed cached state for token checks",
+    async () =>
+      launch(async (app) => {
+        const shell = await waitForShell(app.page);
+        const status = await settle(app.page, "min_version_status");
+        const token = await settleWithCode(app.page, "get_developer_token");
+        return {
+          passed:
+            shell &&
+            status.ok &&
+            status.value.required === false &&
+            token.ok &&
+            token.value === tokens.valid,
+          detail: {
+            shell,
+            status: status.ok ? status.value : status.error,
+            token: token.ok
+              ? { servedFingerprint: tokenFingerprint(token.value) }
+              : { code: token.code, error: token.error },
+          },
+        };
+      }),
+  );
+}
+
+/** Pauses an active queue and blocks all app and Windows transport paths. */
+async function runMandatoryUpdatePlayback({
+  page,
+  check,
+  tokenFixture,
+  artifactDir,
+}) {
+  let issuedAt = Math.floor(Date.now() / 1000) - 60;
+  const makePolicy = (beta) =>
+    tokenFixture.signMinimumPolicy({
+      issuedAt: ++issuedAt,
+      stable: "0.0.0",
+      beta,
+    });
+
+  await page.evaluate(`
+    window.__ARLET_E2E_MUSIC__.reset();
+    location.hash = "#/album/album-1";
+    return true;`);
+  const albumReady = await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-row").length >= 2 && document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album"`,
+    15_000,
+  );
+  if (!albumReady) {
+    check("mandatory-update scenario loads its playback fixture", false);
+    return;
+  }
+  await page.evaluate(`
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => node.textContent?.trim() === "Play all");
+    button?.click();
+    return Boolean(button);`);
+  const playing = await waitFor(
+    page,
+    `document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+    10_000,
+  );
+  check("mandatory-update scenario starts active playback", playing);
+  if (!playing) return;
+
+  const beforeGate = await page.evaluate(
+    "return window.__ARLET_E2E_MUSIC__.snapshot();",
+  );
+  const policyRequestsBefore = tokenFixture.minimumRequests;
+  tokenFixture.setMinimumPolicy(makePolicy("99.0.0-beta.1"));
+  await sleep(1_100);
+  await page.evaluate('location.hash = "#/settings"; return true;');
+  const updaterButton = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
+  const updaterReady = await waitFor(page, `Boolean(${updaterButton})`, 45_000);
+  const refreshStarted = updaterReady
+    ? await page.evaluate(`${updaterButton}?.click(); return true;`)
+    : false;
+  const gateShown = await waitFor(
+    page,
+    `Boolean(document.getElementById("update-required-title"))`,
+    15_000,
+  );
+  const paused = await waitFor(
+    page,
+    `document.querySelector(".play-button")?.getAttribute("aria-label") === "Play"`,
+    10_000,
+  );
+  const mediaDisabled = await waitFor(
+    page,
+    `(() => { const media = window.__ARLET_E2E_TAURI_EVENTS__?.mediaSession?.(); return media?.playEnabled === false && media?.nextEnabled === false && media?.previousEnabled === false; })()`,
+    5_000,
+  );
+
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "ArrowRight",
+    code: "ArrowRight",
+    windowsVirtualKeyCode: 39,
+    modifiers: 2,
+  });
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "ArrowRight",
+    code: "ArrowRight",
+    windowsVirtualKeyCode: 39,
+    modifiers: 2,
+  });
+  const recorderPresent = await page.evaluate(`
+    const events = window.__ARLET_E2E_TAURI_EVENTS__;
+    return Boolean(events?.emit("windows-media-control", "play")) &&
+      Boolean(events.emit("windows-media-control", "next"));`);
+  // Programmatic activation tests the controller behind the scrim; the
+  // Escape and keyboard route exercise the actual blocking modal.
+  const hiddenTransportActivated = await page.evaluate(`
+    document.querySelector(".play-button")?.click();
+    document.querySelector('[aria-label="Next track"]')?.click();
+    return true;`);
+  await sleep(500);
+  const afterBlockedControls = await page.evaluate(
+    "return window.__ARLET_E2E_MUSIC__.snapshot();",
+  );
+  const escape = {
+    type: "keyDown",
+    key: "Escape",
+    code: "Escape",
+    windowsVirtualKeyCode: 27,
+  };
+  await page.send("Input.dispatchKeyEvent", escape);
+  await page.send("Input.dispatchKeyEvent", { ...escape, type: "keyUp" });
+  const stillBlocked = await page.evaluate(
+    "return Boolean(document.getElementById('update-required-title'));",
+  );
+  const blockedTransitions = afterBlockedControls.transitions.slice(
+    beforeGate.transitions.length,
+  );
+  const blocked =
+    gateShown &&
+    paused &&
+    mediaDisabled &&
+    recorderPresent &&
+    hiddenTransportActivated &&
+    stillBlocked &&
+    tokenFixture.minimumRequests > policyRequestsBefore &&
+    blockedTransitions.every(
+      (transition) => transition.type !== "play" && transition.type !== "next",
+    );
+  await captureMinimumScreenshot(page, artifactDir);
+  check(
+    "required policy pauses playback and blocks keyboard, app, and Windows media controls",
+    refreshStarted && blocked,
+    {
+      refreshStarted,
+      gateShown,
+      paused,
+      mediaDisabled,
+      mediaSession: await page.evaluate(
+        "return window.__ARLET_E2E_TAURI_EVENTS__?.mediaSession?.() ?? null;",
+      ),
+      recorderPresent,
+      hiddenTransportActivated,
+      stillBlocked,
+      minimumPolicyRequests:
+        tokenFixture.minimumRequests - policyRequestsBefore,
+      transitions: blockedTransitions,
+      beforeTransitionCount: beforeGate.transitions.length,
+    },
+  );
+
+  const recoveryRequestsBefore = tokenFixture.minimumRequests;
+  tokenFixture.setMinimumPolicy(makePolicy("0.0.0-beta.1"));
+  await sleep(1_100);
+  const recovered = await clickRequiredUpdateCheck(page);
+  const gateCleared = await waitFor(
+    page,
+    `!document.getElementById("update-required-title")`,
+    15_000,
+  );
+  const recoveryPolicyRequests =
+    tokenFixture.minimumRequests - recoveryRequestsBefore;
+  check(
+    "a newer signed policy clears the live listening gate",
+    recovered && gateCleared && recoveryPolicyRequests > 0,
+    {
+      recovered,
+      gateCleared,
+      policyRequests: recoveryPolicyRequests,
+    },
+  );
+
+  tokenFixture.setMinimumPolicy(null);
+}
+
+async function captureMinimumScreenshot(page, artifactDir) {
+  const shot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(
+    path.join(artifactDir, "screenshot-mandatory-update-paused.png"),
+    Buffer.from(shot.data, "base64"),
+  );
 }
 
 /**
@@ -1504,7 +1979,8 @@ async function runUnsignedMinimumCheck({
  * - a renewed file with a newer iat but an earlier exp loses to the cache
  *   (the app orders files by (iat, exp));
  * - the throwaway signing key or the fixture server outlives the run.
- * The unsigned minimum resource is not fetched or enforced.
+ * Minimum-policy checks below cover signed deny/allow, tampering, offline
+ * cache behavior, recovery, and the UPDATE_REQUIRED token error.
  * The served-token checks in run() cover the runtime env token and the origin
  * claim.
  */
@@ -1774,8 +2250,8 @@ async function runHostedTokenChecks({
     },
   );
 
-  // Before the last case, which stops the fixture for good.
-  await runUnsignedMinimumCheck({
+  // Policy checks use fresh processes after the main app shuts down.
+  await runMinimumVersionChecks({
     check,
     tokenFixture,
     profileRoot,
@@ -3012,6 +3488,9 @@ async function run() {
         const scenario = scenarioByName.get(name);
         if (!scenario) continue;
         try {
+          // A scenario that lifted the CDN block (or a restart that left it
+          // off) must not hand the next scenario the real MusicKit.
+          await blockFixtureUrls(page);
           // A menu left open by the previous scenario would intercept clicks.
           await page.evaluate(
             'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;',
@@ -3027,6 +3506,7 @@ async function run() {
             logDir: dataDirs().logs,
             profileRoot: dataDirs().root,
             artifactDir,
+            tokenFixture: hostedTokenFixture,
             // A real process restart. The fixture is installed again in the
             // new process, which the scenario continues on. The optional
             // fixture options are applied before the app's first script runs.
@@ -3564,6 +4044,9 @@ async function run() {
       processOutput: "browser-process.log",
       // Requests the fixture answered, by mode. No token or key is recorded.
       hostedTokenRequests: hostedTokenFixture?.requests ?? null,
+      hostedMinimumVersionRequests: hostedTokenFixture?.minimumRequests ?? null,
+      minimumPolicyRequestPath:
+        hostedTokenFixture?.minimumPolicyRequestPath ?? null,
       hostedTokenCleanup,
     },
     checks,

@@ -17,6 +17,7 @@ import {
 } from "../app/context.tsx";
 import { safeErrorMessage } from "../app/controller-support.ts";
 import { ratingKeyOf, trackRatingTarget } from "../app/ratings.ts";
+import { isDeveloperTokenExpired } from "../app/session-health.ts";
 import type { AppErrorCode } from "../domain/errors.ts";
 import type { Track } from "../domain/music.ts";
 import {
@@ -25,7 +26,7 @@ import {
 } from "../musickit/live-metadata.ts";
 import type { TrackNavigation } from "../musickit/song-navigation.ts";
 import { toggleMiniPlayer } from "../app/mini-player.ts";
-import { setUiState } from "../state.ts";
+import { getState, setUiState } from "../state.ts";
 import { Artwork } from "./Artwork.tsx";
 import { IconButton } from "./IconButton.tsx";
 import { SleepTimerButton } from "./SleepTimerButton.tsx";
@@ -36,7 +37,13 @@ import { reopenPreviewNotice } from "./PreviewNotice.tsx";
 import { PlaybackProgress, TransportControls } from "./TransportControls.tsx";
 import { displayArtistLinks } from "./artist-links.ts";
 
-export function playerErrorLabel(code: AppErrorCode): string {
+export function playerErrorLabel(
+  code: AppErrorCode,
+  developerTokenExpired = isDeveloperTokenExpired(
+    getState().developerTokenExpiresAt,
+    Date.now(),
+  ),
+): string {
   switch (code) {
     case "NETWORK":
       return "No connection";
@@ -45,7 +52,10 @@ export function playerErrorLabel(code: AppErrorCode): string {
     case "SUBSCRIPTION_REQUIRED":
       return "Subscription needed";
     case "TOKEN_EXPIRED":
-      return "Session expired";
+      // An expired developer token is fixed by Reconnect, not by signing in.
+      return developerTokenExpired ? "Access expired" : "Session expired";
+    case "UPDATE_REQUIRED":
+      return "Update required";
     case "MUSICKIT_INIT_FAILED":
       return "Player unavailable";
     case "PLAYBACK_FAILED":
@@ -330,7 +340,11 @@ export function PlayerBar(): JSX.Element {
         ) : null}
         <SleepTimerButton />
         {playback.error ? (
-          <span className="player-error" title={playback.error.message}>
+          <span
+            className="player-error"
+            role="status"
+            title={playback.error.message}
+          >
             <CircleAlert aria-hidden="true" size={15} strokeWidth={1.9} />
             {playback.error.code === "SUBSCRIPTION_REQUIRED" ? (
               <button

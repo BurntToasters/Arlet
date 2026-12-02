@@ -9,6 +9,7 @@
 //   npm run token:publish                     publish a fresh token
 //   npm run token:publish -- --if-expiring    publish only at 60 days or fewer
 //   npm run token:check                       check the live file (no secrets)
+//   npm run token:check -- --verify-signature also verify its signature (cargo)
 
 import { createHash, createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -271,17 +272,22 @@ export function signMusicKitTokenPayload({
   }
 }
 
-/** Uploads the hosted file with a SigV4 PUT. Non-2xx fails; the body is never echoed. */
+/**
+ * Uploads the object at `objectKey` (the hosted token by default) with a SigV4
+ * PUT. Non-2xx fails; the body is never echoed.
+ */
 export async function putSpacesObject({
   config,
   body,
   fetchFn = globalThis.fetch,
   nowMs = Date.now(),
+  objectKey = MUSICKIT_TOKEN_OBJECT_KEY,
 }) {
   const host = spacesHost(config);
   const amzDate = toAmzDate(nowMs);
   const payloadHash = sha256Hex(body);
-  const canonicalUri = `/${MUSICKIT_TOKEN_OBJECT_KEY.split("/")
+  const canonicalUri = `/${objectKey
+    .split("/")
     .map(encodeURIComponent)
     .join("/")}`;
   const contentType = "application/json";
@@ -331,11 +337,15 @@ export async function putSpacesObject({
 }
 
 /** Reads the object back from the Space origin (not the CDN). */
-export async function getSpacesObject({ config, fetchFn = globalThis.fetch }) {
+export async function getSpacesObject({
+  config,
+  fetchFn = globalThis.fetch,
+  objectKey = MUSICKIT_TOKEN_OBJECT_KEY,
+}) {
   const host = spacesHost(config);
   let response;
   try {
-    response = await fetchFn(`https://${host}/${MUSICKIT_TOKEN_OBJECT_KEY}`, {
+    response = await fetchFn(`https://${host}/${objectKey}`, {
       cache: "no-store",
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     });
@@ -403,17 +413,15 @@ export function checkCdnEndpoint({ config, env, runner = spawnSync }) {
 }
 
 /** Flushes exactly one endpoint and one path. Never a wildcard, never omit --files. */
-export function flushCdnPath({ config, env, runner = spawnSync }) {
+export function flushCdnPath({
+  config,
+  env,
+  runner = spawnSync,
+  objectKey = MUSICKIT_TOKEN_OBJECT_KEY,
+}) {
   const result = runDoctl(
     runner,
-    [
-      "compute",
-      "cdn",
-      "flush",
-      config.cdnId,
-      "--files",
-      MUSICKIT_TOKEN_OBJECT_KEY,
-    ],
+    ["compute", "cdn", "flush", config.cdnId, "--files", objectKey],
     env,
   );
   if (result?.error) throw doctlError(result.error);
@@ -560,10 +568,38 @@ export async function publishMusicKitToken(options = {}) {
   return { published: true, skipped: false, daysLeft, exp, polls };
 }
 
+/**
+ * Options for `token:check`. Without `--verify-signature` nothing is added, so
+ * the live check stays keyless. With it, the hosted signature is verified with
+ * the pinned updater key (cargo), and the child never receives secrets.
+ */
+export function buildCheckLiveOptions(
+  argv,
+  {
+    root = repoRoot,
+    runner = spawnSync,
+    tempRoot = os.tmpdir(),
+    env = process.env,
+  } = {},
+) {
+  if (!argv.includes("--verify-signature")) return {};
+  return {
+    verifySignature: ({ payload, signature }) =>
+      verifyUpdaterSignaturePayload({
+        root,
+        payload,
+        signature,
+        runner,
+        tempRoot,
+        env: withoutKeys(env, SECRET_ENV_KEYS),
+      }),
+  };
+}
+
 async function main(argv) {
   if (argv.includes("--check-live")) {
     try {
-      const live = await checkLiveMusicKitToken();
+      const live = await checkLiveMusicKitToken(buildCheckLiveOptions(argv));
       console.log(
         `token:check: ok, the hosted MusicKit token has ${live.daysLeft} days left and Apple accepts it.`,
       );

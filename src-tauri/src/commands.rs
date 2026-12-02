@@ -168,6 +168,7 @@ pub enum AboutLink {
     Project,
     ReleaseNotes,
     License,
+    Releases,
 }
 
 const PROJECT_URL: &str = "https://github.com/BurntToasters/Arlet";
@@ -195,6 +196,7 @@ pub fn about_link_url(link: AboutLink, version: &str) -> Result<String, String> 
             Ok(format!("{PROJECT_URL}/releases/tag/v{version}"))
         }
         AboutLink::License => Ok(format!("{PROJECT_URL}/blob/main/LICENSE")),
+        AboutLink::Releases => Ok(format!("{PROJECT_URL}/releases")),
     }
 }
 
@@ -504,6 +506,21 @@ mod tests {
         }
     }
 
+    // Failure modes for the Releases link: it resolves to something other than
+    // the project's releases index (a tag page or another repository); it is
+    // not under PROJECT_URL, so it could point off the project; it uses the
+    // version, so the manual download path changes with the installed build;
+    // it refuses an empty version, which would disable the manual download.
+    #[test]
+    fn about_link_releases_is_the_project_releases_index() {
+        use super::AboutLink;
+        for version in ["", "0.3.0", "v0.3.0"] {
+            let url = super::about_link_url(AboutLink::Releases, version).unwrap();
+            assert_eq!(url, "https://github.com/BurntToasters/Arlet/releases");
+            assert!(url.starts_with(super::PROJECT_URL));
+        }
+    }
+
     #[test]
     fn about_link_deserializes_only_known_names() {
         use super::AboutLink;
@@ -515,6 +532,11 @@ mod tests {
             serde_json::from_str::<AboutLink>("\"project\"").unwrap(),
             AboutLink::Project
         );
+        assert_eq!(
+            serde_json::from_str::<AboutLink>("\"releases\"").unwrap(),
+            AboutLink::Releases
+        );
+        assert!(serde_json::from_str::<AboutLink>("\"release\"").is_err());
         assert!(serde_json::from_str::<AboutLink>("\"https://evil.example\"").is_err());
         assert!(serde_json::from_str::<AboutLink>("\"settings\"").is_err());
     }

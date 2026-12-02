@@ -86,7 +86,10 @@ export function ShortcutOverlay({
               <h3>{group}</h3>
               <dl className="shortcut-overlay-list">
                 {entries.map((entry) => (
-                  <div key={entry.keys} className="shortcut-overlay-row">
+                  <div
+                    key={`${entry.keys}:${entry.action}`}
+                    className="shortcut-overlay-row"
+                  >
                     <dt>
                       <kbd>{entry.keys}</kbd>
                     </dt>

@@ -4,11 +4,16 @@ This document tracks our progress through the Arlet `docs/history/plan.md` archi
 
 ## 📌 Status (2026-11-18 — read first)
 
-`v0.5.0-beta.1` (hosted MusicKit token) is written up in `CHANGELOG.md`. It
-ships after the hosted token setup below: the token host does not resolve in
-DNS yet, so no release build has fetched the live HTTPS file. Bump
-`package.json` to `0.5.0-beta.1` and run `npm run sync-version` when
-drafting; the repo is still at `0.4.0`.
+The current version is `0.5.0-beta.2` (`package.json` and
+`src-tauri/tauri.conf.json`). `v0.5.0-beta.1` (hosted MusicKit token) is
+tagged, and `v0.5.0-beta.2` is written up in `CHANGELOG.md`. The hosted token
+setup below is still open for one file. As of 2026-12-01,
+`music-api.arlet.rosiecdn.win` resolves (CNAME to the DigitalOcean Spaces
+CDN), and `musickit/arlet-token.json` is live (HTTP 200, keys `version`,
+`token`, `signature`). `musickit/min-version.json` is not published yet (HTTP
+403), so the required-update gate is inactive until the owner publishes it
+with `npm run min-version:publish` using a released, installable beta floor.
+Run `npm run sync-version` when the version changes.
 0.3.0 and 0.4.0 shipped; their items below are kept for history.
 
 - [x] **0.3.0 performance:** virtualized library grid and Up Next, store
@@ -98,6 +103,31 @@ window materials are implemented; the 2026-09-11 notes below are history.
 - [ ] **Token expiry calendar:** the hosted token caps at 6 months;
       republish it with `npm run token:publish` before it expires (see above).
 
+## 0.5.1 backlog
+
+Confirmed, deferred:
+
+- [ ] A reload does not refetch the hosted token outside the 14-day expiry window (needed for key rotation).
+- [ ] `hosted_token::token` awaits the minimum-version policy, then the token, in sequence; fetch both at once.
+- [ ] `library_cache` commands are synchronous bodies under `#[tauri::command(async)]`.
+- [ ] `OnDefaultDeviceChanged` takes a lock and releases a device inside the callback.
+- [ ] Ctrl+K while already on Search navigates to an empty query and clears results.
+- [ ] Playback errors are hidden at narrow window widths.
+- [ ] `src/musickit/errors.ts` maps any message containing "token" and "invalid" to `TOKEN_EXPIRED`.
+- [ ] Copy case drift: "Play Next" in `SelectionBar.tsx`, "Play next" in menus.
+
+Unverified (reported by the audit, not re-read):
+
+- [ ] Offline states on Browse, Radio, Search and Curator.
+- [ ] Two focus traps when an update dialog opens over another dialog.
+- [ ] `LibraryView` re-renders on a rating change.
+- [ ] Refresh buttons lose focus.
+- [ ] One failed id chunk fails a whole catalog lookup.
+- [ ] Cache rows have no schema version.
+- [ ] Stable-forbidden environment switches without a consumer.
+- [ ] `lint-comments.mjs` on a missing path.
+- [ ] Release preflight trims the hosted token before checking it.
+
 ## ✅ Phase 0 Scaffolding (Completed)
 
 - [x] **Project Scaffolding:** Initialized Tauri v2 project with vanilla TypeScript and Vite.
@@ -122,7 +152,7 @@ window materials are implemented; the 2026-09-11 notes below are history.
 - [x] **Dist/session:** `dist-tools.js` (`clean`, `clean-release-artifacts`,
       `clean-all`, `list`), `release-session.js` (exact commit/toolchain/
       lockfile quality-gate + build-session proofs).
-- [x] **Test gate:** `test-all.js` (typecheck → lint → format → vitest →
+- [x] **Test gate:** `test-all.js` (typecheck → lint → format →
       node `--test scripts` → cargo fmt → clippy `-D warnings` → cargo test →
       offline built frontend smoke) — all green; live account, signing, and
       release-feed checks remain explicit external gates (see
