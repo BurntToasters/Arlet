@@ -32,13 +32,11 @@ Arlet! An Apple Music client for Windows built on Tauri V2!
 - **Fix:** Recent searches are shown again after a restart.
 - **Fix:** The 4-hour inactivity pause now counts across song changes.
 - **Fix:** An unreadable settings file is no longer replaced by default settings; changes are not saved until it can be read.
-- **Fix:** Arlet no longer reloads when the connection returns while an update is required.
 - **UI:** Added an Explicit content setting (Auto or Clean) in Playback. Clean skips explicit and unverified songs without substituting another song.
 - **UI:** Updated the Apple Music access notice to ask you to restart Arlet when access is close to expiring or has expired. Reconnect can also pick up renewed access while Arlet is running.
 - **UI:** Updated connection errors so you can still browse your cached library when Apple Music access cannot be downloaded or has expired. Without a cached library, the welcome screen shows the error and a Try again button.
 - **Security:** Added a Tauri-key-signed minimum-version policy. Release builds retain the last verified policy when offline; update installs still verify signed Tauri metadata and artifacts.
-- **Security:** Bounded local settings and pinned-playlist reads, and normalized saved legacy override choices to safe defaults.
-- **Security:** `Allow` remains disabled when reading legacy settings.
+- **Security:** Bounded local settings and pinned-playlist reads.
 - **Security:** Signing in again clears account data from the previous session.
 - **Security:** Updated URL parsing for a RustSec advisory and removed origin formatting from rejected navigation logs.
 - **Security:** Added signature verification for downloaded and cached Apple Music tokens. Modified, expired, or incorrectly signed tokens are rejected, and older tokens cannot replace a newer cached copy.
