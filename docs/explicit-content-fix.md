@@ -20,6 +20,27 @@ not write either one.
 - The filter does not alter the Apple Account's settings. It is stored as a
   local app preference.
 
+When an account is content-restricted, MusicKit can remove explicit songs from
+the queue it sets without reporting each one, and reports a restriction only
+when nothing is left. Arlet finds these removals by comparing the songs it
+queued with the queue MusicKit holds after setting it. It never reads
+the restriction flag or its stored value to do so. If the song you chose was
+removed, playback starts at the next song MusicKit kept, and a notice says how
+many explicit songs were skipped. If no song at or after your choice is
+playable, Play reports that MusicKit restricted the song and starts nothing.
+While a Play is still setting up its queue, a restriction report does not
+trigger Auto's skip to the next song; the Play reports it instead.
+
+With shuffle on, MusicKit shuffles the batch itself, so the chosen song's place
+in Arlet's list means nothing. If the chosen song was removed, playback starts
+at the first song MusicKit kept, and the same notice is shown. Song inserts
+(Play Next, Play Later, and the refills of a long playlist) get the same
+check against MusicKit's queue. An explicit song that MusicKit removed is left
+out of Arlet's queue and out of the songs an insert returns, so the next refill
+anchors on a song that is really queued. Nothing is removed until MusicKit's
+queue shows the insert, because MusicKit can acknowledge an insert before it
+publishes its queue.
+
 Settings written by older versions may contain `explicitContent: "allow"` and
 `explicitFix: true`. The native settings reader and writer normalize these to
 Auto and false. The frontend accepts only Auto or Clean and omits the retired

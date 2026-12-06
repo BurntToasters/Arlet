@@ -173,15 +173,32 @@ export function watchSystemTheme(
   return () => undefined;
 }
 
+export interface SettingsReadResult {
+  settings: AppSettings;
+  /** False when the native read failed. `settings` is then a copy of the defaults. */
+  readable: boolean;
+  error?: unknown;
+}
+
+/**
+ * Reads the saved settings and says whether the read worked. A failed read
+ * returns the defaults, which must not be saved over the file.
+ */
+export async function readSettings(
+  invokeFn: InvokeFunction = invoke as InvokeFunction,
+): Promise<SettingsReadResult> {
+  try {
+    const raw = await loadSettingsPayload(invokeFn);
+    return { settings: migrateSettings(raw), readable: true };
+  } catch (error) {
+    return { settings: { ...DEFAULT_SETTINGS }, readable: false, error };
+  }
+}
+
 export async function loadSettings(
   invokeFn: InvokeFunction = invoke as InvokeFunction,
 ): Promise<AppSettings> {
-  try {
-    const raw = await loadSettingsPayload(invokeFn);
-    return migrateSettings(raw);
-  } catch {
-    return { ...DEFAULT_SETTINGS };
-  }
+  return (await readSettings(invokeFn)).settings;
 }
 
 export async function saveSettings(

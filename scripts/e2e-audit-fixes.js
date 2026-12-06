@@ -185,6 +185,10 @@ const emitNative = (page, event, payload) =>
  * pause after it. Timing: the keydown lands 2 s after Play, so the first timer
  * would fire at 6 s and the re-armed one at 8 s. The check reads at 7 s, one
  * second clear of each.
+ * Then a song change does not restart the count: 3 s after a Play with no
+ * input, the fixture reports loading and then playing. The pause must land by
+ * 7.5 s after Play (the timer armed at Play fires at 6 s); a timer re-armed by
+ * the playing state would fire near 9 s.
  */
 async function idleCap(page, check, artifactDir) {
   // A queue left playing by an earlier scenario has its idle timer armed at the
@@ -247,6 +251,46 @@ async function idleCap(page, check, artifactDir) {
   check("the re-armed idle timer pauses once activity stops", pausedAfterIdle, {
     pausedAfterIdle,
   });
+
+  // A song change between two playing states. Play starts the timer; the
+  // loading and playing reports 3 s in must leave it running, so the pause
+  // lands at 6 s, not 9 s.
+  const songChangeAt = await mark(page);
+  const songStart = Date.now();
+  await clickPlayButton(page);
+  const songPlaying = await buttonIs(page, "Pause", 5000);
+  await sleepUntil(songStart + 3000);
+  await fixtureCall(page, "emitPlaybackState", [1]);
+  await fixtureCall(page, "emitPlaybackState", [2]);
+  const songPaused = await buttonIs(page, "Play", 12_000);
+  const pausedAfterMs = Date.now() - songStart;
+  const songNotice = await waitFor(
+    page,
+    `document.body.innerText.includes(${q(IDLE_NOTICE)})`,
+    5000,
+  );
+  // Let a second pause, if any, land before counting.
+  await sleep(1000);
+  const songPauses = typesOf(
+    (await since(page, songChangeAt)).transitions,
+    "pause",
+  );
+  check(
+    "idle cap: a song change does not restart the 4-hour count",
+    songPlaying &&
+      songPaused &&
+      songNotice &&
+      songPauses.length === 1 &&
+      pausedAfterMs <= IDLE_TEST_MS + 1500,
+    {
+      songPlaying,
+      songPaused,
+      songNotice,
+      pauses: songPauses.length,
+      pausedAfterMs,
+    },
+  );
+
   // Restored before Play, so the next timer uses the real limit.
   await restoreTimers(page);
   await clickPlayButton(page);

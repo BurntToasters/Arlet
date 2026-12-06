@@ -40,8 +40,11 @@ const TOKEN_LIFETIME_S = 25;
 // The first recovery tick is 30 s after the failed start; this leaves room for it.
 const RECOVERY_TIMEOUT_MS = 75_000;
 const UPDATE_ACTIONS = ["Check for updates", "Download manually", "Quit Arlet"];
-const REQUIRED_BETA = "99.0.0-beta.1";
-const RELAXED_BETA = "0.0.0-beta.1";
+// The app reads the stable floor on a release build and the beta floor on a beta
+// build, so every policy sets both: REQUIRED raises both above the build,
+// RELAXED leaves both off (0.0.0 is off).
+const REQUIRED_FLOORS = { stable: "99.0.0", beta: "99.0.0-beta.1" };
+const RELAXED_FLOORS = { stable: "0.0.0", beta: "0.0.0-beta.1" };
 const ALBUM_ID = "album-1";
 
 const q = (value) => JSON.stringify(value);
@@ -248,17 +251,13 @@ async function saveScreenshot(page, artifactDir, name) {
   }
 }
 
-/** Publishes a signed policy with a beta floor, issuedAt rising on every call. */
+/** Publishes a signed {stable, beta} floor pair, issuedAt rising on every call. */
 function policyMaker(tokenFixture) {
   // Same base as the other policy scenarios; the native cache accepts only a
   // strictly newer issuedAt, so each publish takes the next second.
   let issuedAt = Math.floor(Date.now() / 1000) - 60;
-  return (beta) =>
-    tokenFixture.signMinimumPolicy({
-      issuedAt: ++issuedAt,
-      stable: "0.0.0",
-      beta,
-    });
+  return (floors) =>
+    tokenFixture.signMinimumPolicy({ issuedAt: ++issuedAt, ...floors });
 }
 
 /**
@@ -533,7 +532,7 @@ async function requiredUpdateLeavesMini(
 
   const publishedAt = Date.now();
   state.denyPublished = true;
-  tokenFixture.setMinimumPolicy(state.makePolicy(REQUIRED_BETA));
+  tokenFixture.setMinimumPolicy(state.makePolicy(REQUIRED_FLOORS));
   const gateShown = await waitFor(
     page,
     `Boolean(document.getElementById(${q(GATE_ID)})) && Boolean(document.querySelector(".app-shell")) && !document.querySelector(".mini-player")`,
@@ -583,7 +582,7 @@ async function requiredUpdateLeavesMini(
   // Clears the gate the way mandatory-update does: a newer policy, then the
   // dialog's own Check for updates.
   const requestsBefore = tokenFixture.minimumRequests;
-  tokenFixture.setMinimumPolicy(state.makePolicy(RELAXED_BETA));
+  tokenFixture.setMinimumPolicy(state.makePolicy(RELAXED_FLOORS));
   await sleep(1100);
   const clicked = await page.evaluate(`
     const button = [...document.querySelectorAll(".update-modal button")]
@@ -618,7 +617,7 @@ async function restoreSignedIn(page, check, restartApp, tokenFixture, state) {
     // A newer relaxed policy replaces the deny in the native cache. The status
     // call forces the fetch: a 404 keeps the last accepted policy, so the null
     // must come only after it lands.
-    tokenFixture.setMinimumPolicy(state.makePolicy(RELAXED_BETA));
+    tokenFixture.setMinimumPolicy(state.makePolicy(RELAXED_FLOORS));
     await sleep(1100);
     await page.evaluate(
       `return await window.__TAURI_INTERNALS__.invoke("min_version_status");`,

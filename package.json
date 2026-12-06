@@ -1,6 +1,6 @@
 {
   "name": "arlet",
-  "version": "0.5.0-beta.2",
+  "version": "0.5.0",
   "license": "GPL-3.0-only",
   "private": true,
   "packageManager": "npm@12.2.1",
@@ -73,6 +73,7 @@
     "r": "node scripts/branch-setup.js origin main && npm run gitprune:force",
     "u": "node scripts/npm-safe-update.mjs && node scripts/cargo-safe-update.mjs --manifest-path src-tauri/Cargo.toml && node scripts/sync-version.js && npm run check:tauri-alignment",
     "check:tauri-alignment": "node scripts/check-tauri-alignment.mjs",
+    "changelog:check": "node scripts/check-changelog.cjs",
     "deps:majors": "node scripts/deps-majors.mjs",
     "win-compiler:x64": "powershell -NoProfile -ExecutionPolicy Bypass -NoExit -File scripts/launch-vs-devshell.ps1 -Arch x64",
     "win-compiler:arm64": "powershell -NoProfile -ExecutionPolicy Bypass -NoExit -File scripts/launch-vs-devshell.ps1 -Arch arm64",

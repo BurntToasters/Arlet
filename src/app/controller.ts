@@ -511,6 +511,7 @@ export function createAppController(
     skipToNext: () => playback.next(),
     notify: (message) => reportActionError(new Error(message)),
     log,
+    isPlaySetupPending: () => playback.isPlaySetupPending(),
   });
 
   const sleepTimer = createSleepTimer({

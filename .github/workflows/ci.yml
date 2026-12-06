@@ -77,6 +77,9 @@ jobs:
         run: |
           npm run sync-version
           git diff --exit-code
+      - name: Release notes check
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        run: npm run changelog:check
       - name: Full quality gate (offline frontend smoke)
         run: npm run test:all
 

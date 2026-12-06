@@ -142,8 +142,15 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   first change to restricted (status moves to RESTRICTED); a Clean write
  *   (true) stops, an Allow write (false) does not. While it is true,
  *   setQueue, playNext and playLater drop songs whose contentRating is
- *   "explicit", as live does. configure({ explicitSongIds: [...] }) marks
- *   those songs explicit in queues and in library playlist tracks. MusicKit's
+ *   "explicit", as live does. A setQueue with an integer startWith keeps its
+ *   start item by ID: the requested item at that index is found again in the
+ *   filtered queue, with duplicates matched by occurrence. Live leaves the
+ *   position at -1 when the start item itself was dropped; the fixture clamps
+ *   to 0 instead. When the removal empties a setQueue, the fixture records a
+ *   playbackError transition (reason CONTENT_RESTRICTED, id null) and emits
+ *   mediaPlaybackError before setQueue resolves, as live does.
+ *   configure({ explicitSongIds: [...] }) marks those songs explicit in queues
+ *   and in library playlist tracks. MusicKit's
  *   stored report is localStorage music.arlet-e2e.itre ("1" or "0"), written
  *   only while authorized. unauthorize() removes it and clears the in-memory
  *   value but keeps the latch. reset() removes it. snapshot().storedRestriction
@@ -210,6 +217,11 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   emitPlaybackVolume(0.4) sets the level (recorded as a "volume" transition),
  *     then emits playbackVolumeDidChange { type: "volumechange" }. The volume
  *     setter emits the same event only when the level changes.
+ *   emitPlaybackState(1) sets the instance's playbackState to 1 (loading, per
+ *     PlaybackStates), then emits playbackStateDidChange { state: 1 }. A test
+ *     control to put the status through a state the fixture does not reach on
+ *     its own, such as the loading between songs. It is not a claim about live
+ *     MusicKit timing.
  *   setLive(true) marks the current item attributes.isLive; the app clears
  *     live metadata when nowPlayingItemDidChange carries a non-live item.
  *   emitTimedMetadata({ title, artist }) emits timedMetadataDidChange
@@ -1226,7 +1238,9 @@ function installMusicKitFixture(fixtureSeed) {
     );
     const next = offset + BIG_PAGE_SIZE;
     return {
-      data: bigItems.slice(offset, next).map(clone),
+      data: bigItems
+        .slice(offset, next)
+        .map((item) => clone(withFixtureRating(item))),
       ...(next < BIG_PLAYLIST_SIZE
         ? {
             next: `/v1/me/library/playlists/playlist-big/tracks?offset=${next}`,
@@ -4078,6 +4092,24 @@ function installMusicKitFixture(fixtureSeed) {
       ? playable.filter((id) => !isExplicitId(id))
       : playable;
   };
+  // Live setQueue with an integer startWith: the requested item at that index
+  // is found again in the filtered queue. The restriction drops every copy of
+  // an ID together, so the kth copy of a duplicate in the request is the kth
+  // copy in the kept list. Returns -1 when that item was dropped.
+  const restrictedStartIndex = (requestedIds, startWith, keptIds) => {
+    const startId = requestedIds[startWith];
+    if (startId === undefined) return -1;
+    const copy = requestedIds
+      .slice(0, startWith)
+      .filter((id) => id === startId).length;
+    let seen = 0;
+    for (let index = 0; index < keptIds.length; index += 1) {
+      if (keptIds[index] !== startId) continue;
+      if (seen === copy) return index;
+      seen += 1;
+    }
+    return -1;
+  };
 
   instance = {
     developerToken: "fixture-developer-token",
@@ -4307,22 +4339,28 @@ function installMusicKitFixture(fixtureSeed) {
         error.reason = "UNKNOWN_ERROR";
         throw error;
       }
-      const itemIds = loadQueueItems(
-        "setQueue",
-        idsFromOptions(options),
-        options,
-      );
+      const requestedIds = idsFromOptions(options);
+      const itemIds = loadQueueItems("setQueue", requestedIds, options);
+      // Explicit songs the restriction drops (unplayable ones are dropped first).
+      const restrictedIds = restrictionValue()
+        ? requestedIds.filter(
+            (id) => !state.unplayableIds.includes(id) && isExplicitId(id),
+          )
+        : [];
       const items = itemIds.map(mediaItem);
       // MusicKit positions the new queue on `startWith` (index or item ID).
       // With shuffle on, the position then points at whatever song the shuffle
       // left there.
       const startWith = options?.startWith;
-      const startIndex =
+      let startIndex =
         typeof startWith === "string"
           ? items.findIndex((item) => item.id === startWith)
           : Number.isInteger(startWith)
             ? startWith
             : 0;
+      if (restrictedIds.length && Number.isInteger(startWith)) {
+        startIndex = restrictedStartIndex(requestedIds, startWith, itemIds);
+      }
       // A station replaces the queue as a station; any other setQueue leaves it.
       state.isStation = isStationOptions(options);
       // A new queue ends the old station (live replaceQueue, stopAutoplay).
@@ -4340,6 +4378,21 @@ function installMusicKitFixture(fixtureSeed) {
         shuffle: shuffleModeOf() === PlayerShuffleMode.songs,
       });
       syncProviderQueue(true, true);
+      // Live publishes CONTENT_RESTRICTED synchronously when the removal
+      // empties the queue; setQueue still resolves.
+      if (restrictedIds.length && !itemIds.length) {
+        const error = new Error(
+          "Fixture queue emptied by content restriction (CONTENT_RESTRICTED)",
+        );
+        error.errorCode = "CONTENT_RESTRICTED";
+        error.reason = "CONTENT_RESTRICTED";
+        state.transitions.push({
+          type: "playbackError",
+          reason: "CONTENT_RESTRICTED",
+          id: null,
+        });
+        emit(events.mediaPlaybackError, error);
+      }
       // Live setQueue awaits the station requests before it resolves.
       startAutoplayStation();
       return queueRecord;
@@ -5048,6 +5101,13 @@ function installMusicKitFixture(fixtureSeed) {
       }
       applyVolume(value);
       emit(events.playbackVolumeDidChange, { type: "volumechange" });
+      return true;
+    },
+    // Sets the playback state as MusicKit reports it, then emits the same
+    // { state } event play() and pause() emit. Numbers are PlaybackStates.
+    emitPlaybackState(playbackState) {
+      instance.playbackState = playbackState;
+      emit(events.playbackStateDidChange, { state: playbackState });
       return true;
     },
     // Marks the current item live or not. A live item is station-type with

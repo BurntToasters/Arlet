@@ -1981,6 +1981,29 @@ substitutes a different recording. The fixture trace confirms these paths never 
 MusicKit's account policy. In Auto, a `CONTENT_RESTRICTED` failure is described
 as a MusicKit restriction without guessing which account control caused it.
 
+The restricted-account checks run after those, with `configure({ restricted:
+true })` and explicit songs in Fixture Playlist. A Play in Auto whose queue the
+fixture trims starts the first song MusicKit kept at or after the clicked row,
+shows the explicit-skip notice, and sends no second `setQueue`. The last case
+marks every playlist song explicit, so the restriction empties the queue; a Play
+from the last song then fails with the restricted-song error, with one
+`setQueue` and no auto-skip notice. The fixture matches live MusicKit in two ways: an
+integer `startWith` keeps its start item by ID through the filtered queue, and
+a `setQueue` that the restriction empties records a `CONTENT_RESTRICTED`
+`playbackError` and emits `mediaPlaybackError` before it resolves. One known
+difference: when the start item itself is removed, live leaves the position at
+-1, while the fixture clamps it to 0.
+
+Two more restricted cases run after those. With shuffle on, a Play from the
+explicit last row of Fixture Playlist starts a kept song, shows the one-song
+skip notice, and shows no restricted-song error; the shuffled batch no longer
+decides the start. The long playlist case plays `playlist-big` from its first
+row with `big-0115` (the last song of the first refill) explicit. After the
+refill, the Up Next rest note still counts unqueued songs, `big-0115` is not
+queued, and the app log records the insert's removal and no "Queue was
+replaced" line. That log check turns Debug Mode on for its run and restores the
+saved value afterwards, since the app writes arlet.log only with it on.
+
 The legacy override helper remains unimported by production code. The scenario
 checks rendered options, persisted legacy settings, queue transitions, and the
 absence of account-policy writes; it does not claim that a fixture proves

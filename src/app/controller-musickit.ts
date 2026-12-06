@@ -17,6 +17,7 @@ import { registerSensitiveValue } from "../platform/redact.ts";
 import {
   clearRecentSearches,
   getState,
+  restoreRecentSearches,
   setAccountSummary,
   setAuthState,
   setCurrentTrack,
@@ -276,6 +277,7 @@ export function createMusicKitStartup(
       if (!isAuthorized(instance)) clearRecentSearches();
       if (isAuthorized(instance)) {
         setAuthState({ status: "authorized" });
+        restoreRecentSearches();
         void accounts.refreshSubscription();
         const cachePromise = ensureLibraryCache();
         const storefront = String(instance.storefrontId ?? "").trim();
@@ -305,10 +307,16 @@ export function createMusicKitStartup(
       if ((error as { code?: unknown } | null)?.code === "TOKEN_EXPIRED") {
         setDeveloperTokenExpiry(now());
       }
+      // Under the update gate a reload cannot help, so the connection listener
+      // is installed only for other failures.
       stopOnlineReload?.();
-      stopOnlineReload = reloadWhenOnline(now, log);
-      if (isUpdateRequired(error)) stopRecovery();
-      else scheduleRecovery();
+      stopOnlineReload = undefined;
+      if (isUpdateRequired(error)) {
+        stopRecovery();
+      } else {
+        stopOnlineReload = reloadWhenOnline(now, log);
+        scheduleRecovery();
+      }
       if (await library.enterOfflineMode()) {
         log("Showing the cached library offline.");
       }

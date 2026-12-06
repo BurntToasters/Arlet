@@ -1280,6 +1280,9 @@ export function createPlayback(context: ControllerContext) {
     /** Changes with every pause; used to cancel a resume waiting on handoff. */
     pauseCount: (): number => session.pauseCount,
 
+    /** True while a Play replaces the provider queue; see `beginQueueSetup`. */
+    isPlaySetupPending: (): boolean => session.queueSetup !== undefined,
+
     /** Supersedes a play still awaiting queue setup (sign-out, authorization). */
     cancelPendingPlayback,
 

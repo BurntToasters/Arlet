@@ -80,6 +80,11 @@ const ownedAppPids = new Set();
 // before and after each run.
 const E2E_RUN_KEY = "Software\\ArletE2E\\Run";
 const E2E_REG_ROOT = "HKCU\\Software\\ArletE2E";
+// Minimum-version floors for signed policies. The app reads the stable floor on
+// a release build and the beta floor on a beta build, so every policy sets both:
+// DENIED raises both above the build, ALLOWED leaves both off (0.0.0 is off).
+const DENIED_FLOORS = { stable: "99.0.0", beta: "99.0.0-beta.1" };
+const ALLOWED_FLOORS = { stable: "0.0.0", beta: "0.0.0-beta.1" };
 // TEMP_WEBVIEW2_LOCKOUT_WORKAROUND: TEMPORARY UPSTREAM WORKAROUND, REMOVE when fixed.
 // Cause: a fresh WebView2 environment can generate a failed Windows interactive
 // logon (Event 4625); repeated launches increment the bad-password counter and
@@ -1463,14 +1468,20 @@ async function runMinimumVersionChecks({
   const launch = (body) => withIsolatedApp({ profileRoot, tokenFixture }, body);
   const dialogShown = `Boolean(document.getElementById("update-required-title"))`;
   const fetchesSince = (before) => tokenFixture.minimumRequests - before;
+  // The running build's own version on its channel: a floor equal to the build
+  // must still leave the token available.
+  const AT_BUILD_FLOORS = appVersion.includes("-")
+    ? { stable: "0.0.0", beta: appVersion }
+    : { stable: appVersion, beta: "0.0.0-beta.1" };
   let issuedAt = Math.floor(Date.now() / 1000) - 60;
-  const signedPolicy = (beta, options) =>
+  const signedPolicy = (floors, options) =>
     tokenFixture.signMinimumPolicy(
-      { issuedAt: ++issuedAt, stable: "0.0.0", beta },
+      { issuedAt: ++issuedAt, ...floors },
       options,
     );
-  const allowedPolicy = () => signedPolicy("0.0.0-beta.1");
-  const deniedPolicy = () => signedPolicy("99.0.0-beta.1");
+  const allowedPolicy = () => signedPolicy(ALLOWED_FLOORS);
+  const atBuildPolicy = () => signedPolicy(AT_BUILD_FLOORS);
+  const deniedPolicy = () => signedPolicy(DENIED_FLOORS);
   const capture = async (page, name) => {
     const shot = await page.send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(
@@ -1488,17 +1499,17 @@ async function runMinimumVersionChecks({
       [
         "tampered signed policy cannot block startup",
         (() => {
-          const policy = signedPolicy("99.0.0-beta.1");
-          return { ...policy, beta: "99.0.0-beta.2" };
+          const policy = signedPolicy(DENIED_FLOORS);
+          return { ...policy, stable: "99.0.1", beta: "99.0.0-beta.2" };
         })(),
       ],
       [
         "a wrong-key signed policy cannot block startup",
-        signedPolicy("99.0.0-beta.1", { signer: "impostor" }),
+        signedPolicy(DENIED_FLOORS, { signer: "impostor" }),
       ],
       [
         "a token-purpose signature cannot authorize a minimum policy",
-        signedPolicy("99.0.0-beta.1", { purpose: "token" }),
+        signedPolicy(DENIED_FLOORS, { purpose: "token" }),
       ],
     ];
     for (const [name, policy] of invalidPolicies) {
@@ -1538,7 +1549,7 @@ async function runMinimumVersionChecks({
       });
     }
 
-    tokenFixture.setMinimumPolicy(allowedPolicy());
+    tokenFixture.setMinimumPolicy(atBuildPolicy());
     await hostedTokenCheck(
       check,
       "a valid signed policy at or below this build leaves the token available",
@@ -1598,6 +1609,23 @@ async function runMinimumVersionChecks({
           const escapeIgnored = await app.page.evaluate(
             `return ${dialogShown};`,
           );
+          // The connection returning must not reload under the gate. A reload
+          // drops the marker, and tears the context down, which reads as reloaded.
+          await app.page.evaluate(
+            "window.__ARLET_E2E_ONLINE_MARK__ = 1; window.dispatchEvent(new Event('online')); return true;",
+          );
+          await sleep(1500);
+          let onlineNoReload = false;
+          let dialogAfterOnline = false;
+          try {
+            const afterOnline = await app.page.evaluate(
+              `return { mark: window.__ARLET_E2E_ONLINE_MARK__ === 1, dialog: ${dialogShown} };`,
+            );
+            onlineNoReload = afterOnline.mark === true;
+            dialogAfterOnline = afterOnline.dialog === true;
+          } catch {
+            // The page was torn down by a reload.
+          }
           const status = await settle(app.page, "min_version_status");
           const token = await settleWithCode(app.page, "get_developer_token");
           const minimumFetches = fetchesSince(before);
@@ -1608,6 +1636,8 @@ async function runMinimumVersionChecks({
               shown &&
               checkVisible &&
               escapeIgnored &&
+              onlineNoReload &&
+              dialogAfterOnline &&
               status.ok &&
               status.value.required === true &&
               !token.ok &&
@@ -1618,6 +1648,8 @@ async function runMinimumVersionChecks({
               dialogShown: shown,
               checkForUpdatesShown: checkVisible,
               escapeIgnored,
+              onlineNoReload,
+              dialogAfterOnline,
               status: status.ok ? status.value : status.error,
               tokenErrorCode: token.code ?? null,
               tokenError: token.error,
@@ -1794,12 +1826,8 @@ async function runMandatoryUpdatePlayback({
   artifactDir,
 }) {
   let issuedAt = Math.floor(Date.now() / 1000) - 60;
-  const makePolicy = (beta) =>
-    tokenFixture.signMinimumPolicy({
-      issuedAt: ++issuedAt,
-      stable: "0.0.0",
-      beta,
-    });
+  const makePolicy = (floors) =>
+    tokenFixture.signMinimumPolicy({ issuedAt: ++issuedAt, ...floors });
 
   await page.evaluate(`
     window.__ARLET_E2E_MUSIC__.reset();
@@ -1831,7 +1859,7 @@ async function runMandatoryUpdatePlayback({
     "return window.__ARLET_E2E_MUSIC__.snapshot();",
   );
   const policyRequestsBefore = tokenFixture.minimumRequests;
-  tokenFixture.setMinimumPolicy(makePolicy("99.0.0-beta.1"));
+  tokenFixture.setMinimumPolicy(makePolicy(DENIED_FLOORS));
   await sleep(1_100);
   await page.evaluate('location.hash = "#/settings"; return true;');
   const updaterButton = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
@@ -1931,7 +1959,7 @@ async function runMandatoryUpdatePlayback({
   );
 
   const recoveryRequestsBefore = tokenFixture.minimumRequests;
-  tokenFixture.setMinimumPolicy(makePolicy("0.0.0-beta.1"));
+  tokenFixture.setMinimumPolicy(makePolicy(ALLOWED_FLOORS));
   await sleep(1_100);
   const recovered = await clickRequiredUpdateCheck(page);
   const gateCleared = await waitFor(

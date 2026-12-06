@@ -725,6 +725,11 @@ export function clearRecentSearches(): void {
   setSearchState({ recent: [] });
 }
 
+/** Shows the saved terms again after a restart, once the account is signed in. */
+export function restoreRecentSearches(): void {
+  setSearchState({ recent: readRecentSearches() });
+}
+
 /**
  * Drops Browse, Radio, and search results for an account change. Requests in
  * flight were invalidated, so their loading states would never settle; the

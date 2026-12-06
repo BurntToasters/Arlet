@@ -574,6 +574,36 @@ async function freshSignIn(page, check) {
   await saveRecentSearch(page);
 }
 
+/**
+ * A search saved while signed in is listed again after the app restarts. The
+ * reload keeps the account signed in, so only the saved terms carry over.
+ */
+async function recentSearchesAfterRestart(page, check) {
+  await saveRecentSearch(page);
+  const restarted = await reloadWithFixtureOptions(page, {});
+  await openHash(
+    page,
+    "#/search",
+    `Boolean(document.querySelector('.search-form input[role="combobox"]'))`,
+  );
+  const boxEmpty = await page.evaluate(
+    `return document.querySelector('.search-form input[role="combobox"]')?.value === "";`,
+  );
+  const shown = await waitFor(
+    page,
+    `[...document.querySelectorAll("#search-suggestions-list [role='option']")].some((node) => node.textContent.includes("discovery"))`,
+    10_000,
+  );
+  const rows = await page.evaluate(
+    `return [...document.querySelectorAll("#search-suggestions-list [role='option']")].map((node) => node.textContent.trim());`,
+  );
+  check(
+    "recent searches are shown again after a restart",
+    restarted && boxEmpty && shown,
+    { restarted, boxEmpty, shown, rows },
+  );
+}
+
 /** The cached playlist list still renders after the library is blocked. */
 async function cachedLibraryShown(page) {
   await openHash(page, "#/library/playlists");
@@ -1340,6 +1370,9 @@ export async function runAccountSession({ page, check, artifactDir, dataDir }) {
       expiredAt = await expiry(page, check, artifactDir);
     });
     await group(check, "sign in again", () => signInAgain(page, check));
+    await group(check, "recent searches after restart", () =>
+      recentSearchesAfterRestart(page, check),
+    );
     await group(check, "station handoff", () => station(page, check));
     // The expiry probe is the last one sent so far; the license check needs
     // the cooldown (30 s on the app's own clock) to have passed.
