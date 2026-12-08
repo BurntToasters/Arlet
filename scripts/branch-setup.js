@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// Select a disposable VM release branch before vi synchronizes it. Local
-// commits may be discarded; uncommitted files still block setup.
+// Select a disposable VM release branch before vi synchronizes it. These run
+// only on the release VM, so local commits and tracked, staged, and untracked
+// changes are discarded without asking. Ignored files (.env, node_modules,
+// build output) are kept.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import npmCli from "./npm-cli.cjs";
@@ -22,13 +24,13 @@ function git(cwd, args) {
   }
 }
 
-function requireCleanWorktree(cwd) {
+/** Discard tracked, staged, and untracked changes; keep ignored files. */
+function discardWorktreeChanges(cwd) {
   const dirty = git(cwd, ["status", "--porcelain=v1", "--untracked-files=all"]);
-  if (dirty) {
-    throw new Error(
-      `Working tree is not clean; refusing to replace a branch or reset it:\n${dirty}`,
-    );
-  }
+  if (!dirty) return;
+  console.log(`Discarding local changes:\n${dirty}`);
+  git(cwd, ["reset", "--hard", "--quiet", "HEAD"]);
+  git(cwd, ["clean", "-fd", "--quiet"]);
 }
 
 function currentBranch(cwd) {
@@ -84,28 +86,20 @@ function validateTarget(remote, branch) {
   return `refs/remotes/${remote}/${branch}`;
 }
 
-/** Check every ref and worktree state before the caller performs a reset. */
+/** Check the current branch's fetched upstream before the caller resets to it. */
 function assertCurrentBranchSafe(cwd, remote = "origin") {
-  requireCleanWorktree(cwd);
   const branch = currentBranch(cwd);
   const upstreamRef = currentUpstream(cwd, branch, remote);
   git(cwd, ["fetch", "--prune", remote]);
   requireCommitRef(cwd, upstreamRef, "Current upstream");
-  requireCleanWorktree(cwd);
   return { branch, remote, remoteRef: upstreamRef };
 }
 
-/** Check files and the fetched target before replacing a disposable VM branch. */
+/** Check the fetched target before replacing a disposable VM branch. */
 function assertTargetBranchSafe(cwd, remote, branch) {
   const targetRef = validateTarget(remote, branch);
-  requireCleanWorktree(cwd);
-  const current = currentBranch(cwd);
   git(cwd, ["fetch", "--prune", remote]);
   requireCommitRef(cwd, targetRef, "Target branch");
-  requireCleanWorktree(cwd);
-  if (currentBranch(cwd) !== current) {
-    throw new Error("Current branch changed during preflight; refusing setup.");
-  }
   return { targetRef, branch };
 }
 
@@ -128,7 +122,8 @@ function setupTargetBranch(cwd, remote, branch) {
   // Resolve npm before switching so an invalid invocation cannot follow the
   // branch replacement and leave setup half-complete.
   const npm = npmCli.npmInvocation();
-  git(cwd, ["switch", "-C", branch, targetRef]);
+  discardWorktreeChanges(cwd);
+  git(cwd, ["switch", "--discard-changes", "-C", branch, targetRef]);
   git(cwd, ["branch", "--set-upstream-to", `${remote}/${branch}`, branch]);
   runNpm(cwd, npm, ["run", "vi"]);
 }
@@ -155,4 +150,9 @@ if (isDirectExecution()) {
   }
 }
 
-export { assertCurrentBranchSafe, assertTargetBranchSafe, setupTargetBranch };
+export {
+  assertCurrentBranchSafe,
+  assertTargetBranchSafe,
+  discardWorktreeChanges,
+  setupTargetBranch,
+};

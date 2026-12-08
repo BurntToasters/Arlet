@@ -23,7 +23,8 @@ function run(root, cmd, args) {
 }
 
 function runSetup(root) {
-  // Verify clean files and a fetched upstream before discarding VM commits.
+  // Verify the fetched upstream, then discard VM commits and local changes.
+  // Ignored files (.env, node_modules, build output) are kept.
   const npm = npmCli.npmInvocation();
   const { branch, remote, remoteRef } = assertCurrentBranchSafe(root);
   run(root, "git", ["reset", "--hard", remoteRef]);
