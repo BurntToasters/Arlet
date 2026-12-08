@@ -38,7 +38,7 @@ raw-window-handle = "0.6"
 windows-core = "0.62"
 # Same version wry uses; needed for the WebView2 ProcessFailed hook.
 webview2-com = "0.39"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Graphics_Dwm",
