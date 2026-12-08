@@ -47,7 +47,8 @@ const updatedFormatter = new Intl.DateTimeFormat(undefined, {
 export function formatUpdated(value: number | string | undefined): string {
   if (value === undefined) return "";
   const parsed = typeof value === "number" ? value : Date.parse(value);
-  if (!Number.isFinite(parsed)) return "";
+  // Zero and negative times are unset timestamps, not real update dates.
+  if (!Number.isFinite(parsed) || parsed <= 0) return "";
   return `Updated ${updatedFormatter.format(new Date(parsed))}`;
 }
 

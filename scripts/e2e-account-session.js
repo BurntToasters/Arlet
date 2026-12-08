@@ -2,8 +2,9 @@
 // Stream handoff and expired sign-in against the MusicKit fixture
 // (docs/TESTING.md "Stream handoff and sign-in expiry"): the handoff stops
 // MusicKit and Play resumes in place; a rejected token shows the banner with
-// one probe and keeps all data; a license error with a healthy token does not;
-// Sign in again, a closed window, and Sign out behave. The 60 s delay is
+// one probe and keeps data until reauthorization; a license error with a
+// healthy token does not; every successful Sign in again clears old pins and
+// the saved queue. The 60 s delay is
 // shortened by remapping setTimeout (removed before Play). The 30 s probe
 // cooldown uses the app's own Date.now, so the page reloads first and the one
 // second-probe check waits. Leaves the app signed in and healthy.
@@ -244,7 +245,7 @@ async function waitForAccountDataClearSettlement(
   return last;
 }
 
-async function clickSignOut(page) {
+export async function clickSignOut(page) {
   const hasNotice = await page.evaluate(
     `return Boolean(document.querySelector(${q(NOTICE)}));`,
   );
@@ -267,16 +268,30 @@ const openHash = async (page, hash, ready, timeoutMs = 10_000) => {
   return ready ? waitFor(page, ready, timeoutMs) : true;
 };
 
-/** Reloads with /v1/me rejected so only account-local cached data could render. */
-async function reloadWithOfflineAccountData(page) {
+/** Reloads with the fixture configured before the app starts, then waits for the shell. */
+export async function reloadWithFixtureOptions(page, options) {
+  const previousTimeOrigin = await page.evaluate(
+    "return performance.timeOrigin;",
+  );
   const injection = await page.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "window.__ARLET_E2E_MUSIC__?.configure({ rejectMeStatus: 403 });",
+    source: `(() => {
+      const options = ${q(options)};
+      window.__ARLET_E2E_MUSIC_OPTIONS__ = options;
+      if (window.__ARLET_E2E_MUSIC__) {
+        window.__ARLET_E2E_MUSIC__.configure(options);
+        delete window.__ARLET_E2E_MUSIC_OPTIONS__;
+      }
+    })();`,
   });
   try {
     await page.send("Page.reload", { ignoreCache: true });
+    const configured =
+      options.startUnauthorized === true
+        ? `${FIXTURE}.snapshot().configure !== null && ${FIXTURE}.snapshot().authorized === false`
+        : `${FIXTURE}.snapshot().configure !== null`;
     return await waitFor(
       page,
-      `${FIXTURE} && document.querySelector('.app-shell .player-bar')`,
+      `performance.timeOrigin !== ${q(previousTimeOrigin)} && ${FIXTURE} && document.querySelector('.app-shell .player-bar') && ${configured}`,
       30_000,
     );
   } finally {
@@ -285,6 +300,10 @@ async function reloadWithOfflineAccountData(page) {
     });
   }
 }
+
+/** Reloads with /v1/me rejected so only account-local cached data could render. */
+const reloadWithOfflineAccountData = (page) =>
+  reloadWithFixtureOptions(page, { rejectMeStatus: 403 });
 
 /** Queues and plays the two fixture songs, and reports 0:42 elapsed. */
 async function startPlayback(page) {
@@ -367,7 +386,7 @@ async function saveRecentSearch(page) {
   );
 }
 
-async function pinFixturePlaylist(page) {
+export async function pinFixturePlaylist(page) {
   await openHash(
     page,
     "#/playlist/playlist-1",
@@ -391,8 +410,199 @@ async function pinFixturePlaylist(page) {
   return clicked && shown;
 }
 
-const pinKept = async (page) =>
+export const pinKept = async (page) =>
   (await pinsOf(page)).some((text) => text.startsWith("Fixture Playlist"));
+
+export const FIXTURE_PIN_ID = "playlist-1";
+const SIGN_IN_BUTTON_READY = `[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign in" && !node.disabled)`;
+const LIBRARY_LOOKUP_DONE = (at) =>
+  `${FIXTURE}.snapshot().requests.slice(${at.requests}).some((item) => item.path === "/v1/me/library/playlists" && item.query?.ids !== undefined && item.completedAt)`;
+
+/** The pin IDs in the saved pins file, read through the native command; null if unreadable. */
+export async function storedPinIds(page) {
+  try {
+    const raw = await page.evaluate(
+      `return await window.__TAURI_INTERNALS__.invoke("load_pins");`,
+    );
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return (Array.isArray(parsed?.pins) ? parsed.pins : []).map(
+      (pin) => pin.id,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** The persisted queue, or null when no queue is saved. */
+async function savedPlaybackSession(page) {
+  return page.evaluate(`
+    const raw = await window.__TAURI_INTERNALS__.invoke("load_playback_session");
+    if (raw === null || raw === undefined) return null;
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return parsed && Array.isArray(parsed.items) ? parsed : null;
+  `);
+}
+
+/** Settings' Sign in button: a fresh sign-in, not Sign in again. True once Connected. */
+export async function signInFromSettings(page) {
+  await openHash(page, "#/settings", SIGN_IN_BUTTON_READY, 15_000);
+  const clicked = await page.evaluate(`
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => node.textContent.trim() === "Sign in" && !node.disabled);
+    button?.click();
+    return Boolean(button);`);
+  const connected = await waitFor(
+    page,
+    `document.querySelector(${q(STATUS)})?.textContent.includes("Connected")`,
+    15_000,
+  );
+  return clicked && connected;
+}
+
+/**
+ * A fresh Sign in after MusicKit lost its token and Arlet restarted. The same
+ * Apple ID keeps the pins; another Apple ID shows none of them, and a Sign out
+ * leaves none to bring back.
+ */
+async function freshSignIn(page, check) {
+  const pinned = await pinFixturePlaylist(page);
+  const seeded = (await storedPinIds(page))?.includes(FIXTURE_PIN_ID) === true;
+  check(
+    "a fresh sign-in starts from a pinned playlist saved on disk",
+    pinned && seeded,
+    { pinned, seeded },
+  );
+
+  const restarted = await reloadWithFixtureOptions(page, {
+    startUnauthorized: true,
+  });
+  await fixtureCall(page, "configure", [{ startUnauthorized: false }]);
+  const lostToken = await snapshot(page);
+  const savedAfterRestart = await storedPinIds(page);
+  check(
+    "a restart without the token starts signed out with the pins still saved",
+    restarted &&
+      lostToken.authorized === false &&
+      Array.isArray(savedAfterRestart) &&
+      savedAfterRestart.includes(FIXTURE_PIN_ID),
+    { restarted, authorized: lostToken.authorized, saved: savedAfterRestart },
+  );
+
+  const sameAt = await mark(page);
+  const sameSignedIn = await signInFromSettings(page);
+  const sameLooked = await waitFor(page, LIBRARY_LOOKUP_DONE(sameAt), 10_000);
+  const sameShown = await waitFor(
+    page,
+    `[...document.querySelectorAll(${q(PINS)})].some((node) => node.textContent.startsWith("Fixture Playlist"))`,
+    10_000,
+  );
+  const sameSaved = await storedPinIds(page);
+  const sameTrace = await since(page, sameAt);
+  check(
+    "a fresh Sign in to the same Apple ID keeps the pins on screen and on disk",
+    sameSignedIn &&
+      sameLooked &&
+      sameShown &&
+      Array.isArray(sameSaved) &&
+      sameSaved.includes(FIXTURE_PIN_ID) &&
+      sameTrace.transitions.some(
+        (item) => item.type === "authorize" && item.popup === true,
+      ),
+    {
+      sameSignedIn,
+      sameLooked,
+      sameShown,
+      saved: sameSaved,
+      types: sameTrace.transitions.map((item) => item.type),
+    },
+  );
+
+  const otherRestarted = await reloadWithFixtureOptions(page, {
+    startUnauthorized: true,
+    otherAccount: true,
+  });
+  await fixtureCall(page, "configure", [{ startUnauthorized: false }]);
+  const otherAt = await mark(page);
+  const otherSignedIn = await signInFromSettings(page);
+  const otherLooked = await waitFor(page, LIBRARY_LOOKUP_DONE(otherAt), 10_000);
+  await sleep(800);
+  const otherShown = await pinKept(page);
+  const otherSaved = await storedPinIds(page);
+  await fixtureCall(page, "configure", [{ otherAccount: false }]);
+  check(
+    "a fresh Sign in to another Apple ID shows and keeps none of the old pins",
+    otherRestarted &&
+      otherSignedIn &&
+      otherLooked &&
+      !otherShown &&
+      Array.isArray(otherSaved) &&
+      !otherSaved.includes(FIXTURE_PIN_ID),
+    {
+      otherRestarted,
+      otherSignedIn,
+      otherLooked,
+      shown: otherShown,
+      saved: otherSaved,
+    },
+  );
+
+  const repinned = await pinFixturePlaylist(page);
+  const signedOutClicked = await clickSignOut(page);
+  const signedOut = await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
+  const signedInAgain = await signInFromSettings(page);
+  await sleep(1000);
+  const afterSignOut = await pinKept(page);
+  const savedAfterSignOut = await storedPinIds(page);
+  check(
+    "explicit Sign out and then Sign in ends with no old pins",
+    repinned &&
+      signedOutClicked &&
+      signedOut &&
+      signedInAgain &&
+      !afterSignOut &&
+      Array.isArray(savedAfterSignOut) &&
+      !savedAfterSignOut.includes(FIXTURE_PIN_ID),
+    {
+      repinned,
+      signedOut,
+      signedInAgain,
+      shown: afterSignOut,
+      saved: savedAfterSignOut,
+    },
+  );
+  // A restart without a token clears recent searches, and revocation expects one.
+  await saveRecentSearch(page);
+}
+
+/**
+ * A search saved while signed in is listed again after the app restarts. The
+ * reload keeps the account signed in, so only the saved terms carry over.
+ */
+async function recentSearchesAfterRestart(page, check) {
+  await saveRecentSearch(page);
+  const restarted = await reloadWithFixtureOptions(page, {});
+  await openHash(
+    page,
+    "#/search",
+    `Boolean(document.querySelector('.search-form input[role="combobox"]'))`,
+  );
+  const boxEmpty = await page.evaluate(
+    `return document.querySelector('.search-form input[role="combobox"]')?.value === "";`,
+  );
+  const shown = await waitFor(
+    page,
+    `[...document.querySelectorAll("#search-suggestions-list [role='option']")].some((node) => node.textContent.includes("discovery"))`,
+    10_000,
+  );
+  const rows = await page.evaluate(
+    `return [...document.querySelectorAll("#search-suggestions-list [role='option']")].map((node) => node.textContent.trim());`,
+  );
+  check(
+    "recent searches are shown again after a restart",
+    restarted && boxEmpty && shown,
+    { restarted, boxEmpty, shown, rows },
+  );
+}
 
 /** The cached playlist list still renders after the library is blocked. */
 async function cachedLibraryShown(page) {
@@ -608,11 +818,17 @@ async function expiry(page, check, artifactDir) {
   return at;
 }
 
-/** Sign in again: unauthorize first, a real popup, data kept, Play works. */
+/** Sign in again: each successful popup isolates prior account data. */
 async function signInAgain(page, check) {
+  await fixtureCall(page, "configure", [{ otherAccount: true }]);
   const at = await mark(page);
   const clicked = await clickNotice(page, "Sign in again");
   const cleared = await noticeGone(page);
+  const connected = await waitFor(
+    page,
+    `${q(STATUS)} && document.querySelector(${q(STATUS)}).textContent.includes("Connected") && !document.querySelector(${q(NOTICE)}) && !document.querySelector('.account-card button[data-action="cancel-sign-in"]')`,
+    15_000,
+  );
   const after = await since(page, at);
   const unauthorizeIndex = after.transitions.findIndex(
     (item) => item.type === "unauthorize",
@@ -633,31 +849,93 @@ async function signInAgain(page, check) {
   const ui = await uiOf(page);
   check(
     "after Sign in again the banner clears and the title says Connected",
-    cleared && !ui.notice && ui.status?.includes("Connected"),
-    { cleared, ui },
+    cleared && connected && !ui.notice && ui.status?.includes("Connected"),
+    { cleared, connected, ui },
   );
+  const pins = await storedPinIds(page);
+  const session = await savedPlaybackSession(page);
   check(
-    "Sign in again keeps the pins and the parked queue",
-    (await pinKept(page)) &&
-      ui.title === "Track A" &&
-      ui.position === "0:42" &&
-      ui.button === "Play",
-    { ui, pins: await pinsOf(page) },
+    "expired-session Sign in again clears the old account pins and parked queue",
+    Array.isArray(pins) &&
+      pins.length === 0 &&
+      session === null &&
+      ui.title === "Nothing playing",
+    { ui, pins, session },
   );
+  await fixtureCall(page, "configure", [{ otherAccount: false }]);
   const refetched = await waitFor(
     page,
     `${FIXTURE}.snapshot().requests.slice(${at.requests}).some((item) => String(item.path).startsWith("/v1/me/library"))`,
     10_000,
   );
   check("Sign in again refetches the library", refetched, {});
-  const playAt = await mark(page);
-  await clickPlayButton(page);
-  const played = await waitForTransition(page, playAt, "play");
-  const playing = await buttonIs(page, "Pause");
-  check("Play works after Sign in again", played && playing, {
-    played,
-    playing,
-  });
+
+  const playAfterReauth = await startPlayback(page);
+  await sleep(2500);
+  const pinned = await pinFixturePlaylist(page);
+  const pinsBeforeHealthyReauth = await storedPinIds(page);
+  const sessionBeforeHealthyReauth = await savedPlaybackSession(page);
+  check(
+    "healthy-session reauthorization starts with old account data persisted",
+    playAfterReauth &&
+      pinned &&
+      pinsBeforeHealthyReauth?.includes(FIXTURE_PIN_ID) === true &&
+      Array.isArray(sessionBeforeHealthyReauth?.items) &&
+      sessionBeforeHealthyReauth.items.length > 0,
+    {
+      playAfterReauth,
+      pinned,
+      pinsBeforeHealthyReauth,
+      sessionBeforeHealthyReauth,
+    },
+  );
+
+  await fixtureCall(page, "configure", [{ otherAccount: true }]);
+  await openHash(
+    page,
+    "#/settings",
+    `[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
+    15_000,
+  );
+  const healthyReauthAt = await mark(page);
+  const healthyReauthClicked = await page.evaluate(`
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => node.textContent.trim() === "Sign in again" && !node.disabled);
+    button?.click();
+    return Boolean(button);`);
+  const popup = await waitForTransition(page, healthyReauthAt, "authorize");
+  const reauthReady = await waitFor(
+    page,
+    `[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled) && !document.querySelector('.account-card button[data-action="cancel-sign-in"]') && document.querySelector(${q(STATUS)})?.textContent.includes("Connected")`,
+    15_000,
+  );
+  const afterHealthyReauth = await uiOf(page);
+  const healthyPins = await storedPinIds(page);
+  const healthySession = await savedPlaybackSession(page);
+  const healthyTrace = await since(page, healthyReauthAt);
+  check(
+    "healthy-session Sign in again clears pins and the saved queue for another account",
+    healthyReauthClicked &&
+      popup &&
+      reauthReady &&
+      healthyTrace.transitions.some(
+        (item) => item.type === "authorize" && item.popup === true,
+      ) &&
+      Array.isArray(healthyPins) &&
+      healthyPins.length === 0 &&
+      healthySession === null &&
+      afterHealthyReauth.title === "Nothing playing",
+    {
+      healthyReauthClicked,
+      popup,
+      reauthReady,
+      ui: afterHealthyReauth,
+      pins: healthyPins,
+      session: healthySession,
+      types: healthyTrace.transitions.map((item) => item.type),
+    },
+  );
+  await fixtureCall(page, "configure", [{ otherAccount: false }]);
 }
 
 /** A parked station resumes as a station, not as loose songs. */
@@ -1092,6 +1370,9 @@ export async function runAccountSession({ page, check, artifactDir, dataDir }) {
       expiredAt = await expiry(page, check, artifactDir);
     });
     await group(check, "sign in again", () => signInAgain(page, check));
+    await group(check, "recent searches after restart", () =>
+      recentSearchesAfterRestart(page, check),
+    );
     await group(check, "station handoff", () => station(page, check));
     // The expiry probe is the last one sent so far; the license check needs
     // the cooldown (30 s on the app's own clock) to have passed.
@@ -1103,6 +1384,9 @@ export async function runAccountSession({ page, check, artifactDir, dataDir }) {
     const lastProbeAt = probeTimes.length ? Math.max(...probeTimes) : 0;
     await group(check, "license error with a healthy token", () =>
       licenseError(page, check, lastProbeAt),
+    );
+    await group(check, "fresh sign-in after the token is lost", () =>
+      freshSignIn(page, check),
     );
     await group(check, "revocation", () =>
       revocation(page, check, artifactDir, dataDir),

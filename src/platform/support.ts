@@ -9,7 +9,7 @@ export async function openSupportPage(
 }
 
 /** Links the About section may open. Rust builds each URL from these names. */
-export type AboutLink = "project" | "release_notes" | "license";
+export type AboutLink = "project" | "release_notes" | "license" | "releases";
 
 /** Opens one About link in the default browser (URLs fixed in Rust). */
 export async function openAboutLink(

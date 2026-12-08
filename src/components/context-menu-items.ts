@@ -676,7 +676,7 @@ export function buildItems({
         label: "New playlist folder",
         icon: FolderPlus,
         action: run(() =>
-          requestPlaylistDialog("folder", [], undefined, parentFolderId),
+          requestPlaylistDialog("folder", [], restoreTarget, parentFolderId),
         ),
       },
     );

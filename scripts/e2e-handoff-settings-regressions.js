@@ -780,6 +780,277 @@ async function nativeSettingsFallback(
   return observation;
 }
 
+const READ_FAULT_FLAG = "__ARLET_E2E_FAIL_LOAD_SETTINGS__";
+const READ_FAULT_MESSAGE =
+  "Settings could not be read, so this change was not saved.";
+const EXPLICIT_SELECT = 'select[aria-label="Explicit content"]';
+const THEME_SELECT =
+  '.settings-section[aria-labelledby="appearance-heading"] select';
+// Runs before the app. Tauri's window.__TAURI_INTERNALS__ and its invoke are
+// read-only, so the fault sits on the transport instead: while the flag is
+// true, the custom-protocol request for load_settings gets an error response,
+// which Tauri turns into a rejected invoke.
+const READ_FAULT_SCRIPT = `(() => {
+  window.${READ_FAULT_FLAG} = true;
+  const nativeFetch = window.fetch.bind(window);
+  const faultFetch = (input, init) => {
+    try {
+      const url = new URL(String(input?.url ?? input));
+      const command = decodeURIComponent(url.pathname.slice(1));
+      if (
+        window.${READ_FAULT_FLAG} === true &&
+        url.hostname === "ipc.localhost" &&
+        command === "load_settings"
+      ) {
+        window.__ARLET_E2E_LOAD_FAULT_HITS__ =
+          (window.__ARLET_E2E_LOAD_FAULT_HITS__ ?? 0) + 1;
+        return Promise.resolve(
+          new Response("E2E settings file is unreadable", {
+            status: 500,
+            headers: {
+              "Content-Type": "text/plain",
+              "Tauri-Response": "error",
+            },
+          }),
+        );
+      }
+    } catch {
+      // Not an IPC request; pass it through unchanged.
+    }
+    return nativeFetch(input, init);
+  };
+  faultFetch.__arletLoadFault = true;
+  window.fetch = faultFetch;
+  // Tauri falls back to the WebView2 postMessage transport when the custom
+  // protocol fails, so the same load_settings fault is applied there too.
+  const webview = window.chrome?.webview;
+  if (webview && typeof webview.postMessage === "function") {
+    const nativePost = webview.postMessage.bind(webview);
+    webview.postMessage = (message) => {
+      try {
+        const parsed =
+          typeof message === "string" ? JSON.parse(message) : message;
+        if (
+          window.${READ_FAULT_FLAG} === true &&
+          parsed?.cmd === "load_settings" &&
+          parsed.error !== undefined
+        ) {
+          window.__ARLET_E2E_LOAD_FAULT_HITS__ =
+            (window.__ARLET_E2E_LOAD_FAULT_HITS__ ?? 0) + 1;
+          setTimeout(
+            () =>
+              window.__TAURI_INTERNALS__.runCallback(
+                parsed.error,
+                "E2E settings file is unreadable",
+              ),
+            0,
+          );
+          return undefined;
+        }
+      } catch {
+        // Not an IPC message; pass it through unchanged.
+      }
+      return nativePost(message);
+    };
+  }
+  window.__ARLET_E2E_LOAD_FAULT_WRAPPED__ = true;
+})();`;
+
+/** Sets a settings select through the UI, as a user would. */
+async function setSettingsSelect(page, selector, value) {
+  const previousRoute = await page.evaluate("return location.hash;");
+  await page.evaluate('location.hash = "#/settings"; return true;');
+  const shown = await waitFor(page, `document.querySelector(${q(selector)})`);
+  const changed = shown
+    ? await page.evaluate(`
+        const select = document.querySelector(${q(selector)});
+        if (!select) return false;
+        select.value = ${q(value)};
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        return select.value === ${q(value)};
+      `)
+    : false;
+  if (previousRoute !== "#/settings") {
+    await page.evaluate(`location.hash = ${q(previousRoute)}; return true;`);
+  }
+  return changed;
+}
+
+async function settingsSelectValue(page, selector) {
+  await page.evaluate('location.hash = "#/settings"; return true;');
+  const shown = await waitFor(page, `document.querySelector(${q(selector)})`);
+  return shown
+    ? page.evaluate(`return document.querySelector(${q(selector)}).value;`)
+    : null;
+}
+
+/** Reads the settings file through the native loader (no fault may be active). */
+function savedSettingsRaw(page) {
+  return page.evaluate(`
+    const raw = await window.__TAURI_INTERNALS__.invoke("load_settings");
+    return typeof raw === "string" ? JSON.parse(raw) : raw;
+  `);
+}
+
+async function waitForSavedSetting(page, key, value, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  let saved = await savedSettingsRaw(page);
+  while (saved?.[key] !== value && Date.now() < deadline) {
+    await sleep(100);
+    saved = await savedSettingsRaw(page);
+  }
+  return saved;
+}
+
+/**
+ * A settings read that fails must not let defaults overwrite the saved file.
+ * Saves Clean, makes the read fail, changes a setting (which must be refused),
+ * then lifts the fault and checks the file kept Clean and a later save works.
+ */
+async function unreadableSettingsKeepsSavedFile(page, check, artifactDir) {
+  await fresh(page);
+  const original = await savedSettingsRaw(page);
+  const observation = { original: original ?? null };
+  let identifier;
+  let restoreError = null;
+  let reloadError = null;
+  try {
+    const cleanSet = await setSettingsSelect(page, EXPLICIT_SELECT, "clean");
+    const cleanSaved = await waitForSavedSetting(
+      page,
+      "explicitContent",
+      "clean",
+    );
+    const setup = {
+      cleanSavedThroughUi:
+        cleanSet === true && cleanSaved?.explicitContent === "clean",
+    };
+    observation.setup = setup;
+    if (!setup.cleanSavedThroughUi) {
+      check("unreadable settings scenario saves Clean through the UI", false, {
+        preconditions: setup,
+      });
+      return observation;
+    }
+
+    const injection = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: READ_FAULT_SCRIPT,
+    });
+    identifier = injection.identifier;
+    await page.send("Page.reload", { ignoreCache: true });
+    // The wrap marker exists only in the reloaded document, so this cannot
+    // match the old page that is still showing while the reload starts.
+    const reloaded = await waitFor(
+      page,
+      `window.__ARLET_E2E_LOAD_FAULT_WRAPPED__ === true && window.__ARLET_E2E_MUSIC__ && document.querySelector(".app-shell .player-bar") && document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+      30000,
+    );
+    if (!reloaded) throw new Error("Faulted reload did not finish");
+    const faultWrapped = await page.evaluate(
+      `return window.__ARLET_E2E_LOAD_FAULT_WRAPPED__ === true && window.${READ_FAULT_FLAG} === true;`,
+    );
+    const directRead = await page.evaluate(`
+      try {
+        await window.__TAURI_INTERNALS__.invoke("load_settings");
+        return { rejected: false };
+      } catch (error) {
+        return { rejected: true, message: String(error?.message ?? error) };
+      }
+    `);
+    observation.directRead = directRead;
+    observation.faultFetchAtProbe = await page.evaluate(
+      "return window.fetch.__arletLoadFault === true;",
+    );
+    observation.hitsAtProbe = await page.evaluate(
+      "return window.__ARLET_E2E_LOAD_FAULT_HITS__ ?? 0;",
+    );
+    const initialExplicit = await settingsSelectValue(page, EXPLICIT_SELECT);
+    const autoShown = initialExplicit === "auto";
+    check(
+      "an unreadable settings file shows the default Auto setting",
+      autoShown,
+      {
+        faultWrapped,
+        directRead,
+        explicitShown: initialExplicit,
+      },
+    );
+
+    const themeChanged = await setSettingsSelect(page, THEME_SELECT, "dark");
+    const toastShown = await waitFor(
+      page,
+      `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent === ${q(READ_FAULT_MESSAGE)})`,
+      8000,
+    );
+    await saveScreenshot(
+      page,
+      artifactDir,
+      "screenshot-handoff-settings-regressions-unreadable-settings.png",
+    );
+    await page.evaluate(`window.${READ_FAULT_FLAG} = false; return true;`);
+    observation.hitsAfterToast = await page.evaluate(
+      "return window.__ARLET_E2E_LOAD_FAULT_HITS__ ?? 0;",
+    );
+    observation.faultFetchAfterToast = await page.evaluate(
+      "return window.fetch.__arletLoadFault === true;",
+    );
+    const afterFault = await savedSettingsRaw(page);
+    observation.afterFault = afterFault;
+    check(
+      "an unreadable settings file is not overwritten by defaults",
+      afterFault?.explicitContent === "clean",
+      { explicitContentOnDisk: afterFault?.explicitContent ?? null },
+    );
+    check(
+      "a change made while settings are unreadable reports that it was not saved",
+      themeChanged === true && toastShown === true,
+      { themeChanged, toastShown },
+    );
+
+    const laterChanged = await setSettingsSelect(page, THEME_SELECT, "light");
+    const laterSaved = await waitForSavedSetting(page, "theme", "light");
+    const explicitShown = await settingsSelectValue(page, EXPLICIT_SELECT);
+    observation.laterSaved = laterSaved;
+    check(
+      "settings saved after the file is readable keep the saved values",
+      laterChanged === true &&
+        laterSaved?.explicitContent === "clean" &&
+        laterSaved?.theme === "light" &&
+        explicitShown === "clean",
+      {
+        laterChanged,
+        explicitContentOnDisk: laterSaved?.explicitContent ?? null,
+        themeOnDisk: laterSaved?.theme ?? null,
+        explicitShown,
+      },
+    );
+  } finally {
+    try {
+      await page.evaluate(`window.${READ_FAULT_FLAG} = false; return true;`);
+      if (original !== undefined) {
+        await page.evaluate(
+          `await window.__TAURI_INTERNALS__.invoke("save_settings", { json: ${q(JSON.stringify(original))} }); return true;`,
+        );
+      }
+      if (identifier) {
+        await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+          identifier,
+        });
+      }
+    } catch (error) {
+      restoreError = String(error?.message ?? error);
+    }
+    try {
+      await fresh(page);
+    } catch (error) {
+      reloadError = String(error?.message ?? error);
+    }
+    observation.restoreError = restoreError;
+    observation.reloadError = reloadError;
+  }
+  return observation;
+}
+
 function writeObservations(artifactDir, results) {
   fs.writeFileSync(
     path.join(artifactDir, "handoff-settings-regressions-observations.json"),
@@ -834,6 +1105,10 @@ export async function runHandoffSettingsRegressions({
           "settings-invalid-backup",
           "invalid-backup",
         ),
+    ],
+    [
+      "unreadable-settings-file-kept",
+      (p, c) => unreadableSettingsKeepsSavedFile(p, c, artifactDir),
     ],
   ];
 

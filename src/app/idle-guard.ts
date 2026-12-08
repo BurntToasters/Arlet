@@ -9,15 +9,24 @@ export const IDLE_PLAYBACK_LIMIT_MS = 14_400_000;
 const ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel"] as const;
 
 export interface IdleGuard {
-  /** Re-arms the timer. Called for user input and for every playback command. */
+  /**
+   * Re-arms the timer when playback is `playing` or a timer is already running,
+   * so input during a song change still counts as activity. Called for user
+   * input and for every playback command.
+   */
   noteActivity(): void;
   dispose(): void;
 }
 
 /**
  * Calls `onIdle` once playback has been `playing` for IDLE_PLAYBACK_LIMIT_MS
- * with no activity. One timer only, so a pause cannot fire twice. The timer
- * is cleared whenever playback is not `playing`.
+ * with no activity. One timer only, so a pause cannot fire twice.
+ *
+ * The timer is cleared only by `paused`, the user's own pause, because there
+ * is nothing to cap then. `loading`, `stopped` and `idle` leave it running, so
+ * the 4-hour count spans song changes (MusicKit reports `loading` between
+ * songs). `onIdle` ignores a fire when playback is not `playing`, and every
+ * playback command calls `noteActivity()`, which re-arms the timer.
  */
 export function createIdleGuard(onIdle: () => void): IdleGuard {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -34,11 +43,12 @@ export function createIdleGuard(onIdle: () => void): IdleGuard {
     }, IDLE_PLAYBACK_LIMIT_MS);
   };
   const noteActivity = (): void => {
-    if (getState().playback.status === "playing") arm();
+    if (getState().playback.status === "playing" || timer !== undefined) arm();
   };
   const sync = (): void => {
-    if (getState().playback.status !== "playing") clear();
-    else if (timer === undefined) arm();
+    const status = getState().playback.status;
+    if (status === "paused") clear();
+    else if (status === "playing" && timer === undefined) arm();
   };
 
   const unsubscribe = subscribe(sync);

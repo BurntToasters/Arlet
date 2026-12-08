@@ -9,6 +9,7 @@ import {
   storedBlockedAccountData,
   type AccountDataCategory,
 } from "../platform/account-data.ts";
+import type { PinnedPlaylist } from "../domain/music.ts";
 import { registerSensitiveValue } from "../platform/redact.ts";
 import {
   clearRecentSearches,
@@ -26,7 +27,10 @@ import {
   safeErrorMessage,
   type ControllerContext,
 } from "./controller-support.ts";
-import { createSessionHealth } from "./session-health.ts";
+import {
+  createSessionHealth,
+  isDeveloperTokenExpired,
+} from "./session-health.ts";
 import type { createCollectionPlayback } from "./collection-playback.ts";
 import type { createControllerPins } from "./controller-pins.ts";
 import type { createDiscovery } from "./discovery.ts";
@@ -56,7 +60,7 @@ export interface ControllerAccountDependencies {
   >;
   pinning: Pick<
     ReturnType<typeof createControllerPins>,
-    "reload" | "clearStored"
+    "reload" | "clearStored" | "restoreIfOwned"
   >;
   playbackSession: Pick<ReturnType<typeof createPlaybackSession>, "clear">;
   ratings: Pick<ReturnType<typeof createRatings>, "reset" | "syncCurrentTrack">;
@@ -83,7 +87,9 @@ export interface ControllerAccountDependencies {
 
 export interface ControllerAccount {
   authorize(): Promise<void>;
-  /** Signs in again after the Apple sign-in expired; local data is kept. */
+  /**
+   * Reauthorizes; the popup may change Apple IDs, so old account data is cleared.
+   */
   reauthorize(): Promise<void>;
   signOut(): Promise<void>;
   /** Clears the pending sign-in at once; a late success still signs in. */
@@ -114,8 +120,8 @@ interface SignInAttempt {
 
 /**
  * Sign-in, re-auth, sign-out, session expiry, and MusicKit authorization
- * changes. Local data is cleared only by a sign-out or a new account's
- * sign-in; an expired session keeps everything until the user signs in again.
+ * changes. Every authorization popup is treated as a possible account change;
+ * a successful one clears old account data before loading the new account.
  */
 export function createControllerAccount(
   context: ControllerContext,
@@ -259,12 +265,23 @@ export function createControllerAccount(
     if (clearError) throw clearError;
   };
 
+  const developerTokenExpired = (): boolean =>
+    isDeveloperTokenExpired(getState().developerTokenExpiresAt, now());
+
   /**
    * Apple rejected the sign-in (password change, revoked token). Playback is
    * handed back and the UI asks for a new sign-in. Nothing local is deleted.
    */
   /** Marks the session expired. Callers decide whether a transition blocks it. */
   const markSessionExpired = (reason: string): void => {
+    // An expired developer token makes Apple refuse every request, so the
+    // refusal is not a sign-in expiry and the user token stays valid.
+    if (developerTokenExpired()) {
+      log(
+        `Apple Music developer token expired; sign-in left as is (${reason}).`,
+      );
+      return;
+    }
     const { auth } = getState();
     if (auth.status !== "authorized" || auth.sessionExpired) return;
     collections.invalidate();
@@ -307,6 +324,7 @@ export function createControllerAccount(
   const sessionHealth = createSessionHealth({
     probe: () => probeUserToken(requireMusic()),
     onExpired: handleSessionExpired,
+    developerTokenExpired,
     epoch: () => accountGeneration,
     active: () => {
       const { auth } = getState();
@@ -367,7 +385,15 @@ export function createControllerAccount(
     handleSessionExpired("MusicKit no longer authorizes the session");
   };
 
+  const developerTokenExpiredError = (): Error =>
+    new Error(
+      "Arlet's Apple Music access has expired. Reconnect to refresh it.",
+    );
+
   const signIn = async (options: { reauth: boolean }): Promise<void> => {
+    // Checked before any state changes: the sign-in would fail anyway, and
+    // clearing account data first would lose it.
+    if (developerTokenExpired()) throw developerTokenExpiredError();
     if (
       getState().auth.pending ||
       signInAttempt !== undefined ||
@@ -385,6 +411,7 @@ export function createControllerAccount(
     let instance: MusicKit.MusicKitInstance | undefined;
     let invalidation:
       ReturnType<typeof beginAccountDataInvalidation> | undefined;
+    let previousPins: readonly PinnedPlaylist[] = [];
     const cleanUpSignedOutAuthorization = async (
       musicInstance: MusicKit.MusicKitInstance,
     ): Promise<void> => {
@@ -405,49 +432,50 @@ export function createControllerAccount(
     };
     try {
       instance = requireMusic();
-      // A fresh authorization may select another Apple ID. Fence old data
-      // before opening the popup; re-auth is the same account and keeps its
-      // saved queue by design.
-      if (!options.reauth) invalidation = beginAccountDataInvalidation();
+      // Any authorization popup can select another Apple ID. Fence account
+      // data before opening it; only fresh sign-in may later restore verified
+      // owned pins. Reauthorization discards pins and the saved queue.
+      if (!options.reauth) previousPins = [...getState().pins];
+      invalidation = beginAccountDataInvalidation();
       authorizationStarted = true;
       signInAttempt = attempt;
       activeSignInAttempts.add(attempt);
       setAuthPending(true);
       resetAccountScope();
+      const generation = accountGeneration;
       log("Authorizing… waiting for Apple Music sign-in window.");
       const userToken = await authorize(instance);
       authorized = true;
       registerSensitiveValue(userToken);
       if (await stopIfSignedOut()) return;
+      // MusicKit may have switched accounts while the popup was open. Drop
+      // the old in-memory view before any new account data can load.
+      const initialization = getState().initialization;
+      const wasSessionExpired = getState().auth.sessionExpired === true;
+      resetState();
+      // Recents are persisted; a switched Apple ID must not get them back.
+      clearRecentSearches();
+      setPins([]);
       if (options.reauth) {
-        try {
-          await library.clearLibraryCache();
-        } catch (error) {
-          log(
-            `Library cache clear after re-auth failed: ${safeErrorMessage(error)}`,
-          );
-        }
-        if (await stopIfSignedOut()) return;
-      } else {
-        // MusicKit may have switched accounts while the popup was open. Drop
-        // the old in-memory view before any new account data can load.
-        const initialization = getState().initialization;
-        resetState();
-        setPins([]);
-        setAuthPending(true);
-        setInitializationState(initialization);
-        try {
-          await clearPersistedAccountData(() => !attempt.invalidatedBySignOut);
-        } catch (error) {
-          // Categories whose clear failed stay fenced, while the new sign-in
-          // can continue without reading or writing those files.
-          log(
-            `Account data clear after authorization failed: ${safeErrorMessage(error)}`,
-          );
-        }
-        if (await stopIfSignedOut()) return;
-        setInitializationState({ status: "ready" });
+        // Keep the re-auth transition visible until every persisted category
+        // has cleared. Otherwise resetState briefly looks signed out, hiding
+        // the expired-session notice before the native clears finish.
+        setAuthState({ status: "authorized" });
+        if (wasSessionExpired) setSessionExpired(true);
       }
+      setAuthPending(true);
+      setInitializationState(initialization);
+      try {
+        await clearPersistedAccountData(() => !attempt.invalidatedBySignOut);
+      } catch (error) {
+        // Categories whose clear failed stay fenced, while the new sign-in
+        // can continue without reading or writing those files.
+        log(
+          `Account data clear after authorization failed: ${safeErrorMessage(error)}`,
+        );
+      }
+      if (await stopIfSignedOut()) return;
+      setInitializationState({ status: "ready" });
       if (await stopIfSignedOut()) return;
       // Keep the user token private to MusicKit; only expose auth status.
       setAuthState({ status: "authorized" });
@@ -468,6 +496,16 @@ export function createControllerAccount(
       }
       await Promise.all([library.ensureLibraryCache(), pinning.reload()]);
       if (await stopIfSignedOut()) return;
+      if (!options.reauth) {
+        await pinning.restoreIfOwned(
+          previousPins,
+          () =>
+            !attempt.abandoned &&
+            !attempt.invalidatedBySignOut &&
+            generation === accountGeneration,
+        );
+        if (await stopIfSignedOut()) return;
+      }
       const storefront = String(instance.storefrontId ?? "").trim();
       if (storefront) setAccountSummary({ storefront, connectedAt: now() });
       log("Authorization successful.");
@@ -510,9 +548,12 @@ export function createControllerAccount(
     }
   };
 
-  const authorizeAccount = (): Promise<void> => signIn({ reauth: false });
+  const authorizeAccount = async (): Promise<void> => {
+    await signIn({ reauth: false });
+  };
 
   const reauthorize = async (): Promise<void> => {
+    if (developerTokenExpired()) throw developerTokenExpiredError();
     if (getState().auth.pending || accountTransitions > 0) return;
     const signOutAtStart = signOutGeneration;
     const instance = requireMusic();

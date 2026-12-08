@@ -32,6 +32,7 @@ import { MediaSessionSync } from "./MediaSessionSync.tsx";
 import { MiniPlayer } from "../components/MiniPlayer.tsx";
 import { exitMiniPlayer, toggleMiniPlayer } from "./mini-player.ts";
 import { UpdateReadyModal } from "../components/UpdateReadyModal.tsx";
+import { UpdateRequiredDialog } from "../components/UpdateRequiredDialog.tsx";
 import { ContextMenu } from "../components/ContextMenu.tsx";
 import { PlaylistDialogs } from "../components/PlaylistDialogs.tsx";
 import { ShortcutOverlay } from "../components/ShortcutOverlay.tsx";
@@ -380,7 +381,6 @@ function AppLayout({
       <DevDiagnostics diagnosticsStore={diagnosticsStore} />
       <PlayerBar />
       <NowPlaying />
-      <UpdateReadyModal />
       <ContextMenu />
       <PlaylistDialogs />
       <SongInfoDialog />
@@ -403,6 +403,19 @@ function useAppControllerForLayout(): AppController {
   return useAppController();
 }
 
+function UpdateModals(): JSX.Element | null {
+  // The mini player is too small for these dialogs, so they render only in
+  // the normal shell; the required-update exit is handled by the controller.
+  const state = useAppSlices("ui");
+  if (state.ui.miniPlayer) return null;
+  return (
+    <>
+      <UpdateReadyModal />
+      <UpdateRequiredDialog />
+    </>
+  );
+}
+
 export function App({
   controller,
   router,
@@ -411,6 +424,7 @@ export function App({
   return (
     <AppProvider controller={controller} router={router}>
       <AppLayout diagnosticsStore={diagnosticsStore} />
+      <UpdateModals />
     </AppProvider>
   );
 }

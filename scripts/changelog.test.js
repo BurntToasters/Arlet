@@ -153,3 +153,76 @@ test("sync comments the beta callout on stable and restores it on beta", () => {
     assert.deepEqual(validateChangelogForVersion(beta, "1.2.3-beta.1"), []);
   }
 });
+
+const BETA_LEFTOVER_ERROR =
+  "Stable CHANGELOG.md still has beta sections for v0.5.0; fold them into the stable section.";
+
+function releaseNotes(version, extraLines = []) {
+  return [
+    "# Changelog",
+    "",
+    "# ⬇️ Downloads",
+    "",
+    `**EXE:** [x64](https://github.com/BurntToasters/Arlet/releases/download/v${version}/Arlet-Windows-x64.exe)`,
+    "",
+    `## Changes in \`v${version}:\``,
+    "",
+    "- **Fix:** Notes.",
+    "",
+    ...extraLines,
+    "## ℹ️ Release Info",
+    "",
+    "- **GPG Signed:** Signed.",
+    "",
+  ].join("\n");
+}
+
+function carryForwardSection(heading, text = "- **Fix:** Carried notes.") {
+  return [heading, "", text, ""];
+}
+
+test("stable validation rejects a beta section heading outside code fences", () => {
+  const contents = releaseNotes(
+    "0.5.0",
+    carryForwardSection("## Changes in `v0.5.0-beta.2:`"),
+  );
+  assert.deepEqual(validateChangelogForVersion(contents, "0.5.0"), [
+    BETA_LEFTOVER_ERROR,
+  ]);
+});
+
+test("stable validation rejects a beta section heading with an RC suffix", () => {
+  const contents = releaseNotes(
+    "0.5.0",
+    carryForwardSection("## Changes in `v0.5.0-beta.1:` (RC1)"),
+  );
+  assert.deepEqual(validateChangelogForVersion(contents, "0.5.0"), [
+    BETA_LEFTOVER_ERROR,
+  ]);
+});
+
+test("stable validation accepts beta sections from an older core version", () => {
+  const contents = releaseNotes(
+    "0.5.0",
+    carryForwardSection("## Changes in `v0.4.0-beta.3:`"),
+  );
+  assert.deepEqual(validateChangelogForVersion(contents, "0.5.0"), []);
+});
+
+test("beta validation accepts its own beta sections", () => {
+  const contents = releaseNotes(
+    "0.5.0-beta.2",
+    carryForwardSection("## Changes in `v0.5.0-beta.1:`"),
+  );
+  assert.deepEqual(validateChangelogForVersion(contents, "0.5.0-beta.2"), []);
+});
+
+test("stable validation ignores a beta heading inside a fenced code block", () => {
+  const contents = releaseNotes("0.5.0", [
+    "```md",
+    "## Changes in `v0.5.0-beta.2:`",
+    "```",
+    "",
+  ]);
+  assert.deepEqual(validateChangelogForVersion(contents, "0.5.0"), []);
+});

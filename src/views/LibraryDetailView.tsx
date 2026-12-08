@@ -264,14 +264,16 @@ export function LibraryDetailView({
     );
   }
 
+  const loadingNotice = (
+    <div className="library-feedback" role="status">
+      <LoaderCircle className="spin" aria-hidden="true" size={22} /> Loading{" "}
+      {copy.fallback.toLowerCase()}…
+    </div>
+  );
+
   if (loading) {
     if (kind === "artist") return <ArtistShelvesSkeleton />;
-    return (
-      <div className="library-feedback" role="status">
-        <LoaderCircle className="spin" aria-hidden="true" size={22} /> Loading{" "}
-        {copy.fallback.toLowerCase()}…
-      </div>
-    );
+    return loadingNotice;
   }
 
   if (detail.error && !resource && resources.length === 0) {
@@ -305,6 +307,10 @@ export function LibraryDetailView({
   const artist = resource?.artistName;
   const artworkTrack = resource ? toTrack(resource) : undefined;
   const isArtist = kind === "artist";
+  const updating =
+    detail.source === "cache" ||
+    detail.stale === true ||
+    detail.isStale === true;
   // Album and playlist headers glow behind their cover; artist pages keep
   // their own banner/backdrop selectors (e2e-discovery checks those).
   const detailBackdrop =
@@ -481,8 +487,21 @@ export function LibraryDetailView({
                 callLoader(loader, id, source, { refresh: true });
               }}
             >
-              <RefreshCw aria-hidden="true" size={16} />
+              <RefreshCw
+                aria-hidden="true"
+                size={16}
+                className={updating ? "spin" : undefined}
+              />
             </button>
+            {updating ? (
+              <span
+                className="library-detail-refresh-status"
+                role="status"
+                title="Showing saved data while Apple Music refreshes."
+              >
+                Updating…
+              </span>
+            ) : null}
           </div>
         </div>
       </section>
@@ -490,11 +509,6 @@ export function LibraryDetailView({
         <DetailMore kind={kind} resource={resource} />
       ) : null}
       {artistBio ? <ArtistBio key={id} notes={artistBio} /> : null}
-      {detail.source === "cache" || detail.stale || detail.isStale ? (
-        <p className="library-stale-note" role="status">
-          Showing saved data while Apple Music refreshes.
-        </p>
-      ) : null}
       {detail.error && resources.length ? (
         <p className="library-stale-note" role="status">
           Refresh failed; showing saved data. {detail.error}
@@ -502,12 +516,17 @@ export function LibraryDetailView({
       ) : null}
       {isArtist ? (
         artistEmpty ? (
-          <EmptyState
-            icon={Disc3}
-            title="No albums found"
-            description="Apple Music did not return albums for this artist."
-            compact
-          />
+          // Albums and songs are still arriving; no empty state until they land.
+          detail.status === "loading" ? (
+            <ArtistShelvesSkeleton />
+          ) : (
+            <EmptyState
+              icon={Disc3}
+              title="No albums found"
+              description="Apple Music did not return albums for this artist."
+              compact
+            />
+          )
         ) : (
           <ArtistShelves
             shelves={artistShelves}
@@ -527,6 +546,8 @@ export function LibraryDetailView({
           parentId={id}
           parentSource={playbackSource}
         />
+      ) : detail.status === "loading" ? (
+        loadingNotice
       ) : (
         <EmptyState
           icon={DetailIcon}

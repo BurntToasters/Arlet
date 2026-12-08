@@ -156,6 +156,24 @@ function validateChangelogForVersion(contents, version) {
     errors.push("CHANGELOG.md still has placeholder notes.");
   }
   if (!normalizedVersion.includes("-beta.")) {
+    // A stable release folds its betas in; leftover beta sections for this
+    // core would ship as stale notes next to the stable section.
+    const core = normalizedVersion;
+    const betaSection = new RegExp(
+      `^ {0,3}## Changes in \`v${escapeRegExp(core)}-beta\\.${NUMERIC}:\`(?: \\(RC\\d*\\))?[ \\t]*$`,
+    );
+    const lines = body.split("\n");
+    const fenced = fencedLines(lines);
+    if (
+      lines.some(
+        (line, index) =>
+          !fenced[index] && isLevelTwoHeading(line) && betaSection.test(line),
+      )
+    ) {
+      errors.push(
+        `Stable CHANGELOG.md still has beta sections for v${core}; fold them into the stable section.`,
+      );
+    }
     // GitHub hides closed HTML comments; sync-version comments the callout out
     // on stable. An unclosed <!-- is left in so it cannot hide live text.
     const rendered = body.replace(/<!--[\s\S]*?-->/g, "");

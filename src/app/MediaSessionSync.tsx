@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { useAppController, useAppSlices } from "./context.tsx";
 import {
@@ -7,6 +7,10 @@ import {
 } from "../platform/windows-media.ts";
 import { safeErrorMessage } from "./controller-support.ts";
 import type { AppController } from "./controller.ts";
+import {
+  isUpdateRequired,
+  subscribeUpdateRequirement,
+} from "../platform/min-version.ts";
 
 /** Logs only the first failure of a streak; `reset` after a success. */
 function createFailureStreak(controller: Pick<AppController, "log">): {
@@ -32,6 +36,7 @@ function createFailureStreak(controller: Pick<AppController, "log">): {
  */
 export function MediaSessionSync(): JSX.Element | null {
   const controller = useAppController();
+  const [updateRequired, setUpdateRequired] = useState(isUpdateRequired);
   // One streak per mounted sync, so a persistent failure logs once.
   const streak = useMemo(() => createFailureStreak(controller), [controller]);
   const { playback } = useAppSlices("playback");
@@ -44,6 +49,11 @@ export function MediaSessionSync(): JSX.Element | null {
   } = playback;
   const queueLength = playback.queue.length;
   const queueRest = playback.queueRest ?? 0;
+  useEffect(
+    () =>
+      subscribeUpdateRequirement(() => setUpdateRequired(isUpdateRequired())),
+    [],
+  );
   useEffect(() => {
     if (
       !current ||
@@ -63,15 +73,16 @@ export function MediaSessionSync(): JSX.Element | null {
       album: current.albumTitle,
       artworkUrl: current.artwork?.url,
       playbackStatus: playbackStatus === "playing" ? "playing" : "paused",
-      playEnabled: playbackStatus !== "playing",
+      playEnabled: playbackStatus !== "playing" && !updateRequired,
       pauseEnabled: playbackStatus === "playing",
       // More of a long playlist is still to be added after the last song,
       // and Repeat All goes on from the last song to the first.
       nextEnabled:
-        queueIndex < queueLength - 1 || queueRest > 0 || repeatMode === "all",
+        !updateRequired &&
+        (queueIndex < queueLength - 1 || queueRest > 0 || repeatMode === "all"),
       // Previous restarts the song or steps back into the playlist, as the
-      // in-app button does; a Play always starts at queue index 0.
-      previousEnabled: true,
+      // in-app button does; the OS controls stay disabled at a required gate.
+      previousEnabled: !updateRequired,
       shuffle: shuffleMode === "songs",
       repeat: repeatMode ?? "off",
     }).then(streak.reset, streak.catchWith("Media session update failed"));
@@ -84,6 +95,7 @@ export function MediaSessionSync(): JSX.Element | null {
     queueRest,
     shuffleMode,
     repeatMode,
+    updateRequired,
   ]);
   return null;
 }

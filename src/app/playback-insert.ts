@@ -2,16 +2,26 @@ import { MAX_QUEUE_LENGTH, appendTargetIndex } from "./queue-window.ts";
 import {
   queueDescriptorsForTracks,
   queueOptionsForTracks,
+  readMusicKitQueue,
   syncMusicKitQueue,
 } from "../musickit/player.ts";
+import { normalizeTrack } from "../musickit/normalize.ts";
 import type { Track } from "../domain/music.ts";
+import {
+  findRestrictedDrops,
+  restrictedSkipNotice,
+} from "./restricted-drops.ts";
 import {
   skippedMessage,
   unresolvedIds,
   withResolvableTracks,
 } from "../musickit/unresolved.ts";
 import { musicKitReasonOf } from "../musickit/errors.ts";
-import { reportActionError } from "../components/action-errors.ts";
+import { resolveCleanTracks } from "../musickit/catalog.ts";
+import {
+  reportActionError,
+  reportNotice,
+} from "../components/action-errors.ts";
 import { getState, setQueue, setQueueSnapshot } from "../state.ts";
 import {
   errorMessage,
@@ -22,6 +32,39 @@ import {
 import type { PlaybackContext } from "./playback.ts";
 
 type QueueInsertMethod = "playNext" | "playLater";
+
+/**
+ * The inserted songs MusicKit kept under a content restriction. MusicKit drops
+ * explicit songs from an insert without reporting them, so the provider queue
+ * is compared with what was queued. Nothing is removed unless the provider
+ * already holds this insert (MusicKit can acknowledge an insert before it
+ * publishes its queue) and its queue can be read.
+ */
+function keptInsertedSongs(
+  instance: MusicKit.MusicKitInstance,
+  before: readonly Track[],
+  inserted: readonly Track[],
+): { kept: Track[]; dropped: number } {
+  const provider = readMusicKitQueue(instance);
+  if (!provider) return { kept: [...inserted], dropped: 0 };
+  const { dropped, missing } = findRestrictedDrops(
+    [...before, ...inserted],
+    provider.items.map((item) => normalizeTrack(item)),
+  );
+  const offset = before.length;
+  const newDropped = new Set(
+    dropped.filter((index) => index >= offset).map((index) => index - offset),
+  );
+  const newMissing = missing.filter((index) => index >= offset);
+  const matched = inserted.length - newDropped.size - newMissing.length;
+  if (matched === 0 || newMissing.length > 0) {
+    return { kept: [...inserted], dropped: 0 };
+  }
+  return {
+    kept: inserted.filter((_, index) => !newDropped.has(index)),
+    dropped: newDropped.size,
+  };
+}
 
 /** Shown when a station is playing; MusicKit has no queue to insert into. */
 export const STATION_INSERT_MESSAGE =
@@ -66,11 +109,31 @@ export function createQueueInsert(
     }
     const allTracks = materializeTracks(tracks);
     // Same request limit as playTracks; the first songs are kept in order.
-    const requestedTracks = allTracks.slice(0, MAX_QUEUE_LENGTH);
+    let requestedTracks = allTracks.slice(0, MAX_QUEUE_LENGTH);
     if (requestedTracks.length < allTracks.length) {
       log(
         `Added the first ${requestedTracks.length} of ${allTracks.length} songs to stay within Apple's request limits.`,
       );
+    }
+    if (getState().settings.explicitContent === "clean") {
+      const clean = await resolveCleanTracks(
+        context.getMusic(),
+        requestedTracks,
+      );
+      if (!isCurrent()) return [];
+      requestedTracks = clean.tracks;
+      if (clean.lookupFailures > 0) {
+        log(
+          `Clean could not verify ${clean.lookupFailures} catalog song lookup${clean.lookupFailures === 1 ? "" : "s"}.`,
+        );
+      }
+      if (clean.skipped.length > 0) {
+        const count = clean.skipped.length;
+        reportNotice(
+          `Clean skipped ${count} song${count === 1 ? "" : "s"} without a verified clean rating.`,
+        );
+      }
+      if (requestedTracks.length === 0) return [];
     }
     // A Play may still be replacing the provider queue. Wait for that setup so
     // the snapshot below is the queue the user will actually hear. The settled
@@ -126,6 +189,14 @@ export function createQueueInsert(
               queueOptions,
             );
           const attemptTracks = attempt.map((entry) => entry.track);
+          if (
+            getState().settings.explicitContent === "clean" &&
+            attemptTracks.some((track) => track.explicit !== false)
+          ) {
+            throw new Error(
+              "Clean was enabled while songs were being added. Try the queue action again.",
+            );
+          }
           // Song details skip MusicKit's lookup (one request per 16 songs).
           const detailed = byId
             ? undefined
@@ -172,25 +243,51 @@ export function createQueueInsert(
     if (!current()) return [];
     const { entries, skipped } = resolved;
     const normalizedTracks = entries.map((entry) => entry.track);
+    if (
+      getState().settings.explicitContent === "clean" &&
+      normalizedTracks.some((track) => track.explicit !== false)
+    ) {
+      throw new Error(
+        "Clean was enabled while songs were being added. Try the queue action again.",
+      );
+    }
     if (skipped.length) {
       log(`Skipped ${skipped.length} unavailable songs.`);
       const message = skippedMessage(skipped.length);
       if (message && !options.quiet) reportActionError(new Error(message));
     }
+    // Explicit songs MusicKit removed under a restriction are not in its queue,
+    // so they are neither planned nor returned: a refill anchors on the last
+    // song returned, and that song must be in the queue.
+    const providerKept = instance
+      ? keptInsertedSongs(
+          instance as unknown as MusicKit.MusicKitInstance,
+          beforeQueue,
+          normalizedTracks,
+        )
+      : undefined;
+    const kept = providerKept?.kept ?? normalizedTracks;
+    if (providerKept && providerKept.dropped > 0) {
+      const count = providerKept.dropped;
+      log(
+        `MusicKit removed ${count} explicit song${count === 1 ? "" : "s"} from the added songs as restricted.`,
+      );
+      if (!options.quiet) reportNotice(restrictedSkipNotice(count));
+    }
     const expectedQueue = [...beforeQueue];
     let expectedIndex = snapshotIndex;
     if (method === "playNext") {
-      expectedQueue.splice(snapshotIndex + 1, 0, ...normalizedTracks);
+      expectedQueue.splice(snapshotIndex + 1, 0, ...kept);
     } else {
       // MusicKit's playLater lands before the autoplay songs, not at the end.
       const at = appendTargetIndex(beforeQueue);
-      expectedQueue.splice(at, 0, ...normalizedTracks);
+      expectedQueue.splice(at, 0, ...kept);
       // Songs inserted at or before the playing song move it along.
-      if (at <= snapshotIndex) expectedIndex += normalizedTracks.length;
+      if (at <= snapshotIndex) expectedIndex += kept.length;
     }
     if (!instance) {
       setQueue(expectedQueue, expectedIndex);
-      return normalizedTracks;
+      return kept;
     }
     // A replaced queue or a moved selection happened during the await. It is
     // newer than this insertion, so the captured snapshot must not overwrite
@@ -202,7 +299,7 @@ export function createQueueInsert(
       !sameTrackIds(latest.queue, beforeQueue) ||
       latest.queueIndex !== currentIndex
     ) {
-      return normalizedTracks;
+      return kept;
     }
     const synced = syncMusicKitQueue(
       instance as unknown as MusicKit.MusicKitInstance,
@@ -212,10 +309,10 @@ export function createQueueInsert(
     // mutation; otherwise use the captured local snapshot deterministically
     // until queueItemsDidChange reports the authoritative queue.
     if (synced && sameTrackIds(getState().playback.queue, expectedQueue)) {
-      return normalizedTracks;
+      return kept;
     }
     setQueueSnapshot(expectedQueue, expectedIndex);
-    return normalizedTracks;
+    return kept;
   };
 
   return { insertTracks };

@@ -4,16 +4,20 @@
 
 Tauri capabilities are a real boundary, not documentation. Permissions are
 granted per window label in `src-tauri/capabilities/`; the default set covers
-only version, window management, updater, clipboard text, the
-library cache (fixed Rust commands, no SQL), settings, pins, the saved
+only version, window management, updater, the signed minimum-version status
+(`min_version_status`), clipboard text (read only through `paste_clipboard_text`,
+written through `clipboard-manager:allow-write-text`), the library cache (fixed Rust commands, no SQL), settings, pins, the saved
 playback session (fixed load/save/delete commands, size- and item-capped),
 logging, window effects, the Windows media session, opening the diagnostic
 window, and full-screen toggling for Now Playing (`core:window:allow-set-fullscreen`
-and `core:window:allow-is-fullscreen`). Browser opening is limited to one fixed
+and `core:window:allow-is-fullscreen`), and the mini player on/off and
+always-on-top commands. Browser opening is limited to one fixed
 command and two validated links: `open_support_page` (no arguments,
 `https://rosie.run/support`), `open_about_link`, which accepts only
-`project`, `release_notes`, or `license` and builds its GitHub URL in
-Rust, so web content cannot choose a URL, and `open_subscribe_link`. All three
+`project`, `release_notes`, `license`, or `releases` and builds its GitHub URL in
+Rust, so web content cannot choose a URL, and `open_subscribe_link`. The
+`releases` link opens the fixed index `https://github.com/BurntToasters/Arlet/releases`,
+not a tag page. All three
 go through `open_in_default_browser`. `open_subscribe_link` takes one URL, the
 MusicKit subscription deeplink, and is the only command that opens a page
 chosen by the webview; its rules are below. It is also used for "Edit in Apple
@@ -71,28 +75,70 @@ first.
   **outside** the repo; it never prints the JWT or `.p8`.
 - **Debug builds** read the token from the process environment at runtime
   (`dotenv -e .env -- tauri dev`).
-- **Release builds** embed the token at compile time. `src-tauri/build.rs`
-  reads it from the release machine's `.env` and validates it with
-  `src-tauri/src/token_policy.rs` (ES256 JWT, integer `exp`, at least 30 days
-  left), or fails the build. At runtime `get_developer_token` serves only the
-  embedded token, never the user's environment, and reports an expired token
-  as "install the latest update". `release-preflight.js` runs the same check
-  before a draft release exists and needs 150 days left, so the token
-  outlives the weekly canary's 150-day release-age warning.
-- The embedded JWT can be extracted from the binary, as with any MusicKit web
-  app. Its lifetime is the exposure window: Apple caps it at 6 months, so a
-  new release must ship before the embedded token expires.
+- **Release builds** embed no token. At launch, the app starts downloading a
+  signed token file from one fixed HTTPS URL, before the main window exists,
+  `https://music-api.arlet.rosiecdn.win/musickit/arlet-token.json`, in
+  `src-tauri/src/hosted_token.rs`. The request is made in Rust, not by the
+  webview, so it needs no CSP or capability entry. It is the one outbound
+  request a release build makes on every launch. The signed minimum-version
+  policy is fetched from the same host; see "Minimum-version policy" below.
+  `get_developer_token` serves
+  only the verified token, never the user's environment.
+- The download is HTTPS only, follows no redirects, sends no cookies, uses the
+  system proxy settings, and is capped at 5 seconds and 16 KiB. The file is
+  `{ "version": 1, "token", "signature" }`. The signature is made with the
+  Tauri updater key over `arlet-musickit-developer-token-v1`, a newline, and
+  the JWT, and is checked against `plugins.updater.pubkey` in
+  `src-tauri/tauri.conf.json`. The token must then pass
+  `src-tauri/src/token_policy.rs`: a bare ES256 JWT with an integer `exp` that
+  has not passed and no `origin` claim. The prefix keeps an updater artifact
+  signature, or a signature over the bare JWT, from verifying as a token
+  signature.
+- The verified file is cached as `musickit-token.json` in the local app data
+  folder. The cache is verified again on every read, so an edited or truncated
+  copy is never served. Files are ordered by the token's `iat`, then its
+  `exp`: a replayed older file never replaces a newer one, and a renewed
+  token with a shorter lifetime still does. With no network, a valid cache is
+  served. A process downloads once, and again on a reload once its token is
+  within 14 days of expiry, so a long-running app picks up a renewed file.
+- `get_developer_token` rejects with `{ code, message }`. The frontend reads
+  only `code` (`TOKEN_EXPIRED` or `TOKEN_UNAVAILABLE`). An expired token shows
+  "Arlet's Apple Music access has expired. Restart Arlet to refresh it." If
+  no usable token exists, the cached library shows offline with Reconnect.
+- The JWT is public by design, as with any MusicKit web app: a browser receives
+  it too. The signature protects what installs accept, not the token's
+  secrecy. Its lifetime is the exposure window. Apple caps it at 6 months, so
+  republish the hosted token (`npm run token:publish`) before it expires.
+  Installed copies stop playing once it does.
 - Release tokens carry no `origin` claim. Apple accepts an origin-restricted
   token for catalog requests but refuses library (`/v1/me`) requests, even
   from `http://tauri.localhost`, so 0.1.0 cannot load anyone's library.
-  `build.rs` and `release:preflight` reject one, and the native E2E checks
-  the embedded token has none. The claim only limited browsers anyway: a
-  native client can send any `Origin` header.
-- Mint on a machine that holds the `.p8`, and copy only the JWT to the
-  release machine.
-- `ARLET_SKIP_MUSICKIT_TOKEN=1` builds a release binary without a token for
-  unpublished CI smoke builds only. `tauri-windows-build.js` and the release
-  preflight refuse it.
+  `hosted_token.rs` and the release scripts reject one, and the native E2E
+  checks that the hosted token has none. The claim only limited browsers
+  anyway: a native client can send any `Origin` header.
+- Mint on a machine that holds the `.p8`, and copy only the JWT to the machine
+  that runs `npm run token:publish`.
+
+## Minimum-version policy
+
+Release builds fetch the signed minimum-version policy from the token host,
+`https://music-api.arlet.rosiecdn.win/musickit/min-version.json`, in Rust
+(`src-tauri/src/min_version.rs`). A refresh runs at launch, from the
+five-minute frontend poll in `src/platform/min-version.ts`, and before each
+`get_developer_token` call; Rust refreshes at most once per five minutes, and
+a failed fetch keeps the last verified policy. Debug builds make no request.
+The download uses the token's limits: HTTPS only, no redirects, a 5-second
+timeout, the system proxy settings, and a 16 KiB cap.
+
+The file is `{ "issuedAt", "stable", "beta", "signature" }`. The signature is
+made with the Tauri updater key over the prefix `arlet-minimum-version-v1`, a
+newline, and the issued time and the two floors, and is checked against the
+pinned updater public key. A cached copy in local app data is verified again
+on every read. Only a newer `issuedAt` replaces the policy in use. A stable
+install is held to the stable floor; a beta install is held to the beta
+floor. A floor of `0.0.0` disables enforcement for that family. When the
+installed version is below its floor, `get_developer_token` returns
+`UPDATE_REQUIRED`.
 
 ## Logging
 
@@ -123,7 +169,9 @@ Subresource Integrity because Apple updates it in place. The mitigation is to
 keep the grant small: the webview has no generic SQL, filesystem, shell,
 dialog, notification, or process access, and the library cache is reachable
 only through fixed, size-bounded commands (`src-tauri/src/library_cache.rs`).
-Clipboard read remains for paste in the context menu. Window permissions are
+Clipboard text is read only through the fixed `paste_clipboard_text` command,
+which the context-menu Paste action calls; the generic clipboard read
+permission is not granted. Window permissions are
 the ones the custom title bar uses, the full-screen pair Now Playing uses
 (`set-fullscreen`, `is-fullscreen`), and `set-size` for the native E2E.
 Tauri's isolation pattern is the next step if the grant ever needs to grow.
@@ -158,10 +206,13 @@ any disk or OS call:
 - `save_playback_session`: 256 KiB, at most 500 items, `schemaVersion` 1.
 - `library_cache_*`: scope, section, cursor, next cursor, and storefront at
   most 2048 bytes; item id and type at most 2048 bytes; 10,000 items and
-  16 MiB of item data per page. A rejected write is rolled back. There is no
+  16 MiB of item data per page. A section keeps at most 512 pages and
+  64 MiB, and the whole database at most 512 MiB; past either cap, a write
+  evicts the oldest pages (never the one just written), so new sections or
+  scopes cannot fill the disk. A rejected write is rolled back. There is no
   SQL.
 - `append_local_log`: 8 KiB per entry, line breaks escaped; the file rotates
-  at 5 MiB.
+  at 5 MiB. Native crash lines rotate at the same cap.
 - `update_windows_media_session`: title, artist, and album are cut to 1024
   characters; artwork URLs over 2048 bytes are dropped; only `*.mzstatic.com`
   and `*.apple.com` HTTPS artwork is passed to Windows.
@@ -169,8 +220,15 @@ any disk or OS call:
   rejected; positions are clamped to the duration.
 - `set_snap_overlay_bounds`: integers within ±1,000,000, dimensions up to 16,384.
 - `set_window_fx`: exactly `acrylic`, `mica`, or `solid`.
-- `open_about_link`: exactly `project`, `release_notes`, or `license`; the URL
-  is built in Rust.
+- `open_about_link`: exactly `project`, `release_notes`, `license`, or
+  `releases`; the URL is built in Rust.
+- `set_mini_player(enabled)` and `set_mini_player_on_top(on_top)`: one boolean
+  each. They change only the main window's geometry and always-on-top state,
+  and the on-top call does nothing outside mini mode
+  (`src-tauri/src/mini_player.rs`).
+- `paste_clipboard_text()`: no arguments. It returns the clipboard's text to
+  the context-menu Paste action, which calls it only after a trusted click in
+  an editable field (`src-tauri/src/clipboard_paste.rs`).
 - `open_subscribe_link(url)`: `subscribe_link_url` in `src-tauri/src/commands.rs`
   accepts only a URL that passes all of these: at most 2048 bytes; no spaces or
   control characters; an `https` scheme (case-insensitive); no `@` (userinfo);
@@ -184,10 +242,16 @@ any disk or OS call:
   and opens nothing. The "Edit in Apple Music" link passes the same checks; its
   playlist ID is validated in the controller before the URL is built.
 - No argument from the page: `open_support_page`, `open_music_diagnostic`,
-  `get_app_info`, `get_developer_token`, `get_beta_updater_target`,
+  `get_app_info`, `get_developer_token`, `min_version_status`,
+  `get_beta_updater_target`,
   `get_log_dir`, `clear_logs`, `supports_window_fx`, `reset_settings`,
-  `clear_windows_media_session`, `quit_ready`. Each returns fixed data or
-  acts on fixed paths.
+  `clear_windows_media_session`, `quit_ready`, `quit_app`, `restart_app`.
+  Each command returns fixed data or acts on fixed paths.
+  `get_developer_token` returns the verified hosted token and, in a release
+  build, downloads only the fixed hosted-token URL. The release mandatory-
+  update check separately fetches the adjacent `min-version.json`; it enforces
+  only a policy whose exact domain-separated payload verifies against the
+  updater public key pinned in `tauri.conf.json`.
 
 Native events are not commands. Suspend and default-output-change pauses
 (`src-tauri/src/system_events.rs`) are triggered by Windows, not by the page,
@@ -204,7 +268,13 @@ clean.
 
 Windows Authenticode (Azure Artifact Signing), Tauri updater signatures, and
 GPG detached signatures are three independent mechanisms; one is never
-accepted as proof of another. See `docs/RELEASE.md`.
+accepted as proof of another. The hosted MusicKit token and minimum-version
+policy both use the Tauri updater key, but sign different domain-separated
+payloads; neither signature verifies as the other. The Apple Media Services
+`.p8` key signs MusicKit JWTs only. Rotating it requires publishing a new
+hosted token, while rotating the Tauri key changes the pinned updater trust
+root and affects artifact, token-envelope, and policy verification. See
+`docs/RELEASE.md` for the release and recovery procedure.
 
 ## Reporting
 

@@ -1,16 +1,16 @@
 #!/usr/bin/env node
-// Native end-to-end gate (Windows, opt-in). Builds a release binary with a
-// synthetic MusicKit token, drives the real app over WebView2's DevTools
-// Protocol, and writes e2e-artifacts/<timestamp>/{report.json,screenshot.png,
-// arlet.log}. Each run uses an isolated marked data and WebView2 profile.
-// The failure modes it covers are listed in docs/TESTING.md.
+// Native end-to-end gate (Windows, opt-in). Builds a release binary with
+// --features e2e, serves token files from a local fixture signed with a
+// throwaway key (e2e-hosted-token.js), drives the app over WebView2's DevTools
+// Protocol, and writes e2e-artifacts/<timestamp>/ (report.json, arlet.log,
+// screenshots). Failure modes are listed in docs/TESTING.md.
 //
 // Usage: node scripts/e2e-app.js [--skip-build] [--real-token] [--foreground]
 //   [--scenarios name1,name2]
-// --real-token embeds MUSICKIT_DEVELOPER_TOKEN from the environment and checks
-// that Apple accepts it from the release origin (catalog request, no sign-in).
-// Arlet launches in the background (never the active window, behind other
-// windows) so a run does not take the keyboard; --foreground opts out.
+// --real-token serves MUSICKIT_DEVELOPER_TOKEN through the same fixture (never
+// printed) and checks that Apple accepts it from the release origin.
+// Arlet launches in the background so a run does not take the keyboard;
+// --foreground opts out.
 
 import { spawn, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
@@ -47,17 +47,24 @@ import { runPolish } from "./e2e-polish.js";
 import { runDiscovery } from "./e2e-discovery.js";
 import { runArtwork } from "./e2e-artwork.js";
 import { runAccountSession } from "./e2e-account-session.js";
+import { runCloudResilience } from "./e2e-cloud-resilience.js";
 import { runCatalogExtras } from "./e2e-catalog-extras.js";
 import { runAuditFixes } from "./e2e-audit-fixes.js";
 import { runAuditRegressions } from "./e2e-audit-regressions.js";
 import { runDeepRegressions } from "./e2e-deep-regressions.js";
 import { runHandoffSettingsRegressions } from "./e2e-handoff-settings-regressions.js";
 import { runUiAudit } from "./e2e-ui-audit.js";
+import { runExplicitContent } from "./e2e-explicit-content.js";
 import { runSessionRestore } from "./e2e-session-restore.js";
-import { sleep } from "./e2e-helpers.js";
+import { blockFixtureUrls, sleep } from "./e2e-helpers.js";
 import { connectCdp, findPageTarget } from "./e2e-cdp.js";
 import { withE2eProfileSetup } from "./e2e-profile.js";
 import { startForegroundMonitor } from "./e2e-foreground.js";
+import { startHostedTokenFixture } from "./e2e-hosted-token.js";
+import {
+  isIgnorableReleaseDirtyPath,
+  porcelainPaths,
+} from "./release-session.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TARGET_DIR = path.join(root, "src-tauri", "target", "e2e");
@@ -73,6 +80,11 @@ const ownedAppPids = new Set();
 // before and after each run.
 const E2E_RUN_KEY = "Software\\ArletE2E\\Run";
 const E2E_REG_ROOT = "HKCU\\Software\\ArletE2E";
+// Minimum-version floors for signed policies. The app reads the stable floor on
+// a release build and the beta floor on a beta build, so every policy sets both:
+// DENIED raises both above the build, ALLOWED leaves both off (0.0.0 is off).
+const DENIED_FLOORS = { stable: "99.0.0", beta: "99.0.0-beta.1" };
+const ALLOWED_FLOORS = { stable: "0.0.0", beta: "0.0.0-beta.1" };
 // TEMP_WEBVIEW2_LOCKOUT_WORKAROUND: TEMPORARY UPSTREAM WORKAROUND, REMOVE when fixed.
 // Cause: a fresh WebView2 environment can generate a failed Windows interactive
 // logon (Event 4625); repeated launches increment the bad-password counter and
@@ -187,6 +199,9 @@ const SCENARIO_REGISTRY = [
   // genre caches those scenarios assert on.
   ["musickit-parity", runMusicKitParity],
   ["ui-audit", runUiAudit],
+  ["explicit-content", runExplicitContent],
+  ["cloud-resilience", runCloudResilience],
+  ["mandatory-update", runMandatoryUpdatePlayback],
   // Last in the full suite because it signs out at the end.
   ["session-restore", runSessionRestore],
 ];
@@ -212,6 +227,8 @@ const FIXTURE_CONTROL_DEFAULTS = {
   rejectQueryKeys: [],
   rejectMeStatus: 0,
   rejectAuthorize: false,
+  startUnauthorized: false,
+  otherAccount: false,
   rejectPlay: false,
   rejectPlayTimes: 0,
   repeatPlaylistCursor: false,
@@ -230,6 +247,11 @@ const FIXTURE_CONTROL_DEFAULTS = {
   // Live MusicKit starts at STANDARD unless configured; the fixture keeps the
   // high setting the scenarios expect.
   startupBitrate: 256,
+  // Apple's explicit-content report (configure({ restricted })) and the songs
+  // the fixture marks explicit or clean in catalog and library results.
+  restricted: false,
+  explicitSongIds: [],
+  cleanSongIds: [],
 };
 
 /**
@@ -451,36 +473,58 @@ function buildWebView2Args(...extraSwitches) {
     .join(" ");
 }
 
-function syntheticToken() {
-  const encode = (value) =>
-    Buffer.from(JSON.stringify(value)).toString("base64url");
-  const exp = Math.floor(Date.now() / 1000) + 120 * 24 * 60 * 60;
-  return `${encode({ alg: "ES256", kid: "E2ETEST" })}.${encode({ iss: "E2E", iat: 0, exp })}.${Buffer.from("e2e-signature").toString("base64url")}`;
-}
-
+// Logged in check details instead of token values: a hash identifies which
+// token was served without revealing it.
 function tokenFingerprint(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-function detectTokenMode(token) {
+function fileSha256(file) {
   try {
-    const [headerPart, payloadPart] = String(token).split(".");
-    const header = JSON.parse(Buffer.from(headerPart, "base64url").toString());
-    const payload = JSON.parse(
-      Buffer.from(payloadPart, "base64url").toString(),
-    );
-    return header.kid === "E2ETEST" && payload.iss === "E2E"
-      ? "synthetic"
-      : "real";
+    return crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(file))
+      .digest("hex");
   } catch {
-    return "unknown";
+    return null;
   }
 }
 
-function build(token, tokenMode) {
+function releaseCheckoutState() {
+  const commit = spawnSync("git", ["rev-parse", "HEAD"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  const status = spawnSync(
+    "git",
+    ["status", "--porcelain=v1", "--untracked-files=all"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const changedPaths = porcelainPaths(status.stdout ?? "").filter(
+    (filePath) => !isIgnorableReleaseDirtyPath(filePath),
+  );
+  return {
+    commit: commit.status === 0 ? (commit.stdout ?? "").trim() : "",
+    dirtyWorktree:
+      Boolean(commit.error) ||
+      commit.status !== 0 ||
+      Boolean(status.error) ||
+      status.status !== 0 ||
+      changedPaths.length > 0,
+  };
+}
+
+function isSshSession() {
+  return Boolean(
+    process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY,
+  );
+}
+
+// The release binary embeds no token (the hosted token is downloaded at
+// launch), so the build needs none and its proof does not record one.
+function build() {
+  const source = releaseCheckoutState();
   const env = { ...process.env, CARGO_TARGET_DIR: TARGET_DIR };
-  env.MUSICKIT_DEVELOPER_TOKEN = token;
-  delete env.ARLET_SKIP_MUSICKIT_TOKEN;
   const result = spawnSync(
     "cmd.exe",
     ["/d", "/s", "/c", "npx tauri build --no-bundle --features e2e"],
@@ -496,15 +540,19 @@ function build(token, tokenMode) {
     .createHash("sha256")
     .update(fs.readFileSync(EXE))
     .digest("hex");
+  const afterBuild = releaseCheckoutState();
   fs.writeFileSync(
     E2E_BUILD_PROOF,
     `${JSON.stringify(
       {
         feature: "e2e",
-        tokenMode,
-        tokenFingerprint: tokenFingerprint(token),
         builtAt: new Date().toISOString(),
         sha256,
+        commit: source.commit,
+        dirtyWorktree:
+          source.dirtyWorktree ||
+          afterBuild.dirtyWorktree ||
+          source.commit !== afterBuild.commit,
       },
       null,
       2,
@@ -512,11 +560,7 @@ function build(token, tokenMode) {
   );
 }
 
-function verifyE2eBuildProof(
-  token,
-  tokenMode,
-  { allowRefreshedSyntheticToken = false } = {},
-) {
+function verifyE2eBuildProof() {
   if (!fs.existsSync(EXE)) fail(`missing ${EXE}`);
   let proof;
   try {
@@ -530,19 +574,8 @@ function verifyE2eBuildProof(
     .createHash("sha256")
     .update(fs.readFileSync(EXE))
     .digest("hex");
-  if (
-    proof?.feature !== "e2e" ||
-    proof.sha256 !== sha256 ||
-    proof.tokenMode !== tokenMode ||
-    !/^[a-f0-9]{64}$/u.test(proof.tokenFingerprint ?? "")
-  ) {
+  if (proof?.feature !== "e2e" || proof.sha256 !== sha256) {
     fail("--skip-build binary does not match the verified E2E-feature build");
-  }
-  if (
-    (!allowRefreshedSyntheticToken || tokenMode !== "synthetic") &&
-    proof.tokenFingerprint !== tokenFingerprint(token)
-  ) {
-    fail("E2E build token does not match the requested token mode and value");
   }
   return proof;
 }
@@ -562,7 +595,8 @@ function dataDirs() {
 
 /**
  * Injected for the expired-token check only: answers `get_developer_token`
- * with the release build's expiry error, as Tauri's IPC protocol does.
+ * with the release build's expiry error (hosted_token.rs, TokenError from
+ * ServeError::Expired), as Tauri's IPC protocol does.
  */
 const EXPIRED_TOKEN_SOURCE = `(() => {
   if (sessionStorage.getItem("arlet-e2e-expired-token") !== "1") return;
@@ -576,7 +610,10 @@ const EXPIRED_TOKEN_SOURCE = `(() => {
       ) {
         return Promise.resolve(
           new Response(
-            JSON.stringify("Arlet's Apple Music access token has expired. Install the latest Arlet update."),
+            JSON.stringify({
+              code: "TOKEN_EXPIRED",
+              message: "Arlet's Apple Music access has expired. Restart Arlet to refresh it.",
+            }),
             { headers: { "Content-Type": "application/json", "Tauri-Response": "error" } },
           ),
         );
@@ -608,11 +645,41 @@ function seedCorruptSettings() {
       theme: "light",
       windowEffect: "solid",
       volume: 0.37,
+      explicitContent: "allow",
+      explicitFix: true,
     }),
   );
 }
 
 const CACHE_SCOPE = "current-account";
+
+/**
+ * Marks the cached library as signed-in (a storefront and a refresh time). The
+ * app shows its offline banner only from that state (enterOfflineMode), and a
+ * sign-out clears it. The suite signs out before the hosted-token cases run.
+ */
+function seedSignedInLibraryMeta() {
+  const db = new DatabaseSync(path.join(dataDirs().local, "arlet-library.db"));
+  try {
+    db.prepare(
+      "INSERT OR REPLACE INTO cache_meta (scope, storefront, last_refresh_at) VALUES (?, 'us', ?)",
+    ).run(CACHE_SCOPE, Date.now());
+  } finally {
+    db.close();
+  }
+}
+
+/** Removes the signed-in marker, so the next launch has no signed-in cache. */
+function clearSignedInLibraryMeta() {
+  const dbPath = path.join(dataDirs().local, "arlet-library.db");
+  if (!fs.existsSync(dbPath)) return;
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare("DELETE FROM cache_meta WHERE scope = ?").run(CACHE_SCOPE);
+  } finally {
+    db.close();
+  }
+}
 
 /** A cache written by the former SQL plugin: same tables, user_version 0. */
 function seedLegacyCache() {
@@ -663,6 +730,21 @@ async function waitFor(page, expression, timeoutMs) {
     await sleep(250);
   }
   return false;
+}
+
+/** Clicks the update-gate action after a startup updater check releases it. */
+async function clickRequiredUpdateCheck(page, timeoutMs = 45_000) {
+  const enabled = await waitFor(
+    page,
+    `[...document.querySelectorAll(".update-modal button")].some((node) => node.textContent.trim() === "Check for updates" && !node.disabled)`,
+    timeoutMs,
+  );
+  if (!enabled) return false;
+  return page.evaluate(`
+    const button = [...document.querySelectorAll(".update-modal button")]
+      .find((node) => node.textContent.trim() === "Check for updates");
+    button?.click();
+    return Boolean(button);`);
 }
 
 async function openAdvancedSettings(page) {
@@ -1004,6 +1086,13 @@ async function settle(page, command, args) {
   );
 }
 
+/** Like settle, with the structured error code used by native token gates. */
+async function settleWithCode(page, command, args) {
+  return page.evaluate(
+    `try { return { ok: true, value: await ${invoke(command, args)} }; } catch (error) { return { ok: false, code: error?.code ?? null, error: String(error?.message ?? error) }; }`,
+  );
+}
+
 // Run folders are named by the stamp written in run() (ISO time with ':' and
 // '.' replaced by '-'), so only names of that exact shape are ever pruned.
 const RUN_STAMP_PATTERN = /^\d{4}(?:-\d{2}){2}T(?:\d{2}-){2}\d{2}-\d{3}Z$/u;
@@ -1186,12 +1275,1058 @@ function saveJson(artifactDir, name, value) {
   );
 }
 
+/** The hosted token cache in the app's local data directory (app_paths.rs). */
+const HOSTED_TOKEN_CACHE_FILE = "musickit-token.json";
+// Mirrors FAILED_FETCH_RETRY_SECS in hosted_token.rs.
+const HOSTED_RETRY_WINDOW_MS = 10_000;
+
+/** Environment for every isolated launch. The token URL and key are this run's fixture. */
+function appLaunchEnv({ profileRoot, tokenFixture, webview2Args }) {
+  return {
+    ...process.env,
+    MUSICKIT_DEVELOPER_TOKEN: RUNTIME_ENV_TOKEN,
+    ARLET_E2E_RUN_KEY: E2E_RUN_KEY,
+    ARLET_E2E_DATA_ROOT: profileRoot,
+    WEBVIEW2_USER_DATA_FOLDER: path.join(profileRoot, "webview"),
+    ARLET_E2E_TOKEN_URL: tokenFixture.url,
+    ARLET_E2E_TOKEN_PUBKEY: tokenFixture.publicKey,
+    ARLET_E2E_MIN_VERSION_REFRESH_SECS: "1",
+    ...BACKGROUND_ENV,
+    ...(webview2Args && {
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: webview2Args,
+    }),
+  };
+}
+
+/**
+ * Starts one more isolated Arlet on the same profile. The app downloads its
+ * token once per process, so each hosted-token case needs its own launch.
+ */
+async function launchIsolatedApp({ profileRoot, tokenFixture }) {
+  const debugPort = await allocateDebugPort();
+  const webview2Args = buildWebView2Args(
+    `--remote-debugging-port=${debugPort}`,
+    "--remote-debugging-address=127.0.0.1",
+    ...BACKGROUND_SWITCHES,
+  );
+  const child = spawn(EXE, [], {
+    env: appLaunchEnv({ profileRoot, tokenFixture, webview2Args }),
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  if (child.pid) ownedAppPids.add(child.pid);
+  captureChildOutput(child, { stdout: "", stderr: "" }, () => undefined);
+  let page;
+  const stop = async () => {
+    try {
+      page?.close();
+    } catch {
+      // The page may already be closed.
+    }
+    killOwnedArlet();
+    return { exited: await waitForArletExit() };
+  };
+  try {
+    const target = await findPageTarget({
+      port: debugPort,
+      timeoutMs: 60_000,
+      launched: child,
+    });
+    page = connectCdp(target.webSocketDebuggerUrl);
+    await page.opened;
+    if (!FOREGROUND) {
+      await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    }
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return { page, stop, pid: child.pid };
+}
+
+/** Runs `body` against a fresh isolated launch and stops that app afterwards. */
+async function withIsolatedApp({ profileRoot, tokenFixture }, body) {
+  const app = await launchIsolatedApp({ profileRoot, tokenFixture });
+  let result;
+  try {
+    result = await body(app);
+  } finally {
+    const stopped = await app.stop();
+    if (!stopped.exited) {
+      throw new Error("the isolated app did not exit after its check");
+    }
+  }
+  return result;
+}
+
+/**
+ * Closes the page, waits for the old process to exit, and connects to the
+ * restarted process on the same debugging port. A restart is a new process, so
+ * the page's DevTools injections are gone until injectMusicFixture runs again.
+ */
+async function reconnectAfterRestart({ page: oldPage, pid }) {
+  oldPage?.close();
+  const exitDeadline = Date.now() + 30_000;
+  while (Date.now() < exitDeadline && processAlive(pid)) {
+    await sleep(250);
+  }
+  const exited = !processAlive(pid);
+  await sleep(1000);
+  const restarted = await findPageTarget({
+    port: DEBUG_PORT,
+    timeoutMs: 30_000,
+  });
+  const page = connectCdp(restarted.webSocketDebuggerUrl);
+  await page.opened;
+  if (!FOREGROUND) {
+    await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  }
+  return { page, exited };
+}
+
+/** Blocks Apple's MusicKit script and injects the fixture for the page's next load. */
+async function injectMusicFixture(page) {
+  await page.send("Network.enable");
+  await blockFixtureUrls(page);
+  await page.send("Page.enable");
+  const fixtureScript = await page.send(
+    "Page.addScriptToEvaluateOnNewDocument",
+    {
+      source: musicFixtureSource,
+    },
+  );
+  await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: desktopEventRecorderSource,
+  });
+  return fixtureScript;
+}
+
+/** Records one check. A thrown error fails that check only; the others still run. */
+async function hostedTokenCheck(check, name, body) {
+  try {
+    const outcome = await body();
+    check(name, outcome.passed, outcome.detail);
+  } catch (error) {
+    check(name, false, String(error?.message ?? error));
+  }
+}
+
+const waitForShell = (page) =>
+  waitFor(page, `document.querySelector(".app-shell .player-bar")`, 30_000);
+
+/**
+ * Polls across Reconnect's reload: the marker set before the click is gone in
+ * the new document, and MusicKit has configured with a token.
+ */
+async function waitForReconnectedApp(page, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(250);
+    try {
+      const ready = await page.evaluate(
+        "return typeof window.__ARLET_E2E_RECONNECT__ === 'undefined' && Boolean(window.MusicKit?.getInstance?.());",
+      );
+      if (ready) return true;
+    } catch {
+      // The old document is going away; poll the new one.
+    }
+  }
+  return false;
+}
+
+// The welcome card's buttons, read from the page (Home, signed out).
+const WELCOME_TRY_AGAIN_SHOWN = `[...document.querySelectorAll(".welcome-actions button")].some((node) => node.textContent.trim() === "Try again")`;
+const WELCOME_SIGN_IN_ENABLED = `[...document.querySelectorAll(".welcome-actions button")].some((node) => node.textContent.trim() === "Sign in to Apple Music" && !node.disabled)`;
+const WELCOME_TRY_AGAIN_CLICK = `const button = [...document.querySelectorAll(".welcome-actions button")].find((node) => node.textContent.trim() === "Try again");
+  if (!button) return false;
+  window.__ARLET_E2E_RECONNECT__ = 1;
+  button.click();
+  return true;`;
+
+/* Mandatory-update E2E failure expectations, recorded before implementation:
+ * - Signed deny blocks tokens/playback; Escape and ordinary controls cannot resume.
+ * - Unsigned, malformed, tampered, wrong-key, or cross-purpose policy cannot block; signed allow permits startup.
+ * - A cached deny survives refresh outage; a newer signed allow recovers it.
+ * - Gate pauses playback and blocks app, keyboard, Windows media, and queue-start controls.
+ * - An update during transport waits cannot start playback or advance tracks; restore stays paused.
+ * - Startup denial recovers through Try again after the signed policy relaxes.
+ * - Normal updater check stays available; its ready dialog takes over; Quit exits.
+ * - Artifacts record cases, request counts, screenshots, and key cleanup without secrets.
+ */
+
+/** Exercises signed minimum-policy startup, denial, outage, recovery, and quit. */
+async function runMinimumVersionChecks({
+  check,
+  tokenFixture,
+  profileRoot,
+  artifactDir,
+}) {
+  const { tokens } = tokenFixture;
+  const appVersion = JSON.parse(
+    fs.readFileSync(path.join(root, "package.json"), "utf8"),
+  ).version;
+  const launch = (body) => withIsolatedApp({ profileRoot, tokenFixture }, body);
+  const dialogShown = `Boolean(document.getElementById("update-required-title"))`;
+  const fetchesSince = (before) => tokenFixture.minimumRequests - before;
+  // The running build's own version on its channel: a floor equal to the build
+  // must still leave the token available.
+  const AT_BUILD_FLOORS = appVersion.includes("-")
+    ? { stable: "0.0.0", beta: appVersion }
+    : { stable: appVersion, beta: "0.0.0-beta.1" };
+  let issuedAt = Math.floor(Date.now() / 1000) - 60;
+  const signedPolicy = (floors, options) =>
+    tokenFixture.signMinimumPolicy(
+      { issuedAt: ++issuedAt, ...floors },
+      options,
+    );
+  const allowedPolicy = () => signedPolicy(ALLOWED_FLOORS);
+  const atBuildPolicy = () => signedPolicy(AT_BUILD_FLOORS);
+  const deniedPolicy = () => signedPolicy(DENIED_FLOORS);
+  const capture = async (page, name) => {
+    const shot = await page.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(
+      path.join(artifactDir, name),
+      Buffer.from(shot.data, "base64"),
+    );
+  };
+
+  try {
+    tokenFixture.setMode("valid");
+    tokenFixture.setMinimumUnavailable(false);
+
+    const invalidPolicies = [
+      ["unsigned legacy text cannot block startup", "99.0.0"],
+      [
+        "tampered signed policy cannot block startup",
+        (() => {
+          const policy = signedPolicy(DENIED_FLOORS);
+          return { ...policy, stable: "99.0.1", beta: "99.0.0-beta.2" };
+        })(),
+      ],
+      [
+        "a wrong-key signed policy cannot block startup",
+        signedPolicy(DENIED_FLOORS, { signer: "impostor" }),
+      ],
+      [
+        "a token-purpose signature cannot authorize a minimum policy",
+        signedPolicy(DENIED_FLOORS, { purpose: "token" }),
+      ],
+    ];
+    for (const [name, policy] of invalidPolicies) {
+      tokenFixture.setMinimumPolicy(policy);
+      await hostedTokenCheck(check, name, async () => {
+        const before = tokenFixture.minimumRequests;
+        return launch(async (app) => {
+          const shell = await waitForShell(app.page);
+          await sleep(500);
+          const shown = await app.page.evaluate(`return ${dialogShown};`);
+          const status = await settle(app.page, "min_version_status");
+          const result = await settleWithCode(app.page, "get_developer_token");
+          const minimumFetches = fetchesSince(before);
+          await capture(app.page, `screenshot-minimum-${before}.png`);
+          return {
+            passed:
+              shell &&
+              !shown &&
+              status.ok &&
+              status.value.required === false &&
+              result.ok &&
+              result.value === tokens.valid &&
+              minimumFetches > 0,
+            detail: {
+              shell,
+              blockingDialogShown: shown,
+              status: status.ok ? status.value : status.error,
+              token: result.ok
+                ? { servedFingerprint: tokenFingerprint(result.value) }
+                : { code: result.code, error: result.error },
+              expectedFingerprint: tokenFingerprint(tokens.valid),
+              minimumFetches,
+              appVersion,
+            },
+          };
+        });
+      });
+    }
+
+    tokenFixture.setMinimumPolicy(atBuildPolicy());
+    await hostedTokenCheck(
+      check,
+      "a valid signed policy at or below this build leaves the token available",
+      async () =>
+        launch(async (app) => {
+          const shell = await waitForShell(app.page);
+          const status = await settle(app.page, "min_version_status");
+          const result = await settleWithCode(app.page, "get_developer_token");
+          await sleep(500);
+          const shown = await app.page.evaluate(`return ${dialogShown};`);
+          return {
+            passed:
+              shell &&
+              status.ok &&
+              status.value.required === false &&
+              result.ok &&
+              result.value === tokens.valid &&
+              !shown,
+            detail: {
+              shell,
+              status: status.ok ? status.value : status.error,
+              token: result.ok
+                ? { servedFingerprint: tokenFingerprint(result.value) }
+                : { code: result.code, error: result.error },
+              blockingDialogShown: shown,
+              appVersion,
+            },
+          };
+        }),
+    );
+
+    tokenFixture.setMinimumPolicy(deniedPolicy());
+    await hostedTokenCheck(
+      check,
+      "a valid signed minimum blocks the hosted token and opens a non-dismissible gate",
+      async () => {
+        const before = tokenFixture.minimumRequests;
+        return launch(async (app) => {
+          const shell = await waitForShell(app.page);
+          const shown = await waitFor(app.page, dialogShown, 30_000);
+          const checkVisible = await app.page.evaluate(
+            `return [...document.querySelectorAll(".update-modal button")].some((node) => node.textContent.trim() === "Check for updates");`,
+          );
+          await app.page.send("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
+          });
+          await app.page.send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
+          });
+          await sleep(300);
+          const escapeIgnored = await app.page.evaluate(
+            `return ${dialogShown};`,
+          );
+          // The connection returning must not reload under the gate. A reload
+          // drops the marker, and tears the context down, which reads as reloaded.
+          await app.page.evaluate(
+            "window.__ARLET_E2E_ONLINE_MARK__ = 1; window.dispatchEvent(new Event('online')); return true;",
+          );
+          await sleep(1500);
+          let onlineNoReload = false;
+          let dialogAfterOnline = false;
+          try {
+            const afterOnline = await app.page.evaluate(
+              `return { mark: window.__ARLET_E2E_ONLINE_MARK__ === 1, dialog: ${dialogShown} };`,
+            );
+            onlineNoReload = afterOnline.mark === true;
+            dialogAfterOnline = afterOnline.dialog === true;
+          } catch {
+            // The page was torn down by a reload.
+          }
+          const status = await settle(app.page, "min_version_status");
+          const token = await settleWithCode(app.page, "get_developer_token");
+          const minimumFetches = fetchesSince(before);
+          await capture(app.page, "screenshot-update-required.png");
+          return {
+            passed:
+              shell &&
+              shown &&
+              checkVisible &&
+              escapeIgnored &&
+              onlineNoReload &&
+              dialogAfterOnline &&
+              status.ok &&
+              status.value.required === true &&
+              !token.ok &&
+              token.code === "UPDATE_REQUIRED" &&
+              minimumFetches > 0,
+            detail: {
+              shell,
+              dialogShown: shown,
+              checkForUpdatesShown: checkVisible,
+              escapeIgnored,
+              onlineNoReload,
+              dialogAfterOnline,
+              status: status.ok ? status.value : status.error,
+              tokenErrorCode: token.code ?? null,
+              tokenError: token.error,
+              minimumFetches,
+              appVersion,
+            },
+          };
+        });
+      },
+    );
+
+    await hostedTokenCheck(
+      check,
+      "an unavailable refresh keeps the newest cached signed deny active",
+      async () => {
+        const denied = deniedPolicy();
+        tokenFixture.setMinimumPolicy(denied);
+        return launch(async (app) => {
+          const shown = await waitFor(app.page, dialogShown, 30_000);
+          const beforeOutage = tokenFixture.minimumRequests;
+          tokenFixture.setMinimumUnavailable(true);
+          await sleep(1_100);
+          const refreshClicked = await clickRequiredUpdateCheck(app.page);
+          await sleep(500);
+          const stillShown = await app.page.evaluate(`return ${dialogShown};`);
+          const status = await settle(app.page, "min_version_status");
+          const minimumFetches = fetchesSince(beforeOutage);
+          return {
+            passed:
+              shown &&
+              refreshClicked &&
+              stillShown &&
+              status.ok &&
+              status.value.required === true &&
+              minimumFetches > 0,
+            detail: {
+              shown,
+              refreshClicked,
+              stillShown,
+              status: status.ok ? status.value : status.error,
+              minimumFetches,
+            },
+          };
+        });
+      },
+    );
+    tokenFixture.setMinimumUnavailable(false);
+
+    tokenFixture.setMinimumPolicy(deniedPolicy());
+    await hostedTokenCheck(
+      check,
+      "a newer signed allow recovers the gate through the normal updater action",
+      async () =>
+        launch(async (app) => {
+          const shown = await waitFor(app.page, dialogShown, 30_000);
+          const deniedToken = await settleWithCode(
+            app.page,
+            "get_developer_token",
+          );
+          const before = tokenFixture.minimumRequests;
+          tokenFixture.setMinimumPolicy(allowedPolicy());
+          await sleep(1_100);
+          const clickStarted = await clickRequiredUpdateCheck(app.page);
+          const recovered = await waitFor(app.page, `!${dialogShown}`, 20_000);
+          const status = await settle(app.page, "min_version_status");
+          const token = await settleWithCode(app.page, "get_developer_token");
+          const minimumFetches = fetchesSince(before);
+          const retryShown = await waitFor(
+            app.page,
+            WELCOME_TRY_AGAIN_SHOWN,
+            10_000,
+          );
+          const retryClicked = retryShown
+            ? await app.page.evaluate(WELCOME_TRY_AGAIN_CLICK)
+            : false;
+          const musicKitRecovered =
+            retryClicked && (await waitForReconnectedApp(app.page, 90_000));
+          const signInEnabled = musicKitRecovered
+            ? await waitFor(app.page, WELCOME_SIGN_IN_ENABLED, 60_000)
+            : false;
+          return {
+            passed:
+              shown &&
+              !deniedToken.ok &&
+              deniedToken.code === "UPDATE_REQUIRED" &&
+              clickStarted &&
+              recovered &&
+              status.ok &&
+              status.value.required === false &&
+              minimumFetches > 0 &&
+              token.ok &&
+              token.value === tokens.valid &&
+              retryShown &&
+              retryClicked &&
+              musicKitRecovered &&
+              signInEnabled,
+            detail: {
+              shown,
+              startupTokenErrorCode: deniedToken.code ?? null,
+              updaterActionStarted: clickStarted,
+              recovered,
+              minimumFetches,
+              status: status.ok ? status.value : status.error,
+              token: token.ok
+                ? { servedFingerprint: tokenFingerprint(token.value) }
+                : { code: token.code, error: token.error },
+              retryShown,
+              retryClicked,
+              musicKitRecovered,
+              signInEnabled,
+            },
+          };
+        }),
+    );
+
+    tokenFixture.setMinimumPolicy(deniedPolicy());
+    await hostedTokenCheck(
+      check,
+      "Quit Arlet on Update required exits the isolated process",
+      async () =>
+        launch(async (app) => {
+          const shell = await waitForShell(app.page);
+          const shown = await waitFor(app.page, dialogShown, 30_000);
+          const quitButton = `[...document.querySelectorAll(".update-modal button")].find((node) => node.textContent.trim() === "Quit Arlet")`;
+          const quitShown = await app.page.evaluate(
+            `return Boolean(${quitButton});`,
+          );
+          await app.page.evaluate(`${quitButton}?.click(); return true;`);
+          const exited = await waitUntil(() => !processAlive(app.pid), 15_000);
+          return {
+            passed: shell && shown && quitShown && exited,
+            detail: { shell, dialogShown: shown, quitShown, exited },
+          };
+        }),
+    );
+  } finally {
+    tokenFixture.setMinimumUnavailable(false);
+    tokenFixture.setMinimumPolicy(allowedPolicy());
+    tokenFixture.setMode("valid");
+  }
+
+  await hostedTokenCheck(
+    check,
+    "minimum-policy fixture restores the allowed cached state for token checks",
+    async () =>
+      launch(async (app) => {
+        const shell = await waitForShell(app.page);
+        const status = await settle(app.page, "min_version_status");
+        const token = await settleWithCode(app.page, "get_developer_token");
+        return {
+          passed:
+            shell &&
+            status.ok &&
+            status.value.required === false &&
+            token.ok &&
+            token.value === tokens.valid,
+          detail: {
+            shell,
+            status: status.ok ? status.value : status.error,
+            token: token.ok
+              ? { servedFingerprint: tokenFingerprint(token.value) }
+              : { code: token.code, error: token.error },
+          },
+        };
+      }),
+  );
+}
+
+/** Pauses an active queue and blocks all app and Windows transport paths. */
+async function runMandatoryUpdatePlayback({
+  page,
+  check,
+  tokenFixture,
+  artifactDir,
+}) {
+  let issuedAt = Math.floor(Date.now() / 1000) - 60;
+  const makePolicy = (floors) =>
+    tokenFixture.signMinimumPolicy({ issuedAt: ++issuedAt, ...floors });
+
+  await page.evaluate(`
+    window.__ARLET_E2E_MUSIC__.reset();
+    location.hash = "#/album/album-1";
+    return true;`);
+  const albumReady = await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-row").length >= 2 && document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album"`,
+    15_000,
+  );
+  if (!albumReady) {
+    check("mandatory-update scenario loads its playback fixture", false);
+    return;
+  }
+  await page.evaluate(`
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => node.textContent?.trim() === "Play all");
+    button?.click();
+    return Boolean(button);`);
+  const playing = await waitFor(
+    page,
+    `document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+    10_000,
+  );
+  check("mandatory-update scenario starts active playback", playing);
+  if (!playing) return;
+
+  const beforeGate = await page.evaluate(
+    "return window.__ARLET_E2E_MUSIC__.snapshot();",
+  );
+  const policyRequestsBefore = tokenFixture.minimumRequests;
+  tokenFixture.setMinimumPolicy(makePolicy(DENIED_FLOORS));
+  await sleep(1_100);
+  await page.evaluate('location.hash = "#/settings"; return true;');
+  const updaterButton = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
+  const updaterReady = await waitFor(page, `Boolean(${updaterButton})`, 45_000);
+  const refreshStarted = updaterReady
+    ? await page.evaluate(`${updaterButton}?.click(); return true;`)
+    : false;
+  const gateShown = await waitFor(
+    page,
+    `Boolean(document.getElementById("update-required-title"))`,
+    15_000,
+  );
+  const paused = await waitFor(
+    page,
+    `document.querySelector(".play-button")?.getAttribute("aria-label") === "Play"`,
+    10_000,
+  );
+  const mediaDisabled = await waitFor(
+    page,
+    `(() => { const media = window.__ARLET_E2E_TAURI_EVENTS__?.mediaSession?.(); return media?.playEnabled === false && media?.nextEnabled === false && media?.previousEnabled === false; })()`,
+    5_000,
+  );
+
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "ArrowRight",
+    code: "ArrowRight",
+    windowsVirtualKeyCode: 39,
+    modifiers: 2,
+  });
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "ArrowRight",
+    code: "ArrowRight",
+    windowsVirtualKeyCode: 39,
+    modifiers: 2,
+  });
+  const recorderPresent = await page.evaluate(`
+    const events = window.__ARLET_E2E_TAURI_EVENTS__;
+    return Boolean(events?.emit("windows-media-control", "play")) &&
+      Boolean(events.emit("windows-media-control", "next"));`);
+  // Programmatic activation tests the controller behind the scrim; the
+  // Escape and keyboard route exercise the actual blocking modal.
+  const hiddenTransportActivated = await page.evaluate(`
+    document.querySelector(".play-button")?.click();
+    document.querySelector('[aria-label="Next track"]')?.click();
+    return true;`);
+  await sleep(500);
+  const afterBlockedControls = await page.evaluate(
+    "return window.__ARLET_E2E_MUSIC__.snapshot();",
+  );
+  const escape = {
+    type: "keyDown",
+    key: "Escape",
+    code: "Escape",
+    windowsVirtualKeyCode: 27,
+  };
+  await page.send("Input.dispatchKeyEvent", escape);
+  await page.send("Input.dispatchKeyEvent", { ...escape, type: "keyUp" });
+  const stillBlocked = await page.evaluate(
+    "return Boolean(document.getElementById('update-required-title'));",
+  );
+  const blockedTransitions = afterBlockedControls.transitions.slice(
+    beforeGate.transitions.length,
+  );
+  const blocked =
+    gateShown &&
+    paused &&
+    mediaDisabled &&
+    recorderPresent &&
+    hiddenTransportActivated &&
+    stillBlocked &&
+    tokenFixture.minimumRequests > policyRequestsBefore &&
+    blockedTransitions.every(
+      (transition) => transition.type !== "play" && transition.type !== "next",
+    );
+  await captureMinimumScreenshot(page, artifactDir);
+  check(
+    "required policy pauses playback and blocks keyboard, app, and Windows media controls",
+    refreshStarted && blocked,
+    {
+      refreshStarted,
+      gateShown,
+      paused,
+      mediaDisabled,
+      mediaSession: await page.evaluate(
+        "return window.__ARLET_E2E_TAURI_EVENTS__?.mediaSession?.() ?? null;",
+      ),
+      recorderPresent,
+      hiddenTransportActivated,
+      stillBlocked,
+      minimumPolicyRequests:
+        tokenFixture.minimumRequests - policyRequestsBefore,
+      transitions: blockedTransitions,
+      beforeTransitionCount: beforeGate.transitions.length,
+    },
+  );
+
+  const recoveryRequestsBefore = tokenFixture.minimumRequests;
+  tokenFixture.setMinimumPolicy(makePolicy(ALLOWED_FLOORS));
+  await sleep(1_100);
+  const recovered = await clickRequiredUpdateCheck(page);
+  const gateCleared = await waitFor(
+    page,
+    `!document.getElementById("update-required-title")`,
+    15_000,
+  );
+  const recoveryPolicyRequests =
+    tokenFixture.minimumRequests - recoveryRequestsBefore;
+  check(
+    "a newer signed policy clears the live listening gate",
+    recovered && gateCleared && recoveryPolicyRequests > 0,
+    {
+      recovered,
+      gateCleared,
+      policyRequests: recoveryPolicyRequests,
+    },
+  );
+
+  tokenFixture.setMinimumPolicy(null);
+}
+
+async function captureMinimumScreenshot(page, artifactDir) {
+  const shot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(
+    path.join(artifactDir, "screenshot-mandatory-update-paused.png"),
+    Buffer.from(shot.data, "base64"),
+  );
+}
+
+/**
+ * Hosted-token checks (release builds). Each case seeds or removes the cache,
+ * then runs in a fresh app; the fixture's request counts show the app really
+ * downloaded the file under test. Failure modes they catch:
+ * - the app ignores ARLET_E2E_TOKEN_URL or the key, or still serves the
+ *   runtime env token (the served token is then not the fixture's);
+ * - a file with a bad signature is served, or it is refused but the verified
+ *   cache is not served in its place;
+ * - an older signed file replaces a newer cache (rollback);
+ * - a failed download blanks the app instead of serving the cache;
+ * - no cache and an unreachable fixture show no offline banner, or Reconnect
+ *   never downloads again once the fixture is back (the retry window stalls);
+ * - a signed-out launch with no cache shows no Try again on the welcome card,
+ *   shows the offline banner, or Try again never reaches the sign-in button;
+ * - a renewed file with a newer iat but an earlier exp loses to the cache
+ *   (the app orders files by (iat, exp));
+ * - the throwaway signing key or the fixture server outlives the run.
+ * Minimum-policy checks below cover signed deny/allow, tampering, offline
+ * cache behavior, recovery, and the UPDATE_REQUIRED token error.
+ * The served-token checks in run() cover the runtime env token and the origin
+ * claim.
+ */
+async function runHostedTokenChecks({
+  check,
+  tokenFixture,
+  profileRoot,
+  artifactDir,
+}) {
+  const cachePath = path.join(dataDirs().local, HOSTED_TOKEN_CACHE_FILE);
+  const { tokens, requests } = tokenFixture;
+  const seedCache = (bytes) => {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(cachePath, bytes);
+    return fileSha256(cachePath);
+  };
+  // The token the cache file holds, or null when it is missing or unreadable.
+  const cachedToken = () => {
+    try {
+      return JSON.parse(fs.readFileSync(cachePath, "utf8")).token ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const served = (result) => ({
+    ok: result.ok,
+    servedFingerprint:
+      typeof result.value === "string" ? tokenFingerprint(result.value) : null,
+    error: result.ok ? undefined : result.error,
+  });
+  const launch = (body) => withIsolatedApp({ profileRoot, tokenFixture }, body);
+
+  await hostedTokenCheck(
+    check,
+    "a bad signature is refused and the cached token is served",
+    async () => {
+      const cacheBefore = seedCache(tokenFixture.signFile(tokens.valid));
+      tokenFixture.setMode("badSignature");
+      const badBefore = requests.badSignature;
+      return launch(async (app) => {
+        const shell = await waitForShell(app.page);
+        const result = await settle(app.page, "get_developer_token");
+        const badRequests = requests.badSignature - badBefore;
+        const cacheUnchanged = fileSha256(cachePath) === cacheBefore;
+        return {
+          passed:
+            shell &&
+            result.ok &&
+            result.value === tokens.valid &&
+            badRequests > 0 &&
+            cacheUnchanged,
+          detail: {
+            shell,
+            ...served(result),
+            badFileRequests: badRequests,
+            cacheUnchanged,
+            expectedFingerprint: tokenFingerprint(tokens.valid),
+          },
+        };
+      });
+    },
+  );
+
+  await hostedTokenCheck(
+    check,
+    "an older signed file does not replace a newer cache",
+    async () => {
+      const cacheBefore = seedCache(tokenFixture.signFile(tokens.newer));
+      tokenFixture.setMode("older");
+      const olderBefore = requests.older;
+      return launch(async (app) => {
+        const shell = await waitForShell(app.page);
+        const result = await settle(app.page, "get_developer_token");
+        const olderRequests = requests.older - olderBefore;
+        const cacheUnchanged = fileSha256(cachePath) === cacheBefore;
+        return {
+          passed:
+            shell &&
+            result.ok &&
+            result.value === tokens.newer &&
+            olderRequests > 0 &&
+            cacheUnchanged,
+          detail: {
+            shell,
+            ...served(result),
+            olderFileRequests: olderRequests,
+            cacheUnchanged,
+            expectedFingerprint: tokenFingerprint(tokens.newer),
+          },
+        };
+      });
+    },
+  );
+
+  await hostedTokenCheck(
+    check,
+    "a renewed file with a newer iat replaces a cache with a later exp",
+    async () => {
+      // The cache's exp is later than the served file's, but its iat is older.
+      const cacheBefore = seedCache(tokenFixture.signFile(tokens.newer));
+      tokenFixture.setMode("renewed");
+      const renewedBefore = requests.renewed;
+      return launch(async (app) => {
+        const shell = await waitForShell(app.page);
+        const result = await settle(app.page, "get_developer_token");
+        const renewedRequests = requests.renewed - renewedBefore;
+        const cacheHoldsRenewed = cachedToken() === tokens.renewed;
+        return {
+          passed:
+            shell &&
+            result.ok &&
+            result.value === tokens.renewed &&
+            renewedRequests > 0 &&
+            cacheHoldsRenewed &&
+            fileSha256(cachePath) !== cacheBefore,
+          detail: {
+            shell,
+            ...served(result),
+            renewedFileRequests: renewedRequests,
+            cacheHoldsRenewed,
+            expectedFingerprint: tokenFingerprint(tokens.renewed),
+          },
+        };
+      });
+    },
+  );
+
+  await hostedTokenCheck(
+    check,
+    "fixture down without a cache shows the offline banner, and Reconnect recovers once the fixture is back",
+    async () => {
+      fs.rmSync(cachePath, { force: true });
+      // No banner without a signed-in cached library (see enterOfflineMode).
+      seedSignedInLibraryMeta();
+      tokenFixture.setMode("missing");
+      const missingBefore = requests.missing;
+      return launch(async (app) => {
+        const shell = await waitForShell(app.page);
+        const banner = await waitFor(
+          app.page,
+          `document.querySelector(".offline-banner")`,
+          60_000,
+        );
+        // Taken at the end of the banner wait: what the page shows when no
+        // banner appears.
+        const pageAtBannerWait = banner
+          ? null
+          : await app.page.evaluate(`return {
+              text: document.body.innerText.slice(0, 300),
+              musicKit: typeof window.MusicKit,
+              hash: location.hash,
+            };`);
+        const outage = await settle(app.page, "get_developer_token");
+        // The failed download opened the retry window. Reconnect is tried
+        // only after it has passed, so the retry really downloads.
+        await sleep(HOSTED_RETRY_WINDOW_MS + 1_000);
+        tokenFixture.setMode("valid");
+        const clicked = await app.page.evaluate(`
+          const button = document.querySelector(".offline-banner button");
+          if (!button) return false;
+          window.__ARLET_E2E_RECONNECT__ = 1;
+          button.click();
+          return true;`);
+        const reloaded =
+          clicked && (await waitForReconnectedApp(app.page, 90_000));
+        const bannerAfter = reloaded
+          ? await app.page.evaluate(
+              "return Boolean(document.querySelector('.offline-banner'));",
+            )
+          : null;
+        const result = await settle(app.page, "get_developer_token");
+        const outageMessage = outage.ok ? "" : String(outage.error ?? "");
+        return {
+          passed:
+            shell &&
+            banner &&
+            !outage.ok &&
+            /could not download/u.test(outageMessage) &&
+            clicked &&
+            reloaded &&
+            bannerAfter === false &&
+            result.ok &&
+            result.value === tokens.valid,
+          detail: {
+            shell,
+            bannerShown: banner,
+            outageMessageIsDownloadError: /could not download/u.test(
+              outageMessage,
+            ),
+            fixtureRequestsWhileDown: requests.missing - missingBefore,
+            reconnectClicked: clicked,
+            reloaded,
+            bannerAfterReconnect: bannerAfter,
+            pageAtBannerWait,
+            ...served(result),
+            expectedFingerprint: tokenFingerprint(tokens.valid),
+          },
+        };
+      });
+    },
+  );
+
+  await hostedTokenCheck(
+    check,
+    "signed out with no cache shows Try again on the welcome card, and Try again signs in once the fixture is back",
+    async () => {
+      fs.rmSync(cachePath, { force: true });
+      // Signed out: no signed-in cache, so the welcome card is the only retry.
+      clearSignedInLibraryMeta();
+      tokenFixture.setMode("missing");
+      const missingBefore = requests.missing;
+      return launch(async (app) => {
+        const shell = await waitForShell(app.page);
+        const tryAgain = await waitFor(
+          app.page,
+          WELCOME_TRY_AGAIN_SHOWN,
+          60_000,
+        );
+        const bannerShown = await app.page.evaluate(
+          "return Boolean(document.querySelector('.offline-banner'));",
+        );
+        const messageShown = await app.page.evaluate(
+          "return (document.querySelector('.welcome-card [role=\"status\"]')?.textContent ?? '').trim().length > 0;",
+        );
+        const outage = await settle(app.page, "get_developer_token");
+        // The failed download opened the retry window; Try again is tried
+        // only after it has passed, so the reload really downloads.
+        await sleep(HOSTED_RETRY_WINDOW_MS + 1_000);
+        const fixtureRequestsWhileDown = requests.missing - missingBefore;
+        tokenFixture.setMode("valid");
+        const clicked = await app.page.evaluate(WELCOME_TRY_AGAIN_CLICK);
+        const reloaded =
+          clicked && (await waitForReconnectedApp(app.page, 90_000));
+        const signInEnabled =
+          reloaded &&
+          (await waitFor(app.page, WELCOME_SIGN_IN_ENABLED, 60_000));
+        const result = await settle(app.page, "get_developer_token");
+        return {
+          passed:
+            shell &&
+            tryAgain &&
+            messageShown &&
+            bannerShown === false &&
+            fixtureRequestsWhileDown > 0 &&
+            clicked &&
+            reloaded &&
+            signInEnabled &&
+            result.ok &&
+            result.value === tokens.valid,
+          detail: {
+            shell,
+            tryAgainShown: tryAgain,
+            welcomeMessageShown: messageShown,
+            bannerShown,
+            outageMessageIsDownloadError: /could not download/u.test(
+              outage.ok ? "" : String(outage.error ?? ""),
+            ),
+            fixtureRequestsWhileDown,
+            tryAgainClicked: clicked,
+            reloaded,
+            signInEnabledAfterRetry: signInEnabled,
+            ...served(result),
+            expectedFingerprint: tokenFingerprint(tokens.valid),
+          },
+        };
+      });
+    },
+  );
+
+  // Policy checks use fresh processes after the main app shuts down.
+  await runMinimumVersionChecks({
+    check,
+    tokenFixture,
+    profileRoot,
+    artifactDir,
+  });
+
+  await hostedTokenCheck(
+    check,
+    "fixture down with a cache serves the cached token",
+    async () => {
+      const cacheBefore = seedCache(tokenFixture.signFile(tokens.valid));
+      await tokenFixture.stop();
+      return launch(async (app) => {
+        const shell = await waitForShell(app.page);
+        const result = await settle(app.page, "get_developer_token");
+        const configured = await waitFor(
+          app.page,
+          "window.MusicKit?.getInstance?.()",
+          60_000,
+        );
+        const cacheUnchanged = fileSha256(cachePath) === cacheBefore;
+        return {
+          passed:
+            shell &&
+            result.ok &&
+            result.value === tokens.valid &&
+            configured &&
+            cacheUnchanged,
+          detail: {
+            shell,
+            ...served(result),
+            musicKitConfigured: configured,
+            cacheUnchanged,
+            expectedFingerprint: tokenFingerprint(tokens.valid),
+          },
+        };
+      });
+    },
+  );
+}
+
 async function run() {
   processVerificationFailed = false;
   const realToken = process.argv.includes("--real-token");
-  const token = realToken
+  const realTokenValue = realToken
     ? String(process.env.MUSICKIT_DEVELOPER_TOKEN ?? "").trim()
-    : syntheticToken();
+    : "";
   const tokenMode = realToken ? "real" : "synthetic";
   const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
   const artifactDir = path.join(root, "e2e-artifacts", stamp);
@@ -1215,6 +2350,8 @@ async function run() {
   let runKeyMayExist = false;
   let musicRuntimeCapabilities;
   let buildProof;
+  let hostedTokenFixture;
+  let hostedTokenCleanup = null;
   let childSpawnError;
   let startupArguments = [];
   let webviewBrowserArguments = "";
@@ -1222,7 +2359,7 @@ async function run() {
   let webviewDiagnostics;
   let appProcessRecord;
   let childOutput = { stdout: "", stderr: "" };
-  const startedAt = new Date().toISOString();
+  let startedAt = new Date().toISOString();
   const onInterrupt = () => {
     interrupted = true;
     console.error("[e2e-app] Interrupted; stopping this isolated E2E process.");
@@ -1259,18 +2396,24 @@ async function run() {
     if (process.platform !== "win32") fail("Windows only");
     // Windows OpenSSH sessions are elevated and have no interactive desktop;
     // WebView2 fails there with "Invalid window handle" after a long wait.
-    if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT) {
+    if (isSshSession()) {
       fail(
         "cannot run in an SSH session (WebView2 has no desktop there); run it from a terminal at the machine's desktop",
       );
     }
-    if (!token) {
+    if (realToken && !realTokenValue) {
       fail("--real-token needs MUSICKIT_DEVELOPER_TOKEN (run via dotenv)");
     }
     const skipBuild = process.argv.includes("--skip-build");
-    if (!skipBuild) build(token, tokenMode);
-    buildProof = verifyE2eBuildProof(token, tokenMode, {
-      allowRefreshedSyntheticToken: skipBuild,
+    if (!skipBuild) build();
+    buildProof = verifyE2eBuildProof();
+    // The report's run interval covers scenarios; the separately recorded
+    // build proof must precede it to qualify for release publication.
+    startedAt = new Date().toISOString();
+    // Serves the token files every launch of this run downloads. Closed in
+    // the finally block, on every path.
+    hostedTokenFixture = await startHostedTokenFixture({
+      realToken: realTokenValue,
     });
 
     const running = spawnSync("tasklist", ["/FI", "IMAGENAME eq arlet.exe"], {
@@ -1318,15 +2461,11 @@ async function run() {
     ];
     webviewBrowserArguments = buildWebView2Args(...startupArguments);
     child = spawn(EXE, [], {
-      env: {
-        ...process.env,
-        MUSICKIT_DEVELOPER_TOKEN: RUNTIME_ENV_TOKEN,
-        ARLET_E2E_RUN_KEY: E2E_RUN_KEY,
-        ARLET_E2E_DATA_ROOT: profile.root,
-        WEBVIEW2_USER_DATA_FOLDER: path.join(profile.root, "webview"),
-        ...BACKGROUND_ENV,
-        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: webviewBrowserArguments,
-      },
+      env: appLaunchEnv({
+        profileRoot: profile.root,
+        tokenFixture: hostedTokenFixture,
+        webview2Args: webviewBrowserArguments,
+      }),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -1551,7 +2690,7 @@ async function run() {
           return { ok: false, error: String(error?.errorCode ?? error?.message ?? error).slice(0, 200) };
         }`);
       check(
-        "Apple accepts the embedded token from the release origin",
+        "Apple accepts the hosted token from the release origin",
         catalog.ok,
         catalog,
       );
@@ -1613,6 +2752,51 @@ async function run() {
       "corrupt settings restore backup (theme light, volume 0.37)",
       appearance.theme === "light" && Number(appearance.volume) === 0.37,
       appearance,
+    );
+    const legacyPreferences = await page.evaluate(`
+      return JSON.parse(await window.__TAURI_INTERNALS__.invoke("load_settings"));`);
+    check(
+      "native settings normalize legacy Allow and opt-in from the backup",
+      legacyPreferences.explicitContent === "auto" &&
+        legacyPreferences.explicitFix === false,
+      {
+        explicitContent: legacyPreferences.explicitContent ?? null,
+        explicitFix: legacyPreferences.explicitFix ?? null,
+      },
+    );
+    const legacySave = await page.evaluate(`
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const payload = {
+        ...JSON.parse(await invoke("load_settings")),
+        explicitContent: "allow",
+        explicitFix: true,
+      };
+      await invoke("save_settings", { json: JSON.stringify(payload) });
+      return JSON.parse(await invoke("load_settings"));`);
+    let legacyDiskSettings = null;
+    try {
+      legacyDiskSettings = JSON.parse(
+        fs.readFileSync(path.join(dataDirs().data, "settings.json"), "utf8"),
+      );
+    } catch {
+      // Details below show a failed normalization.
+    }
+    check(
+      "native settings do not persist legacy Allow or opt-in writes",
+      legacySave.explicitContent === "auto" &&
+        legacySave.explicitFix === false &&
+        legacyDiskSettings?.explicitContent === "auto" &&
+        legacyDiskSettings?.explicitFix === false,
+      {
+        loaded: {
+          explicitContent: legacySave.explicitContent ?? null,
+          explicitFix: legacySave.explicitFix ?? null,
+        },
+        disk: {
+          explicitContent: legacyDiskSettings?.explicitContent ?? null,
+          explicitFix: legacyDiskSettings?.explicitFix ?? null,
+        },
+      },
     );
 
     // Debug Mode: off by default, so startup wrote no log file. Turning it
@@ -1705,30 +2889,31 @@ async function run() {
     );
     await page.evaluate('location.hash = "#/home"; return true;');
 
-    // 1. Release serves the embedded token, never the runtime env.
+    // 1. Release serves the hosted token, never the runtime env token. The
+    // fixture answers with the token it signed, so a match shows that
+    // ARLET_E2E_TOKEN_URL and the key were honored. Failure modes: the app
+    // serves MUSICKIT_DEVELOPER_TOKEN, or a token from another source, or a
+    // token carrying an origin claim (checked just below). Refusal and caching
+    // cases are in runHostedTokenChecks.
     const served = await settle(page, "get_developer_token");
-    const embeddedTokenMatchesBuild =
-      served.ok &&
-      typeof served.value === "string" &&
-      tokenFingerprint(served.value) === buildProof.tokenFingerprint;
-    const embeddedTokenMode =
-      typeof served.value === "string"
-        ? detectTokenMode(served.value)
-        : "unknown";
+    const servedMatchesFixture =
+      served.ok && served.value === hostedTokenFixture.tokens.valid;
     check(
-      "release serves build-embedded token",
-      embeddedTokenMatchesBuild &&
-        embeddedTokenMode === buildProof.tokenMode &&
-        served.value !== RUNTIME_ENV_TOKEN,
+      "release serves the hosted token, never the runtime env token",
+      servedMatchesFixture && served.value !== RUNTIME_ENV_TOKEN,
       {
         ok: served.ok,
-        matchesEmbedded: embeddedTokenMatchesBuild,
-        tokenMode: embeddedTokenMode,
-        matchesTokenMode: embeddedTokenMode === buildProof.tokenMode,
+        matchesFixture: servedMatchesFixture,
+        servedFingerprint:
+          typeof served.value === "string"
+            ? tokenFingerprint(served.value)
+            : null,
+        fixtureFingerprint: tokenFingerprint(hostedTokenFixture.tokens.valid),
+        fixtureRequests: hostedTokenFixture.requests.valid,
       },
     );
     // Apple refuses library (/v1/me) requests from an origin-restricted
-    // token (0.1.0), so the shipped token must carry none.
+    // token (0.1.0), so the served token must carry none.
     let servedOrigin = "unreadable";
     try {
       servedOrigin =
@@ -1738,9 +2923,11 @@ async function run() {
       // Left as "unreadable" so the check fails.
     }
     check(
-      "embedded token has no origin claim",
+      "hosted token has no origin claim",
       served.ok && servedOrigin === null,
-      { origin: servedOrigin },
+      {
+        origin: servedOrigin,
+      },
     );
 
     // 6. Windows build via registry, async command.
@@ -1985,9 +3172,12 @@ async function run() {
       { onlineReloaded, offlineAgain },
     );
 
-    // 11b. An expired embedded token: the update notice shows, not the
-    // offline banner (its Reconnect could never work). The token command is
-    // answered with the release-build error through Tauri's IPC transport.
+    // 11b. An expired token: the expiry notice shows, and the cached library
+    // stays available with the offline banner, whose Reconnect downloads a
+    // fresh token. Failure modes: the expiry is read from the message text,
+    // not the error code; an expired token blanks the library. The token
+    // command is answered with the release build's expiry error through
+    // Tauri's IPC transport.
     await page.send("Page.enable");
     const expiredScript = await page.send(
       "Page.addScriptToEvaluateOnNewDocument",
@@ -2003,13 +3193,19 @@ async function run() {
       `document.querySelector(".token-expiry-notice")?.textContent.includes("expired")`,
       30_000,
     );
+    const expiredBanner = await waitFor(
+      page,
+      `document.querySelector(".offline-banner")`,
+      30_000,
+    );
     const expiredView = await page.evaluate(`return {
       offlineBanner: Boolean(document.querySelector(".offline-banner")),
+      cachedRow: document.body.textContent.includes("Cached Song"),
       notice: document.querySelector(".token-expiry-notice")?.textContent ?? null,
     };`);
     check(
-      "an expired embedded token shows the update notice, not the offline banner",
-      expiredNotice && !expiredView.offlineBanner,
+      "an expired token shows the expiry notice and the cached library offline",
+      expiredNotice && expiredBanner && expiredView.cachedRow,
       expiredView,
     );
     await page.evaluate(
@@ -2194,26 +3390,12 @@ async function run() {
     await page.evaluate(openReset);
     await waitFor(page, `document.querySelector("[role=alertdialog]")`, 5_000);
     await page.evaluate(clickInDialog("Reset and restart"));
-    page.close();
-    page = undefined;
     // request_restart exits this process and starts a new one with the same
     // environment, so the debugging port comes back on the new webview.
-    const restartDeadline = Date.now() + 30_000;
-    while (Date.now() < restartDeadline && processAlive(child.pid)) {
-      await sleep(250);
-    }
-    const oldProcessExited = !processAlive(child.pid);
-    await sleep(1000);
-    const restarted = await findPageTarget({
-      port: DEBUG_PORT,
-      timeoutMs: 30_000,
-    });
-    page = connectCdp(restarted.webSocketDebuggerUrl);
-    await page.opened;
+    const resetRestart = await reconnectAfterRestart({ page, pid: child.pid });
+    page = resetRestart.page;
+    const oldProcessExited = resetRestart.exited;
     appProcessRecord = readAppProcessRecord();
-    if (!FOREGROUND) {
-      await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
-    }
     const restartedShell = await waitFor(
       page,
       `document.querySelector(".app-shell .player-bar")`,
@@ -2291,18 +3473,7 @@ async function run() {
 
     // Exercise application behavior with a deterministic provider. The
     // fixture is injected only by DevTools; production code has no test hook.
-    await page.send("Network.enable");
-    await page.send("Network.setBlockedURLs", {
-      urls: ["*js-cdn.music.apple.com*"],
-    });
-    await page.send("Page.enable");
-    const fixtureScript = await page.send(
-      "Page.addScriptToEvaluateOnNewDocument",
-      { source: musicFixtureSource },
-    );
-    await page.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: desktopEventRecorderSource,
-    });
+    let fixtureScript = await injectMusicFixture(page);
     await page.evaluate('location.hash = "#/home";');
     await page.send("Page.reload", { ignoreCache: true });
     await sleep(1000);
@@ -2345,20 +3516,65 @@ async function run() {
         const scenario = scenarioByName.get(name);
         if (!scenario) continue;
         try {
+          // A scenario that lifted the CDN block (or a restart that left it
+          // off) must not hand the next scenario the real MusicKit.
+          await blockFixtureUrls(page);
           // A menu left open by the previous scenario would intercept clicks.
           await page.evaluate(
             'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;',
           );
+          // The isolated app's own process, so native window helpers never
+          // touch another Arlet window open on this desktop.
+          let scenarioPid = runningArletPid();
           await scenario({
             page,
             check,
-            // The isolated app's own process, so native window helpers never
-            // touch another Arlet window open on this desktop.
-            appPid: runningArletPid(),
+            appPid: scenarioPid,
             dataDir: dataDirs().data,
             logDir: dataDirs().logs,
             profileRoot: dataDirs().root,
             artifactDir,
+            tokenFixture: hostedTokenFixture,
+            // A real process restart. The fixture is installed again in the
+            // new process, which the scenario continues on. The optional
+            // fixture options are applied before the app's first script runs.
+            restartApp: async (oldPage, fixtureOptions) => {
+              const restarted = await reconnectAfterRestart({
+                page: oldPage,
+                pid: scenarioPid,
+              });
+              page = restarted.page;
+              // A second restart in this scenario waits on the new process.
+              scenarioPid = runningArletPid();
+              appProcessRecord = readAppProcessRecord();
+              fixtureScript = await injectMusicFixture(page);
+              let injection;
+              if (fixtureOptions) {
+                injection = await page.send(
+                  "Page.addScriptToEvaluateOnNewDocument",
+                  {
+                    source: `window.__ARLET_E2E_MUSIC__?.configure(${JSON.stringify(fixtureOptions)});`,
+                  },
+                );
+              }
+              let ready;
+              try {
+                await page.send("Page.reload", { ignoreCache: true });
+                await sleep(1000);
+                ready = await waitFor(
+                  page,
+                  `window.__ARLET_E2E_MUSIC__ && document.querySelector(".app-shell .player-bar")`,
+                  30_000,
+                );
+              } finally {
+                if (injection) {
+                  await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+                    identifier: injection.identifier,
+                  });
+                }
+              }
+              return { page, exited: restarted.exited, ready };
+            },
           });
         } catch (error) {
           check(`${name} completes`, false, String(error?.message ?? error));
@@ -2416,17 +3632,11 @@ async function run() {
     // ask for it again.
     const relaunchWebView2Args = buildWebView2Args(...BACKGROUND_SWITCHES);
     const relaunch = spawn(EXE, [], {
-      env: {
-        ...process.env,
-        MUSICKIT_DEVELOPER_TOKEN: RUNTIME_ENV_TOKEN,
-        ARLET_E2E_RUN_KEY: E2E_RUN_KEY,
-        ARLET_E2E_DATA_ROOT: profile.root,
-        WEBVIEW2_USER_DATA_FOLDER: path.join(profile.root, "webview"),
-        ...BACKGROUND_ENV,
-        ...(relaunchWebView2Args && {
-          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: relaunchWebView2Args,
-        }),
-      },
+      env: appLaunchEnv({
+        profileRoot: profile.root,
+        tokenFixture: hostedTokenFixture,
+        webview2Args: relaunchWebView2Args,
+      }),
       stdio: "ignore",
       windowsHide: true,
     });
@@ -2598,6 +3808,15 @@ async function run() {
         legacyLeft: fs.existsSync(legacyDb),
       },
     );
+
+    // Hosted-token cases start fresh apps, so they run once the main app has
+    // stopped (a single-instance app cannot be relaunched while it runs).
+    await runHostedTokenChecks({
+      check,
+      tokenFixture: hostedTokenFixture,
+      profileRoot: profile.root,
+      artifactDir,
+    });
   } catch (error) {
     const native = profile
       ? readTestLog()
@@ -2674,6 +3893,23 @@ async function run() {
         check("isolated app process stops before profile cleanup", false, {
           error: String(error?.message ?? error),
         });
+      }
+    }
+    // The fixture closes last, after the apps above were stopped.
+    if (hostedTokenFixture) {
+      try {
+        hostedTokenCleanup = await hostedTokenFixture.close();
+        check(
+          "throwaway signing key and fixture server are removed",
+          hostedTokenCleanup.serverStopped && hostedTokenCleanup.keyRemoved,
+          hostedTokenCleanup,
+        );
+      } catch (error) {
+        check(
+          "throwaway signing key and fixture server are removed",
+          false,
+          String(error?.message ?? error),
+        );
       }
     }
     if (runKeyMayExist) {
@@ -2790,28 +4026,33 @@ async function run() {
       String(error?.message ?? error),
     );
   }
-  const commitResult = spawnSync("git", ["rev-parse", "HEAD"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  const status = spawnSync("git", ["status", "--porcelain"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  const dirty = (status.stdout ?? "").trim().length > 0;
+  const checkout = releaseCheckoutState();
+  const dirty = checkout.dirtyWorktree;
   const report = {
     passed: checks.length > 0 && checks.every((entry) => entry.passed),
     finishedAt: new Date().toISOString(),
     startedAt,
-    commit: commitResult.stdout?.trim() ?? "",
+    commit: checkout.commit,
     dirtyWorktree: dirty,
     host: `${os.type()} ${os.release()} ${os.arch()}`,
+    platform: process.platform,
+    sshSession: isSshSession(),
     binary,
     e2eBuild: buildProof ?? null,
     tokenMode,
     selectedScenarios,
+    scenarioCount: selectedScenarios.length,
     fullSuite,
-    releaseProofEligible: fullSuite,
+    releaseProofEligible:
+      fullSuite &&
+      !scenarioSelectionError &&
+      process.platform === "win32" &&
+      !isSshSession() &&
+      !dirty &&
+      buildProof?.feature === "e2e" &&
+      buildProof?.commit === checkout.commit &&
+      buildProof?.dirtyWorktree === false &&
+      buildProof?.sha256 === binary.sha256,
     scenarioSelectionError,
     musicFixtureSeed: MUSIC_FIXTURE_SEED,
     musicRuntimeCapabilities,
@@ -2829,6 +4070,12 @@ async function run() {
         ? "webview-diagnostics.json"
         : null,
       processOutput: "browser-process.log",
+      // Requests the fixture answered, by mode. No token or key is recorded.
+      hostedTokenRequests: hostedTokenFixture?.requests ?? null,
+      hostedMinimumVersionRequests: hostedTokenFixture?.minimumRequests ?? null,
+      minimumPolicyRequestPath:
+        hostedTokenFixture?.minimumPolicyRequestPath ?? null,
+      hostedTokenCleanup,
     },
     checks,
   };

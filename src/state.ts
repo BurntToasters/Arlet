@@ -55,6 +55,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   trayIcon: true,
   launchAtStartup: false,
   debugMode: false,
+  explicitContent: "auto",
 };
 
 const initialPlaybackState: PlaybackState = {
@@ -722,6 +723,11 @@ export function removeRecentSearch(term: string): void {
 export function clearRecentSearches(): void {
   writeRecentSearches([]);
   setSearchState({ recent: [] });
+}
+
+/** Shows the saved terms again after a restart, once the account is signed in. */
+export function restoreRecentSearches(): void {
+  setSearchState({ recent: readRecentSearches() });
 }
 
 /**

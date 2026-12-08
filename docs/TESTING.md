@@ -18,18 +18,18 @@ reachable.
 ## Native app E2E
 
 `npm run test:e2e:app` (Windows only) builds a release binary into
-`src-tauri/target/e2e` with the `e2e` Cargo feature and a synthetic MusicKit
-token, launches the app with WebView2 remote debugging, and drives it over the
-DevTools Protocol. Every run gets a new marked root under the system temp
+`src-tauri/target/e2e` with the `e2e` Cargo feature, starts the local token
+fixture described under "Hosted MusicKit token", launches the app with WebView2
+remote debugging, and drives it over the DevTools Protocol. Every run gets a new marked root under the system temp
 folder. The harness passes that exact root through `ARLET_E2E_DATA_ROOT`; Rust
 stores app data, local cache, logs, and WebView2 storage in separate children
 of it. It does not override `APPDATA` or `LOCALAPPDATA`, move real profiles, or
 delete unmarked folders. The E2E binary rejects a missing or invalid root
 before startup can use a Known Folder path, and normal release builds ignore
-the E2E variable. `--skip-build` requires a SHA-256 proof that the binary was
-built with the E2E feature and matching token mode. The proof stores only a
-token fingerprint, never the token; synthetic-token runs verify against the
-fingerprint from the build because each fresh synthetic token has a new expiry.
+the E2E variable. `--skip-build` requires a SHA-256 proof, written by the build
+step, that the binary was built with the E2E feature. The proof records the
+feature, the build time, and the binary's SHA-256. The binary embeds no token,
+so the proof records no token mode or fingerprint.
 
 The suite writes `e2e-artifacts/<timestamp>/report.json` (binary SHA-256,
 commit, startup arguments, process exit/error, and per-check results),
@@ -86,7 +86,8 @@ is logged, and a pruning failure is logged as a warning without failing the run.
 
 Failure modes it covers:
 
-1. A release build cannot embed the token, or serves the runtime env instead.
+1. A release build serves the runtime env instead of the hosted token, or
+   serves a token that failed verification (see "Hosted MusicKit token").
 2. The window never renders its shell.
 3. A corrupt `settings.json` silently resets preferences (backup ignored).
 4. A long multibyte log entry panics and aborts the process.
@@ -114,7 +115,10 @@ marker, removes it only after the E2E app exits, and never kills another
 attempts cleanup. A hard kill can leave only that run's marked temp profile;
 it cannot move or alter the real Arlet profile.
 
-The account-session scenario separately rejects `library_cache_clear`,
+The account-session scenario verifies that an expired session keeps local data
+until reauthorization, then checks that both expired-session and healthy
+**Sign in again** popups clear pins and the saved queue before the selected
+account is loaded. It separately rejects `library_cache_clear`,
 `delete_pins`, and `delete_playback_session`, reloads the app, and verifies the
 previous library, pins, and queue remain hidden behind the durable account
 fence. In the marked test data directory, `e2e-account-clear-fault.json` holds
@@ -153,25 +157,84 @@ of the shell, or still has a fixture hold, delay, or rejection set. The runner
 then restores those fixture controls to defaults but does not repair app state,
 so the failing check names the scenario that leaked.
 
+Scenarios must restore network blocks with `blockFixtureUrls` from
+`scripts/e2e-helpers.js`, never `Network.setBlockedURLs` with `urls: []`, because
+the fixture depends on Apple's CDN block and lifting it lets the real MusicKit load
+on the next reload. The runner re-applies the fixture block before every scenario.
+
 It also writes `screenshot-offline.png`. CI runs this gate on Windows x64 and
 uploads the report as the `e2e-report` artifact.
 
-`npm run test:e2e:app:real` embeds the real `MUSICKIT_DEVELOPER_TOKEN` from
-`.env` instead and adds a check that Apple's catalog API accepts it from the
-release origin and that it carries no `origin` claim. That proves the token
-on this machine; `release:preflight` checks the release VM's token against
-Apple separately. Library (`/v1/me`) requests need a signed-in user, so
-confirm them by hand on an installed build.
-
-Release token age:
-
-- The weekly canary warns 150 days after the latest stable release, assuming
-  its token was freshly minted for 180 days. A release built with an older
-  pasted token (30 days left passes the build) stops playback for everyone
-  before the canary warns. `release:preflight` now requires 150 days left.
-  The E2E binary then contains that token; it stays in `src-tauri/target/e2e`.
+`npm run test:e2e:app:real` (`--real-token`) serves the real `.env` token through
+the hosted-token fixture (see "Hosted MusicKit token"). The main flow then
+checks that Apple's catalog API accepts it from the release origin. That proves
+the token on this machine; `npm run token:check` and `release:preflight` check
+the live hosted file against Apple separately. Library (`/v1/me`) requests need
+a signed-in user, so confirm them by hand on an installed build.
 
 It does not sign in to Apple Music or play protected audio.
+
+## Hosted MusicKit token
+
+Release builds download their developer token at launch (see
+`docs/SECURITY.md`). The native suite starts `scripts/e2e-hosted-token.js`, a
+fixture on `127.0.0.1` that serves token files in the hosted shape
+(`{ version, token, signature }`). Each run generates two throwaway minisign
+keys in a private temp folder: one signs the served files, and an impostor key
+signs the bad-signature file. Every E2E launch gets `ARLET_E2E_TOKEN_URL` and
+`ARLET_E2E_TOKEN_PUBKEY` for this run's fixture. Only E2E-feature builds read
+those variables, and only loopback HTTP is accepted.
+
+The main flow runs these checks in the main app:
+
+- `release serves the hosted token, never the runtime env token`: the token the
+  app serves is the fixture's, not `MUSICKIT_DEVELOPER_TOKEN`.
+- `hosted token has no origin claim`.
+- `an expired token shows the expiry notice and the cached library offline`:
+  the token command is answered with the release build's expiry error
+  (`{ code: "TOKEN_EXPIRED", message }`), and the page reloads in the same
+  app. The notice, the offline banner, and the cached library all show.
+
+The app downloads once per process (again only when its token is within 14
+days of expiry), so the next checks each start a fresh app
+and stop it before the next one starts. They run after the main app has
+stopped:
+
+- `a bad signature is refused and the cached token is served`
+- `an older signed file does not replace a newer cache`
+- `a renewed file with a newer iat replaces a cache with a later exp`: the
+  cache holds a token with an older iat and a later exp. The fixture serves a
+  renewed file with a newer iat and an earlier exp, and the app must serve it
+  and write it to the cache. The app orders files by `(iat, exp)`.
+- `fixture down with a cache serves the cached token`: the fixture's listener is
+  closed before the launch, so the download is refused.
+- `fixture down without a cache shows the offline banner, and Reconnect recovers once the fixture is back`:
+  the cache is removed and the fixture answers 404 at first. After the 10 s
+  retry window, it serves the valid file, and Reconnect loads the app with the
+  token.
+- `signed out with no cache shows Try again on the welcome card, and Try again signs in once the fixture is back`:
+  the signed-in library marker is removed, so the app is signed out with no
+  cache. The welcome card shows the error and a Try again button, with no
+  offline banner. After the 10 s retry window, the fixture serves the valid
+  file, and Try again reloads the app to an enabled "Sign in to Apple Music"
+  button.
+
+Cleanup runs last, after every app has stopped. The fixture closes then, and
+`throwaway signing key and fixture server are removed` requires the listener to
+be stopped and the key folder deleted.
+
+`npm run test:e2e:app:real` (`--real-token`) serves the real `.env` token as the
+fixture's valid file, signed with the run's throwaway key. The token is never
+printed. The older, newer, and bad-signature files keep synthetic tokens. The
+main flow also checks `Apple accepts the hosted token from the release origin`.
+The Rust tests in `src-tauri/src/hosted_token.rs` cover the download, signature,
+policy, and cache failure modes, with fixtures in
+`src-tauri/tests/fixtures/hosted-token/`.
+
+The weekly canary's `hosted-token` job runs `npm run token:check`, which fails
+below 45 days left or when Apple rejects the live file. `release:preflight` also
+verifies the signature. Neither runs in the native suite; see
+`docs/RELEASE.md`.
 
 ## Song navigation and playlist playback
 
@@ -561,9 +624,8 @@ closing the window quits.
   up to 30 seconds of position and a pending volume change are lost.
   (Code-reviewed: both now run the same save the quit check covers; an
   update install needs a published release.)
-- An expired embedded developer token shows "You're offline" with a Reconnect
-  button that fails forever; the token notice never appears because the
-  expiry is only known after MusicKit started.
+- An expired developer token shows "You're offline" with a Reconnect button
+  that fails forever, instead of the restart notice.
 
 ## Stream handoff and sign-in expiry
 
@@ -589,8 +651,9 @@ closing the window quits.
   positive.
 - Expiry verification hammers Apple: more than one probe per cooldown, or
   `/v1/me` requests keep going out while expired.
-- An expired sign-in deletes the library cache, pins, saved queue, or
-  recents.
+- Expiry itself deletes the library cache, pins, saved queue, or recents.
+- A successful Sign in again reuses old pins or the parked queue, whether the
+  popup starts from an expired or a healthy session.
 - "Sign in again" reuses the stale token and never opens the sign-in window.
   Or the `authorizationStatusDidChange` caused by its own `unauthorize()` is
   treated as a revocation.
@@ -1378,8 +1441,9 @@ Code-reviewed, no E2E:
   at 2000 with oldest-first eviction that skips in-flight entries. Reaching
   2000 distinct lookups in one session is not practical in the fixture.
 - Token-expiry notice in the stack (item 11): `developerTokenExpiresAt` comes
-  from the embedded developer token in a release build, and the suite cannot
-  change it. The suite checks only the `.notice-stack` container.
+  from the hosted token's `exp` in a release build. The hosted-token checks
+  show the notice alone; the stacking check covers only the `.notice-stack`
+  container.
 
 Second audit (spec items 1 to 5). Items 1 and 2 are driven by the native
 suite (`scripts/e2e-audit-fixes.js`, checks `re-auth failures`, `lost token`
@@ -1901,6 +1965,142 @@ existing Home, curator, label, and activity checks staying green. They have no
 new check. Failure mode 18 is guarded by the polish scenario waiting for the
 theme transition before its dark screenshots.
 
+## Explicit content
+
+The `explicit-content` scenario in `scripts/e2e-explicit-content.js` covers the
+retired Allow setting and Arlet's local Clean queue filter. Run it with
+`node scripts/e2e-app.js --scenarios explicit-content` after a matching
+E2E-feature build is available.
+
+The scenario writes the legacy `explicitContent: "allow"` and
+`explicitFix: true` values through the native settings command, reloads the
+app, and verifies they normalize to Auto with no Allow option or consent
+control. It also checks that Clean filters explicit or unverified entries
+from an already-playing queue, preserves tracks rated clean, and never
+substitutes a different recording. The fixture trace confirms these paths never change
+MusicKit's account policy. In Auto, a `CONTENT_RESTRICTED` failure is described
+as a MusicKit restriction without guessing which account control caused it.
+
+The restricted-account checks run after those, with `configure({ restricted:
+true })` and explicit songs in Fixture Playlist. A Play in Auto whose queue the
+fixture trims starts the first song MusicKit kept at or after the clicked row,
+shows the explicit-skip notice, and sends no second `setQueue`. The last case
+marks every playlist song explicit, so the restriction empties the queue; a Play
+from the last song then fails with the restricted-song error, with one
+`setQueue` and no auto-skip notice. The fixture matches live MusicKit in two ways: an
+integer `startWith` keeps its start item by ID through the filtered queue, and
+a `setQueue` that the restriction empties records a `CONTENT_RESTRICTED`
+`playbackError` and emits `mediaPlaybackError` before it resolves. One known
+difference: when the start item itself is removed, live leaves the position at
+-1, while the fixture clamps it to 0.
+
+Two more restricted cases run after those. With shuffle on, a Play from the
+explicit last row of Fixture Playlist starts a kept song, shows the one-song
+skip notice, and shows no restricted-song error; the shuffled batch no longer
+decides the start. The long playlist case plays `playlist-big` from its first
+row with `big-0115` (the last song of the first refill) explicit. After the
+refill, the Up Next rest note still counts unqueued songs, `big-0115` is not
+queued, and the app log records the insert's removal and no "Queue was
+replaced" line. That log check turns Debug Mode on for its run and restores the
+saved value afterwards, since the app writes arlet.log only with it on.
+
+The legacy override helper remains unimported by production code. The scenario
+checks rendered options, persisted legacy settings, queue transitions, and the
+absence of account-policy writes; it does not claim that a fixture proves
+Apple's protected playback behavior.
+
+## Mandatory update
+
+`runMandatoryUpdatePlayback` in `scripts/e2e-app.js` is the `mandatory-update`
+scenario. In the full suite it runs after `explicit-content` and before
+`session-restore`, which signs out. It drives the token fixture's signed
+minimum-version policy (`tokenFixture.setMinimumPolicy`), so it needs no Apple
+account and plays only the fixture.
+
+The scenario starts Fixture Album with **Play all**, then publishes a signed
+policy whose beta floor is `99.0.0-beta.1`, opens Settings, and clicks **Check
+now**. With the update-required dialog up, it checks that:
+
+- playback pauses and the Windows media session disables play, next, and
+  previous;
+- Ctrl+ArrowRight, the in-page Play and Next buttons, and the
+  `windows-media-control` play and next events cause no play or next transition
+  in the MusicKit fixture;
+- Escape does not dismiss the dialog;
+- the app fetched the policy again while the gate was shown.
+
+It then publishes a newer signed policy with beta floor `0.0.0-beta.1`, which
+turns enforcement off for the beta family, clicks **Check for updates** in the
+dialog, and expects the dialog to clear after another policy fetch. The policy
+is reset to `null` at the end.
+
+Checks recorded:
+
+- `mandatory-update scenario loads its playback fixture` (recorded only when
+  the album does not load);
+- `mandatory-update scenario starts active playback`;
+- `required policy pauses playback and blocks keyboard, app, and Windows media controls`;
+- `a newer signed policy clears the live listening gate`.
+
+The scenario writes `screenshot-mandatory-update-paused.png` to the artifact
+folder while the dialog is open. Its check details, including the fixture
+transitions, media-session state, and policy request counts, are in
+`report.json`.
+
+## Cloud resilience
+
+`runCloudResilience` in `scripts/e2e-cloud-resilience.js` is the
+`cloud-resilience` scenario. In the full suite it runs after `explicit-content`
+and before `mandatory-update`. It answers `get_developer_token` through an init
+script that reads a `sessionStorage` entry on each call (the IPC request is
+caught at `ipc.localhost`), and it shortens only the five-minute minimum-version
+poll. It needs no Apple account and plays only the fixture.
+
+Failure modes it guards against:
+
+- An expired developer token marks the sign-in expired: the "Sign in again"
+  notice or "Sign in needed" appears, or pins are cleared.
+- The expiry notice does not show "expired" with Reconnect at the token's
+  boundary.
+- A failed token command at startup shows no offline banner, or no recovery
+  tick reloads once the command works. The window is 75 s: the first tick is
+  30 s after the failure.
+- A required update leaves the window in the mini player, the dialog's three
+  actions fall outside the viewport, or a newer signed policy does not clear
+  the gate.
+
+The checks, in order:
+
+1. `expired developer token does not expire the sign-in`: a synthetic token
+   with `exp` about 25 s after the reload. After it expires, the connection
+   menu's **Refresh current view** runs with `/v1/me` refused as 401. Expects
+   the expiry notice (text with "expired" and a Reconnect button), no
+   "Sign in again" notice, no "Sign in needed", and the pins kept in the
+   sidebar and on disk.
+2. `failed token command recovers without a click`: the command fails with
+   `NETWORK`, which shows `.offline-banner`. The flag is cleared in the page
+   without a click, and the recovery tick reloads the app within 75 s. Expects
+   MusicKit configured and the title "Connected".
+3. `required update leaves the mini player`: enters mini mode with **Play all**
+   playing, publishes a signed policy with beta floor `99.0.0-beta.1`, and
+   waits for the shortened poll. Expects the normal shell and the update dialog,
+   with **Check for updates**, **Download manually**, and **Quit Arlet** inside
+   the window viewport.
+4. `a newer signed policy clears the required-update gate`: publishes
+   `0.0.0-beta.1`, clicks **Check for updates**, and expects the dialog gone.
+
+Every injection is removed, the policy is relaxed and then unset, and the app
+reloads signed in before the scenario ends. A final check,
+`cloud resilience ends signed in and healthy for the next scenario`, records
+that state.
+
+The scenario writes `screenshot-cloud-resilience-token-expired.png`,
+`screenshot-cloud-resilience-offline.png`,
+`screenshot-cloud-resilience-recovered.png`, and
+`screenshot-cloud-resilience-update-mini.png` to the artifact folder. Its
+details, including the recovery time, the `/v1/me` probes after expiry, and the
+dialog rectangles, are in `report.json`.
+
 ## Release-only evidence
 
 The following checks require a Windows release environment and are kept out of
@@ -1918,6 +2118,10 @@ the deterministic smoke gate:
   provider-account fixtures.
 - Apple developer-token/account credentials are required for the manual
   MusicKit authorization and protected full-track playback matrix.
+- Publishing the hosted token (`npm run token:publish`) needs the Spaces and
+  doctl credentials and the live CDN, so no E2E run covers it. After each
+  publish, run `npm run token:check`, then restart an installed build and
+  confirm that Library loads.
 - The Windows SMTC flyout and hardware media keys need a real desktop: the
   timeline seek, shuffle and repeat buttons (and whether Windows shows them),
   and Play, Pause, Next, and Previous with the app unfocused or minimized.

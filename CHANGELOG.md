@@ -5,7 +5,7 @@
 
 | <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/windows.png" /> Windows                                                                                            | <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/mac.png" /> macOS | <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/linux.png" /> Linux |
 | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------- |
-| **EXE:** [x64](https://github.com/BurntToasters/Arlet/releases/download/v0.4.0/Arlet-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Arlet/releases/download/v0.4.0/Arlet-Windows-arm64.exe) |                                                                                                         |                                                                                                           |
+| **EXE:** [x64](https://github.com/BurntToasters/Arlet/releases/download/v0.5.0/Arlet-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Arlet/releases/download/v0.5.0/Arlet-Windows-arm64.exe) |                                                                                                         |                                                                                                           |
 
 > Arlet requires Windows 10 version 22H2 (build 19045) or newer.
 
@@ -22,6 +22,30 @@
 ### ℹ️ Enjoying Arlet? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 
 Arlet! An Apple Music client for Windows built on Tauri V2!
+
+## Changes in `v0.5.0:`
+
+- **NEW - Apple Music access refresh:** Arlet now downloads its Apple Music developer token at launch instead of including it in the app. I can renew it without shipping an app update! The last valid copy is kept locally if the download fails. This applies to `v0.5.0` and newer; `v0.4.0` and older still use the token they shipped with.
+- **NEW - Required updates:** Arlet can now require an update when a release has a serious issue, and shows an Update required prompt with a Check for updates button.
+- **Fix:** On accounts that restrict explicit content, Play starts the next playable song and shows how many explicit songs were skipped, including with Shuffle on.
+- **Fix:** Long playlists keep their remaining songs on accounts that restrict explicit content.
+- **Fix:** Recent searches are shown again after a restart.
+- **Fix:** The 4-hour inactivity pause now counts across song changes.
+- **Fix:** An unreadable settings file is no longer replaced by default settings; changes are not saved until it can be read.
+- **UI:** Added an Explicit content setting (Auto or Clean) in Playback. Clean skips explicit and unverified songs without substituting another song.
+- **UI:** Updated the Apple Music access notice to ask you to restart Arlet when access is close to expiring or has expired. Reconnect can also pick up renewed access while Arlet is running.
+- **UI:** Updated connection errors so you can still browse your cached library when Apple Music access cannot be downloaded or has expired. Without a cached library, the welcome screen shows the error and a Try again button.
+- **Security:** Added a Tauri-key-signed minimum-version policy. Release builds retain the last verified policy when offline; update installs still verify signed Tauri metadata and artifacts.
+- **Security:** Bounded local settings and pinned-playlist reads.
+- **Security:** Signing in again clears account data from the previous session.
+- **Security:** Updated URL parsing for a RustSec advisory and removed origin formatting from rejected navigation logs.
+- **Security:** Added signature verification for downloaded and cached Apple Music tokens. Modified, expired, or incorrectly signed tokens are rejected, and older tokens cannot replace a newer cached copy.
+- **Security:** Added a size limit across the library cache and log rotation for native crash logs so they cannot keep growing indefinitely.
+- **Security:** Updated SQLite to address a security advisory.
+- **Codebase:** Added signed token publishing through DigitalOcean Spaces and CDN cache clearing. Release preparation checks whether the hosted token needs renewing, and the weekly check now verifies the live token instead of the age of the latest release.
+- **Codebase:** Pull requests into `main` now check that `CHANGELOG.md` has a valid release-notes section for the version being released.
+- **Testing:** Added E2E coverage for hosted token downloads, offline startup, invalid tokens, and reconnecting after access is renewed.
+- **PKG:** Updated packages.
 
 ## Changes in `v0.4.0:`
 

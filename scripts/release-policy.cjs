@@ -92,6 +92,54 @@ function assertStableReleaseOverridesAllowed(
   }
 }
 
+const STABLE_CORE_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const BETA_TAG_PATTERN =
+  /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-beta\.((?:0|[1-9]\d*))$/;
+
+function parseCore(version) {
+  const match = STABLE_CORE_PATTERN.exec(String(version ?? ""));
+  return match ? match.slice(1).map((part) => BigInt(part)) : null;
+}
+
+function compareCores(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) {
+      return left[index] < right[index] ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+// Returns the newest published beta (bare version, e.g. "0.2.0-beta.10")
+// strictly above stableVersion, or null. A stable version sits above its own
+// betas, so an equal core does not qualify. Throws on a non-canonical stable
+// version or a non-array releases value so callers fail closed.
+function newestPublishedBetaAbove(stableVersion, releases) {
+  const stableCore = parseCore(stableVersion);
+  if (!stableCore) {
+    throw new Error(
+      `newestPublishedBetaAbove needs a canonical stable version, got ${String(stableVersion)}.`,
+    );
+  }
+  if (!Array.isArray(releases)) {
+    throw new TypeError("newestPublishedBetaAbove expects a releases array.");
+  }
+  let best = null;
+  for (const release of releases) {
+    if (!release || release.draft || release.prerelease !== true) continue;
+    const match = BETA_TAG_PATTERN.exec(String(release.tag_name ?? ""));
+    if (!match) continue;
+    const core = parseCore(match[1]);
+    if (compareCores(core, stableCore) <= 0) continue;
+    const beta = BigInt(match[2]);
+    const order = best ? compareCores(core, best.core) : 1;
+    if (order > 0 || (order === 0 && beta > best.beta)) {
+      best = { core, beta, version: `${match[1]}-beta.${match[2]}` };
+    }
+  }
+  return best ? best.version : null;
+}
+
 if (require.main === module) {
   try {
     assertStableReleaseOverridesAllowed();
@@ -109,5 +157,6 @@ module.exports = {
   isExplicitFalsy,
   isExplicitTruthy,
   isStableReleaseVersion,
+  newestPublishedBetaAbove,
   readPackageVersion,
 };

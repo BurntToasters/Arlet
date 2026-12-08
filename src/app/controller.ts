@@ -34,6 +34,7 @@ import {
   setUpdateState,
   subscribePlaybackPosition,
   type AudioQuality,
+  type ExplicitContentPreference,
   type LibraryEntity,
   type LibrarySection,
   type ThemePreference,
@@ -52,6 +53,12 @@ import type {
 } from "../domain/music.ts";
 import type { DiagnosticsStore } from "../diagnostics/store.ts";
 import type { GateEnvironment } from "../phase0/gate-session.ts";
+import {
+  checkMinimumVersion,
+  isUpdateRequired,
+  startMinimumVersionChecks,
+  subscribeUpdateRequirement,
+} from "../platform/min-version.ts";
 import { openAppleMusicLink, openSubscribeLink } from "../platform/support.ts";
 import { createUpdaterService, type UpdaterService } from "../updater.ts";
 import {
@@ -101,6 +108,7 @@ import {
 import { createCatalogLoaders } from "./controller-catalog.ts";
 import { createMusicKitStartup } from "./controller-musickit.ts";
 import { createControllerDiagnostics } from "./controller-diagnostics.ts";
+import { exitMiniPlayer } from "./mini-player.ts";
 
 export type { DetailLoadOptions } from "./library-loader.ts";
 
@@ -290,6 +298,8 @@ export interface AppController {
   setAutoplay(enabled: boolean): Promise<void>;
   /** Writes the MusicKit bitrate for the quality; saves only on success. */
   setAudioQuality(quality: AudioQuality): Promise<void>;
+  /** Saves Auto or the app-side Clean queue filter. */
+  setExplicitContent(preference: ExplicitContentPreference): Promise<void>;
   /** Opens Apple's subscribe page; throws when MusicKit has no link. */
   openSubscribe(): Promise<void>;
   /**
@@ -376,6 +386,34 @@ export function createAppController(
   const playback = createPlayback({
     ...context,
     requireMusic: requirePlayableMusic,
+  });
+  let stopMinimumVersionChecks: (() => void) | undefined;
+  // Tracks the current activation so the leave-mini and check run once each
+  // per null-to-active change, not on every notification while it stays on.
+  let requirementActive = false;
+  const stopRequiredUpdatePause = subscribeUpdateRequirement(() => {
+    if (!isUpdateRequired()) {
+      requirementActive = false;
+      return;
+    }
+    if (!requirementActive) {
+      requirementActive = true;
+      // The gate is not rendered in the mini player, so leave it first.
+      void exitMiniPlayer().catch((error: unknown) => {
+        log(
+          `Required-update mini player exit failed: ${safeErrorMessage(error)}`,
+        );
+      });
+      // Runs even with auto-check off, so the gate can resolve on its own.
+      void updater.checkNow().catch((error: unknown) => {
+        log(`Required-update check failed: ${safeErrorMessage(error)}`);
+      });
+    }
+    // The requirement can arrive while a queue is already playing or still
+    // being prepared. pause() also invalidates any pending start request.
+    void playback.pause().catch((error: unknown) => {
+      log(`Required-update pause failed: ${safeErrorMessage(error)}`);
+    });
   });
   // Unattended playback cap: playing with no activity for hours is paused.
   const idle = createIdleGuard(() => {
@@ -473,6 +511,7 @@ export function createAppController(
     skipToNext: () => playback.next(),
     notify: (message) => reportActionError(new Error(message)),
     log,
+    isPlaySetupPending: () => playback.isPlaySetupPending(),
   });
 
   const sleepTimer = createSleepTimer({
@@ -538,7 +577,11 @@ export function createAppController(
   });
 
   const controller: AppController = {
-    initialize: musicKit.initialize,
+    initialize: async (): Promise<void> => {
+      stopMinimumVersionChecks?.();
+      stopMinimumVersionChecks = startMinimumVersionChecks(invokeFn);
+      await musicKit.initialize();
+    },
 
     loadSettings: preferences.loadSettings,
 
@@ -808,6 +851,12 @@ export function createAppController(
     },
 
     async togglePlayback(): Promise<void> {
+      // Do not let a restored handoff queue start before playback's own gate
+      // can see the request.
+      if (isUpdateRequired()) {
+        await playback.pause();
+        return;
+      }
       // A second press while the restored queue starts means pause.
       if (playbackSession.isResuming()) return playback.pause();
       if (await playbackSession.resumePendingRestore()) return;
@@ -815,6 +864,10 @@ export function createAppController(
     },
 
     async play(): Promise<void> {
+      if (isUpdateRequired()) {
+        await playback.pause();
+        return;
+      }
       if (await playbackSession.resumePendingRestore()) return;
       return playback.play();
     },
@@ -867,6 +920,8 @@ export function createAppController(
 
     setAudioQuality: preferences.setAudioQuality,
 
+    setExplicitContent: preferences.setExplicitContent,
+
     async openSubscribe(): Promise<void> {
       const url = requireMusic().subscribeURL;
       if (!url) throw new Error("Subscribe link is not available.");
@@ -910,7 +965,7 @@ export function createAppController(
     },
 
     checkForUpdates(): Promise<void> {
-      return updater.checkNow();
+      return checkMinimumVersion(invokeFn).then(() => updater.checkNow());
     },
 
     dismissUpdate(): void {
@@ -951,6 +1006,9 @@ export function createAppController(
 
     dispose(): void {
       idle.dispose();
+      stopMinimumVersionChecks?.();
+      stopMinimumVersionChecks = undefined;
+      stopRequiredUpdatePause();
       musicKit.stopOnlineReloadListener();
       playbackSession.stop();
       stopPauseListener();

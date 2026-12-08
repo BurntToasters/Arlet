@@ -33,26 +33,51 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
    without it: after verification, cleaned artifacts are mirrored there with
    hash checks, because `release:finalize` then resets the checkout.
    Betas skip the mirror unless `OVERRIDE_BETA_MIRROR_SKIP=1`.
-5. **MusicKit developer token.** Release builds embed
-   `MUSICKIT_DEVELOPER_TOKEN` from the release VM's `.env`.
-   `prerelease:prepare` runs `release:mint-token` before the preflight:
+5. **MusicKit developer token (hosted).** Release builds embed no token. Each
+   launch downloads a signed copy from
+   `https://music-api.arlet.rosiecdn.win/musickit/arlet-token.json`, so the
+   token is republished separately from releases, with `npm run token:publish`
+   on the release machine:
    - With `MUSICKIT_TEAM_ID`, `MUSICKIT_KEY_ID`, and `MUSICKIT_P8_PATH` set
      (the `.p8` outside the repo), it mints a fresh 180-day token with no
-     `origin` claim into `.env` on every release. Dev
+     `origin` claim into `.env`. Dev
      `MUSICKIT_TOKEN_ORIGINS`/`MUSICKIT_TOKEN_TTL_SECONDS` are ignored.
-   - With none of them set, it keeps the pasted token, so the `.p8` can stay
-     off the release VM. Mint elsewhere with `MUSICKIT_TOKEN_ORIGINS` blank
-     and paste the JWT.
+   - With none of them set, it reuses the pasted `MUSICKIT_DEVELOPER_TOKEN`, so
+     the `.p8` can stay off the release VM. Mint elsewhere with
+     `MUSICKIT_TOKEN_ORIGINS` blank and paste the JWT.
    - With only some set, it fails rather than reuse a stale token.
+   - It checks the token with Apple, signs `arlet-musickit-developer-token-v1`
+     plus the token with `tauri signer sign` (`TAURI_SIGNING_PRIVATE_KEY` and
+     its password), verifies the signature against `plugins.updater.pubkey`,
+     and confirms the CDN endpoint's origin is the Spaces bucket. It uploads
+     the file to DigitalOcean Spaces as public-read, reads it back from the
+     origin, flushes that one CDN path, and polls the public URL until it
+     serves the new file.
+   - `npm run token:publish -- --if-expiring` publishes only when the live file
+     is missing or invalid, or has 60 days or fewer left. `prerelease:prepare`
+     runs it before `release:preflight`.
+   - `npm run token:check` reads the live file without secrets. It must be
+     valid, have at least 45 days left, and be accepted by Apple.
+   - Installs keep the newest token by `iat`. Republishing an older file does
+     not roll back installs that already cached a bad token. Recover by minting
+     and publishing a fresh token (newer `iat`) from a known-good key with
+     `npm run token:publish`. Reusing a pasted JWT helps only if its `iat` is
+     newer than the bad one.
 
-   `build.rs` and `release:preflight` then refuse a missing token, a
-   non-ES256 JWT, or any `origin` claim. `build.rs` needs 30 days left;
-   `release:preflight` needs 170 days. The weekly canary warns at 130 days of
-   release age: the 40-day gap leaves at least 33 days after a weekly check
-   delay, assuming the release is published promptly after preflight. Mint a
-   fresh 180-day token when a pasted one has less than 170 days left. The
-   preflight then sends the token to Apple's catalog API and stops unless
-   Apple answers 200.
+   Setup goes in `.env` (see `.env.example`): `ARLET_TOKEN_SPACES_KEY`,
+   `ARLET_TOKEN_SPACES_SECRET`, `ARLET_TOKEN_SPACES_BUCKET`,
+   `ARLET_TOKEN_SPACES_REGION`, and `ARLET_TOKEN_CDN_ID` (from
+   `doctl compute cdn list`). Use a Spaces key limited to that bucket and a
+   doctl token limited to CDN, after `doctl auth init`. The CDN's edge TTL is 7
+   days, and each publish flushes it.
+
+   `release:preflight` requires the live file to be healthy (at least 45 days
+   left, accepted by Apple) and its signature to verify.
+
+   Before publishing a token from a new Media Services key, wait a day. A new
+   key's library requests fail for about two hours (see the 0.1.0 notes
+   below), and a hosted token reaches every 0.5.x install at once. Versions
+   0.4.x and older keep the token they embedded.
 
    0.1.0 failed every library (`/v1/me`) request for two reasons, fixed in
    0.1.1:
@@ -64,11 +89,133 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
      hours. Create a new key at least a day before releasing with it.
 
    The `origin` check catches the first. Nothing automated catches the
-   second: library requests need a signed-in user. Before publishing, sign in to a build that
-   embeds the release token and open Library. Ship a release before the
-   embedded token expires or MusicKit stops working for users.
+   second: library requests need a signed-in user. Before publishing, sign in
+   to a build that downloads the hosted token and open Library. Republish the
+   hosted token before it expires (see Recurring duties).
 
-6. **GitHub CLI.** `gh auth login` with rights to create/edit releases in
+6. **Signed minimum-version policy.** Release builds fetch
+   `https://music-api.arlet.rosiecdn.win/musickit/min-version.json`, beside the
+   hosted MusicKit token. It is signed with the Tauri updater key and verified
+   against the public key in `src-tauri/tauri.conf.json`. To inspect a
+   candidate without publishing it, sign and validate it locally. The example
+   writes under the ignored `release/` directory; create that directory first if
+   it is absent (`New-Item -ItemType Directory -Force release` in PowerShell):
+
+   ```text
+   npm run min-version:sign -- --stable 0.0.0 --beta 0.5.0-beta.2 --output release/min-version.json
+   npm run min-version:validate -- release/min-version.json
+   ```
+
+   Publishing signs its own candidate with the same `.env` key, so the file
+   above is not an input to publication.
+
+   `stable` must be a stable semver; `beta` may be stable or `-beta.N` semver.
+   `0.0.0` disables enforcement for that installed-version family. A stable
+   installation uses the stable floor and a beta installation uses the beta
+   floor, regardless of its selected updater channel. `issuedAt` is the
+   signed Unix-seconds revision. Clients accept only a newer verified policy,
+   and keep their last verified copy through outages. To lower a floor after
+   clients have seen a policy, publish a newly signed policy with a strictly
+   greater `issuedAt`; restoring the older file is ignored by those clients.
+   This file can affect only installations that already implement signed-policy
+   support. An older installation cannot be forced by this file alone. Beta1's
+   legacy unsigned mandatory-update behavior is separate and does not consume
+   this signed policy.
+
+   **Publish the successor before raising its floor.** From the checkout for
+   the successor release, run `npm run release:verify:published`. It verifies
+   the public channel manifests and the referenced signed installers. Confirm
+   that the release family affected by the floor has a downloadable successor
+   at or above that floor, then sign the policy. Do not point a floor at a draft
+   or a release that is not yet served by the affected clients' channel.
+
+   **Beta floor and the Stable channel.** A beta installation is held to the
+   beta floor even when its update channel is set to Stable
+   (`status_for` in `src-tauri/src/min_version.rs` picks the beta floor for any
+   prerelease build). Its update check still reads the stable feed: `resolveFeed`
+   in `src/updater.ts` sends the `stable` channel to the default stable target,
+   while `auto` and `beta` read the beta target. If the beta floor is raised
+   above every published stable release, those installations are locked behind
+   the update gate. Until the stable feed serves a release at or above the floor,
+   only **Download manually** helps. Raise the beta floor only when a release
+   that satisfies it is on every feed the affected installations read, including
+   the stable feed for installations set to Stable.
+
+   Publish with `min-version:publish`. It signs the candidate with the `.env`
+   updater key, verifies that signature, and runs the checks below before any
+   upload. It then uploads to the Spaces origin, reads the object back, flushes
+   only `musickit/min-version.json` on the CDN, and polls the public URL until it
+   serves the same bytes. Run the dry run first; it signs and checks but uploads
+   nothing and prints only the non-secret fields:
+
+   ```powershell
+   npm run min-version:publish -- --stable 0.0.0 --beta 0.5.0-beta.2 --dry-run
+   npm run min-version:publish -- --stable 0.0.0 --beta 0.5.0-beta.2
+   npm run min-version:check
+   ```
+
+   The publish refuses, before any upload, when:
+
+   - the live file is unreachable, answers other than 403 or 404, is not a
+     valid policy, or does not verify. A 403 or 404 means nothing is published
+     yet (the first publish);
+   - `--issued-at` (default: now) is not newer than the live `issuedAt`;
+   - a floor is lower than the live floor, unless `--allow-lower` is passed.
+     `0.0.0` counts as lower;
+   - a non-zero stable floor is above either `latest-windows-x86_64.json` or
+     `latest-windows-aarch64.json` on `releases/latest`, or a non-zero beta floor
+     is above any of the four `latest-windows-beta-*.json` manifests, or a
+     needed feed manifest cannot be read. `0.0.0` skips that check;
+   - the configured CDN endpoint's origin is not the configured Space.
+
+   A beta floor above the stable feed version prints a warning and still
+   publishes (see the beta floor note above).
+
+   **First publish.** Before the first publish, confirm that the beta floor is
+   a released, installable beta: the beta feed manifests must already serve that
+   version or higher. Until the first successful publish, `min-version:check`
+   fails with "is not published" (HTTP 403 or 404); that is expected.
+
+   `npm run min-version:check` is read-only and needs no secrets. It requires
+   the live file to answer 200, be a valid policy, and verify against the pinned
+   updater key. Run it after every publish.
+
+   Publishing needs `doctl` authenticated with the CDN-scoped token (step 5) and
+   the Spaces keys and signing key in `.env`. The AWS CLI is no longer used for
+   this file.
+
+   Both the publish and `min-version:check` verify the exact policy payload
+   against the pinned updater public key. Publication is complete only when
+   `min-version:publish` reports that the CDN serves the new file and
+   `min-version:check` passes afterward. DigitalOcean documents the
+   [Spaces upload flow](https://docs.digitalocean.com/products/spaces/how-to/add-and-remove-files/)
+   and [single-file CDN flush](https://docs.digitalocean.com/products/spaces/how-to/manage-cdn-cache/).
+
+   **Rollback:** keep the last live JSON file as a reference. Set the floors
+   to a known-good release (or `0.0.0` to disable that family), then publish a
+   newer revision with the same checks. Rollback lowers the floors, so it needs
+   `--allow-lower`:
+
+   ```powershell
+   Invoke-WebRequest "https://music-api.arlet.rosiecdn.win/musickit/min-version.json" -OutFile release/min-version-live.json
+   $lastLive = Get-Content release/min-version-live.json -Raw | ConvertFrom-Json
+   $rollbackIssuedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+   if ($rollbackIssuedAt -le $lastLive.issuedAt) { $rollbackIssuedAt = $lastLive.issuedAt + 1 }
+   $rollbackStable = "0.0.0"
+   $rollbackBeta = "0.0.0"
+   npm run min-version:publish -- --stable $rollbackStable --beta $rollbackBeta --issued-at $rollbackIssuedAt --allow-lower --dry-run
+   npm run min-version:publish -- --stable $rollbackStable --beta $rollbackBeta --issued-at $rollbackIssuedAt --allow-lower
+   npm run min-version:check
+   ```
+
+   The live timestamp must increase; clients ignore restored older policies.
+   A Media Services `.p8` key only mints Apple Music JWTs; it does not sign this
+   policy. Rotating that key requires publishing a fresh hosted token. The
+   Tauri updater key signs updater artifacts, hosted-token envelopes, and
+   minimum-version policies; changing it changes the app's pinned trust root
+   and is a separate updater migration, not a MusicKit-key rotation.
+
+7. **GitHub CLI.** `gh auth login` with rights to create/edit releases in
    `BurntToasters/Arlet`. `GH_REPO_OWNER`/`GH_REPO_NAME` retargeting is
    available only for beta/local recovery; stable runs require the canonical
    repository.
@@ -88,7 +235,7 @@ canonical text in `scripts/license-texts/`. Add the missing text there.
   upstream, synchronized versions (`package.json`, `tauri.conf.json`,
   `Cargo.toml`), updater pubkey presence, NSIS target config, and credential
   hygiene (no `.p8` in the worktree, `.env` never staged, no Vite-exposed
-  MusicKit developer token), and an embeddable MusicKit developer token.
+  MusicKit developer token), and the live hosted MusicKit token (step 5).
 - Stable release boundaries reject recovery overrides such as
   `SKIP_WIN_CODESIGN`, `FORCE_UPLOAD`, `SKIP_RELEASE_MIRROR`,
   `ALLOW_ASSET_REPLACE`, `SKIP_E2E`, `SKIP_WIN_CONTEXT_MENU`, and
@@ -129,9 +276,15 @@ and does not call `gh release view` or another release API to source notes.
 
 ## Standard flow (Windows release VM)
 
+`npm run b` and `npm run r` replace the local `beta` or `main` branch with
+the fetched origin branch, discarding local commits on the target. The current
+branch does not need an upstream. `npm run vi` also discards local commits when
+syncing to its upstream. These are disposable VM setup commands; uncommitted
+files still block setup, and a missing remote target fails before any reset.
+
 ```text
 npm run r                        # sync the VM to origin/main
-npm run release:win              # prerelease:prepare (warning + token mint + preflight + licenses), then release:prepare steps (bootstrap + full test:all + clean artifacts + build session), then release:win:continue
+npm run release:win              # prerelease:prepare (warning + token renewal when due + preflight + licenses), then release:prepare steps (bootstrap + full test:all + clean artifacts + build session), then release:win:continue
 npm run release:win:resume       # after a failure: prerelease:prepare + release:win:continue, reusing the build session (valid 24 h)
 ```
 
@@ -141,7 +294,12 @@ commands without one, where WebView2 cannot open a window (`0x80070578`,
 other stage and records the native suite as deferred in the proof, never as
 verified; only that suite can be deferred. `test:all` and `release-session`
 print a reminder. Before `release:publish`, run `npm run test:e2e:app` at a
-Windows desktop on the release commit. Non-Windows hosts still fail.
+Windows desktop on the release commit, then `npm run release:verify:e2e`.
+Publication independently enforces a passing full-suite report from the exact
+commit, a clean worktree at build, run, and publication time, and a matching
+E2E binary hash. The report expires after 24 hours. Focused scenario runs, SSH
+runs, and reports from dirty or different commits do not count. Non-Windows
+hosts still fail.
 
 `release:win:continue` runs: session verify → licenses → draft (single
 creator) → Rust targets → x64 + ARM64 NSIS builds (in-build Authenticode via
@@ -167,6 +325,12 @@ published its installer URLs return 404; the app's beta updater retries
 briefly and then reports the failure, so publish the draft promptly.
 `release:publish` syncs again after GitHub confirms the published prerelease.
 If a sync fails, retry it with `npm run release:sync-beta-manifests`.
+
+For a stable release, `release:publish` checks for a newer published beta after
+it publishes. Stable publishing moves `/releases/latest` to the stable version,
+so a newer beta would fall back to the stable feed. If one exists, the publish
+fails after the stable release is published, naming the beta. Check out that
+beta tag and run `npm run release:sync-beta-manifests` to restore the beta feed.
 
 ## Updater channels and manifest assets
 
@@ -228,19 +392,27 @@ accident.
 These fail silently if nobody watches them, so they are scheduled or
 written down here.
 
-- **Ship before the token expires.** Each release embeds a developer token
-  with at least 170 days remaining at release preflight; it may reuse an
-  existing token. Apple caps token lifetime at 180 days. When it expires,
-  every installed copy stops playing. The `Canary` workflow
-  (`.github/workflows/musickit-canary.yml`) warns every Monday once the latest
-  stable release reaches 130 days old. Preflight requires at least 170 days
-  remaining, leaving about 33 days after one weekly-check delay.
+- **Republish the hosted token before it expires.** Apple caps a token at 180
+  days. `prerelease:prepare` renews the live file at 60 days or fewer. The
+  `hosted-token` job in the `Canary` workflow
+  (`.github/workflows/musickit-canary.yml`) runs `npm run token:check` every
+  Monday and fails below 45 days left. A failing run still leaves about 38
+  days to renew, so run `npm run token:publish` without a release. When the
+  token expires, every installed copy stops playing until the file is
+  republished. Arlet picks up a renewed token at its next restart, or at once
+  through the Reconnect button.
 - **Watch for MusicKit changes.** Apple updates MusicKit JS in place. The same
   workflow runs the native E2E weekly; its "live MusicKit keeps every API
   Arlet relies on" check lists anything Apple removed.
 - **Keep the updater key backed up.** If `TAURI_SIGNING_PRIVATE_KEY` is lost,
-  existing installs can never auto-update again. Confirm the offline backup
-  whenever the release VM is rebuilt.
+  existing installs can never auto-update again. The same key signs the hosted
+  MusicKit token and minimum-version policy, so losing it also prevents token
+  renewal and policy changes. Existing cached MusicKit tokens remain usable
+  only until expiry (180 days maximum). Confirm the offline backup whenever the
+  release VM is rebuilt. Rotating the Apple Media Services `.p8` key only
+  changes the JWT minting key; it does not rotate the Tauri updater trust root.
+- **Recovering a bad hosted token.** Follow the recovery steps in step 5 above.
+  Do not rely on republishing an older file.
 
 ## Changing the release tooling
 

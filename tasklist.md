@@ -2,10 +2,18 @@
 
 This document tracks our progress through the Arlet `docs/history/plan.md` architecture brief to easily pick up where we left off.
 
-## 📌 Status (2026-10-19 — read first)
+## 📌 Status (2026-12-06 — read first)
 
-`v0.3.0-beta.6` is written up in `CHANGELOG.md` and ships after the checks
-below. Performance, UI polish, and discovery are done for 0.3.0.
+The current version is `0.5.0-beta.2` (`package.json` and
+`src-tauri/tauri.conf.json`). `v0.5.0-beta.1` (hosted MusicKit token) is
+tagged, and `v0.5.0-beta.2` is written up in `CHANGELOG.md`. As of 2026-12-01,
+`music-api.arlet.rosiecdn.win` resolves (CNAME to the DigitalOcean Spaces
+CDN), and `musickit/arlet-token.json` is live (HTTP 200, keys `version`,
+`token`, `signature`). `musickit/min-version.json` is live as of 2026-12-06: the stable minimum is
+`0.0.0`, the beta minimum is `0.5.0-beta.1`, and its signature is verified.
+The hosted token had 164 days left as of 2026-12-06.
+Run `npm run sync-version` when the version changes.
+0.3.0 and 0.4.0 shipped; their items below are kept for history.
 
 - [x] **0.3.0 performance:** virtualized library grid and Up Next, store
       subscriptions split by slice, sized artwork, batched ratings, WAL
@@ -43,8 +51,14 @@ Before beta.3 ships:
       the build and stops the release if it is missing or too short. Also
       confirm `MUSICKIT_DEVELOPER_TOKEN`, updater key and password,
       `AZURE_*`, `GPG_KEY_ID`, and `AFTER_PACK_LOC` are set.
-- [ ] **Token expiry calendar:** put the developer token's expiry date on the
-      calendar, and ship a new release before it lapses.
+- [ ] **Hosted token setup (0.5.0-beta.1):** create the Space and the CDN
+      endpoint for `music-api.arlet.rosiecdn.win` (7-day edge TTL), a Spaces
+      key limited to that bucket, and the `ARLET_TOKEN_*` keys in `.env`.
+      Install doctl on the release VM and run `doctl auth init` with a
+      CDN-only token. Then `npm run token:publish` and `npm run token:check`.
+- [ ] **Token expiry calendar:** the weekly canary's `hosted-token` job fails
+      below 45 days left. Put the hosted token's expiry on the calendar too,
+      and run `npm run token:publish` before it lapses.
 
 Before beta.6 ships:
 
@@ -79,13 +93,84 @@ window materials are implemented; the 2026-09-11 notes below are history.
       same run, then narrow the provisional CSP from it: the `*.apple.com`
       connect wildcard, `style-src 'unsafe-inline'`, and scripts to the
       `/musickit/` path (`docs/SECURITY.md`).
-- [ ] **Release VM `.env`:** `MUSICKIT_DEVELOPER_TOKEN` (≥ 30 days left),
-      updater key + password, `AZURE_*`, `GPG_KEY_ID`, `AFTER_PACK_LOC`.
+- [ ] **Release VM `.env`:** MusicKit mint inputs (or a pasted
+      `MUSICKIT_DEVELOPER_TOKEN`), `ARLET_TOKEN_*` publish keys, updater key +
+      password, `AZURE_*`, `GPG_KEY_ID`, `AFTER_PACK_LOC`.
       Back up the updater key offline.
 
 - [x] **Final app icon:** `src-tauri/icons` holds the production icons.
-- [ ] **Token expiry calendar:** the embedded token caps at 6 months; ship a
-      release before it expires.
+- [ ] **Token expiry calendar:** the hosted token caps at 6 months;
+      republish it with `npm run token:publish` before it expires (see above).
+
+## 0.5.1 backlog
+
+Confirmed, deferred:
+
+- [ ] A reload does not refetch the hosted token outside the 14-day expiry window (needed for key rotation).
+- [ ] `hosted_token::token` awaits the minimum-version policy, then the token, in sequence; fetch both at once.
+- [ ] `library_cache` commands are synchronous bodies under `#[tauri::command(async)]`.
+- [ ] `OnDefaultDeviceChanged` takes a lock and releases a device inside the callback.
+- [ ] Ctrl+K while already on Search navigates to an empty query and clears results.
+- [ ] Playback errors are hidden at narrow window widths.
+- [ ] `src/musickit/errors.ts` maps any message containing "token" and "invalid" to `TOKEN_EXPIRED`.
+- [ ] Copy case drift: "Play Next" in `SelectionBar.tsx`, "Play next" in menus.
+
+Unverified (reported by the audit, not re-read):
+
+- [ ] Offline states on Browse, Radio, Search and Curator.
+- [ ] Two focus traps when an update dialog opens over another dialog.
+- [ ] `LibraryView` re-renders on a rating change.
+- [ ] Refresh buttons lose focus.
+- [ ] One failed id chunk fails a whole catalog lookup.
+- [ ] Cache rows have no schema version.
+- [ ] Stable-forbidden environment switches without a consumer.
+- [ ] `lint-comments.mjs` on a missing path.
+- [ ] Release preflight trims the hosted token before checking it.
+
+Added in the 2026-12-06 pre-stable audit:
+
+**Rust**
+
+- [ ] Library cache corruption is handled only at open (`library_cache.rs`); later read errors are not recovered.
+- [ ] Each page write rescans its section.
+- [ ] Sign-out leaves rows in free pages of the cache file.
+- [ ] A partial media-session setup leaks handlers (`windows_media.rs`).
+
+**Security**
+
+- [ ] `paste_clipboard_text` has no Rust-side gate.
+- [ ] The Phase 0 diagnostic command and `allow-set-size` ship in the release capability.
+- [ ] The logging list in `docs/SECURITY.md` is out of date.
+
+**Playback**
+
+- [ ] A queue-row click writes back a stale queue snapshot (`playback.ts`).
+- [ ] A failed queue refill still consumes its chunk.
+- [ ] `session.refilling` has four writers.
+- [ ] The restricted-content Play error carries no `reason`.
+- [ ] Songs dropped by a content restriction stay in `session.collection` and `startHistory`.
+
+**UI**
+
+- [ ] Lists load once per session and do not refresh.
+- [ ] "Update channel in use" shows Stable before the first update check.
+- [ ] The update-ready prompt is hidden in the mini player.
+- [ ] The reset dialog copy understates what a reset clears.
+- [ ] The support report copy overstates how much is redacted.
+
+**Tooling**
+
+- [ ] `session-restore` is not enforced as the last scenario in custom E2E scenario lists.
+- [ ] `release-policy.cjs` has five dead override names.
+- [ ] `docs/RELEASE.md` and `docs/TESTING.md` have drifted from the scripts.
+- [ ] Per-file `.asc` signatures are checked for presence only, not verified.
+- [ ] Nothing checks the live updater feed on a schedule.
+- [ ] `sync-version` leaves the CHANGELOG downloads table mis-padded; `prettier` must re-pad it.
+
+**Other**
+
+- [ ] Pins have the same failed-read overwrite as settings had (`src/app/pins.ts`: a failed read becomes an empty list that is then saved).
+- [ ] Defer app reloads while an update is downloading.
 
 ## ✅ Phase 0 Scaffolding (Completed)
 
@@ -111,7 +196,7 @@ window materials are implemented; the 2026-09-11 notes below are history.
 - [x] **Dist/session:** `dist-tools.js` (`clean`, `clean-release-artifacts`,
       `clean-all`, `list`), `release-session.js` (exact commit/toolchain/
       lockfile quality-gate + build-session proofs).
-- [x] **Test gate:** `test-all.js` (typecheck → lint → format → vitest →
+- [x] **Test gate:** `test-all.js` (typecheck → lint → format →
       node `--test scripts` → cargo fmt → clippy `-D warnings` → cargo test →
       offline built frontend smoke) — all green; live account, signing, and
       release-feed checks remain explicit external gates (see

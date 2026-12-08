@@ -11,6 +11,7 @@ import {
   setWindowEffectState,
   type AppSettings,
   type AudioQuality,
+  type ExplicitContentPreference,
   type ThemePreference,
   type UpdateChannel,
   type WindowEffectPreference,
@@ -18,7 +19,7 @@ import {
 import {
   applyWindowEffect,
   darkModeForTheme,
-  loadSettings as loadPersistedSettings,
+  readSettings as readPersistedSettings,
   resetSettings as resetPersistedSettings,
   saveSettings as savePersistedSettings,
   watchSystemTheme,
@@ -51,6 +52,12 @@ export function createControllerSettings(
   let volumeSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let volumeSaveWaiters: Array<() => void> = [];
   let stopThemeWatcher: (() => void) | undefined;
+  /**
+   * Set while the saved file cannot be read: the defaults the app is running
+   * on. A save then merges the user's changes into a fresh read of the file
+   * instead of writing these defaults over it. Cleared once that merge is saved.
+   */
+  let unreadableDefaults: AppSettings | undefined;
 
   const applyCurrentEffect = async (): Promise<void> => {
     const settings = getState().settings;
@@ -67,13 +74,42 @@ export function createControllerSettings(
   };
 
   /**
+   * Writes the current settings. While the saved file cannot be read, it reads
+   * the file again first and writes only the values the user changed from the
+   * defaults, on top of the file. If the file still cannot be read, nothing is
+   * written and the save is rejected.
+   */
+  const writeCurrentSettings = async (): Promise<void> => {
+    const defaults = unreadableDefaults;
+    if (defaults === undefined) {
+      await savePersistedSettings(getState().settings, invokeFn);
+      return;
+    }
+    const read = await readPersistedSettings(invokeFn);
+    if (!read.readable) {
+      throw new Error(
+        "Settings could not be read, so this change was not saved.",
+      );
+    }
+    const changed = Object.fromEntries(
+      Object.entries(getState().settings).filter(
+        ([key, value]) =>
+          JSON.stringify(value) !==
+          JSON.stringify(defaults[key as keyof AppSettings]),
+      ),
+    );
+    const merged: AppSettings = { ...read.settings, ...changed };
+    await applyLoadedSettings(merged);
+    unreadableDefaults = undefined;
+    await savePersistedSettings(merged, invokeFn);
+  };
+
+  /**
    * Every settings save goes through one queue and reads the settings when it
    * runs, so an older snapshot can never land after a newer one.
    */
   const queueSettingsSave = (): Promise<void> => {
-    const save = volumeSaveQueue.then(() =>
-      savePersistedSettings(getState().settings, invokeFn),
-    );
+    const save = volumeSaveQueue.then(() => writeCurrentSettings());
     volumeSaveQueue = save.then(
       () => undefined,
       (error: unknown) => {
@@ -96,10 +132,19 @@ export function createControllerSettings(
   const applyAutoplaySetting = (instance: MusicKit.MusicKitInstance): void => {
     playback.syncPlaybackModes(instance);
     if (!getState().playback.modeCapabilities?.autoplay) return;
-    if (!setAutoplayEnabled(instance, getState().settings.autoplay)) {
+    const enabled =
+      getState().settings.explicitContent === "clean"
+        ? false
+        : getState().settings.autoplay;
+    if (!setAutoplayEnabled(instance, enabled)) {
       log("Autoplay setting could not be applied in this MusicKit runtime.");
     }
     playback.syncPlaybackModes(instance);
+    if (getState().settings.explicitContent === "clean") {
+      void playback.enforceCleanQueue().catch((error: unknown) => {
+        log(`Clean queue enforcement failed: ${errorMessage(error)}`);
+      });
+    }
   };
 
   /**
@@ -184,11 +229,14 @@ export function createControllerSettings(
     }
   };
 
-  const loadSettings = async (): Promise<void> => {
-    const settings = await loadPersistedSettings(invokeFn);
+  /**
+   * Pushes loaded settings into the running app: state, native logging, the
+   * playback volume, MusicKit autoplay and quality, the updater, and the window
+   * effect. The promise settles once the window effect is applied.
+   */
+  const applyLoadedSettings = (settings: AppSettings): Promise<void> => {
     setSettings(settings);
     setNativeLogDebugMode(settings.debugMode);
-    playbackSession.markSettingsLoaded();
     playback.applyPlaybackVolume(settings.volume);
     const music = context.getMusic();
     if (music) {
@@ -196,7 +244,22 @@ export function createControllerSettings(
       applyAudioQuality(music);
     }
     configureUpdater(settings);
-    const effectPromise = applyCurrentEffect();
+    return applyCurrentEffect();
+  };
+
+  const loadSettings = async (): Promise<void> => {
+    const read = await readPersistedSettings(invokeFn);
+    if (read.readable) {
+      unreadableDefaults = undefined;
+    } else {
+      // Keep the defaults in use, so a later save can tell what the user changed.
+      unreadableDefaults = { ...read.settings };
+      log(
+        `Settings could not be read: ${errorMessage(read.error)}. Changes are not saved until they can be read.`,
+      );
+    }
+    const effectPromise = applyLoadedSettings(read.settings);
+    playbackSession.markSettingsLoaded();
     const pinsPromise = deps.loadPins();
     stopThemeWatcher?.();
     stopThemeWatcher = watchSystemTheme((dark) => {
@@ -247,7 +310,9 @@ export function createControllerSettings(
 
   const setAutoplay = async (enabled: boolean): Promise<void> => {
     const instance = context.requireMusic();
-    if (!setAutoplayEnabled(instance, enabled)) {
+    const effective =
+      getState().settings.explicitContent === "clean" ? false : enabled;
+    if (!setAutoplayEnabled(instance, effective)) {
       playback.syncPlaybackModes(instance);
       throw new Error("Autoplay is not available in this MusicKit runtime.");
     }
@@ -263,6 +328,22 @@ export function createControllerSettings(
       );
     }
     await persistSettings({ ...getState().settings, audioQuality: quality });
+  };
+
+  /** Saves the local content filter and applies it to the current queue. */
+  const setExplicitContent = async (
+    preference: ExplicitContentPreference,
+  ): Promise<void> => {
+    if (preference !== "auto" && preference !== "clean") {
+      throw new Error("This explicit-content setting is not available.");
+    }
+    const save = persistSettings({
+      ...getState().settings,
+      explicitContent: preference,
+    });
+    const filter =
+      preference === "clean" ? playback.enforceCleanQueue() : Promise.resolve();
+    await Promise.all([save, filter]);
   };
 
   const setTrayIcon = async (enabled: boolean): Promise<void> => {
@@ -322,6 +403,7 @@ export function createControllerSettings(
     setAutoCheckUpdates,
     setAutoplay,
     setAudioQuality,
+    setExplicitContent,
     setTrayIcon,
     setLaunchAtStartup,
     setDebugMode,

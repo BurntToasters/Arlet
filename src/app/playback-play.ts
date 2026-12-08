@@ -16,6 +16,7 @@ import {
 } from "../musickit/player.ts";
 import { labelOccurrences } from "../musickit/queue-edit.ts";
 import { isSameTrack, type Track } from "../domain/music.ts";
+import { resolveCleanTracks } from "../musickit/catalog.ts";
 import { normalizeTrack } from "../musickit/normalize.ts";
 import {
   keptStartIndex,
@@ -24,7 +25,10 @@ import {
   unresolvedIds,
   withResolvableTracks,
 } from "../musickit/unresolved.ts";
-import { reportActionError } from "../components/action-errors.ts";
+import {
+  reportActionError,
+  reportNotice,
+} from "../components/action-errors.ts";
 import type { PlayTiming } from "./collection-playback.ts";
 import {
   FIRST_BATCH_LENGTH,
@@ -47,6 +51,11 @@ import { errorMessage, safeErrorMessage } from "./controller-support.ts";
 import { holdPlaybackSessionSave } from "./playback-session.ts";
 import type { PlaybackContext } from "./playback.ts";
 import { beginQueueSetup } from "./queue-setup.ts";
+import {
+  findRestrictedDrops,
+  restrictedSkipNotice,
+} from "./restricted-drops.ts";
+import { isUpdateRequired } from "../platform/min-version.ts";
 import type { QueueContinuation } from "./queue-continuation.ts";
 
 /** A Play that is not audible by then is not timed. */
@@ -99,7 +108,8 @@ export function createPlayRequests(context: PlaybackContext) {
     if (!options.selection) {
       // Any new play replaces a station; playStation sets it again after this.
       session.station = undefined;
-      shuffleReady = preparePlaybackModesForPlay(instance ?? requireMusic());
+      const music = instance ?? requireMusic();
+      shuffleReady = preparePlaybackModesForPlay(music);
     }
     const pauses = session.pauseCount;
     return {
@@ -107,6 +117,7 @@ export function createPlayRequests(context: PlaybackContext) {
       shuffleReady,
       mayStart: (): boolean =>
         intent === session.playIntent &&
+        !isUpdateRequired() &&
         (pauses === session.pauseCount ||
           session.playPressedAt === session.pauseCount),
     };
@@ -119,9 +130,14 @@ export function createPlayRequests(context: PlaybackContext) {
   const startAudio = async (
     instance: MusicKit.MusicKitInstance,
     request: ReturnType<typeof beginPlayRequest>,
+    shouldStart = true,
   ): Promise<void> => {
-    if (request.mayStart()) await instance.play();
-    else if (request.current()) instance.pause();
+    if (request.mayStart() && shouldStart) {
+      await instance.play();
+      // A policy can arrive while MusicKit's asynchronous play call is still
+      // settling; pause again after it resolves so it cannot win that race.
+      if (isUpdateRequired()) instance.pause();
+    } else if (request.current()) instance.pause();
   };
 
   return { beginPlayRequest, startAudio, reportPlayFailure };
@@ -141,13 +157,19 @@ export function createPlayTracks(
 
   /**
    * Index to select after `setQueue`, or undefined when MusicKit already sits
-   * on the chosen song. MusicKit drops unplayable songs and, with shuffle on,
-   * reorders the rest, so the chosen occurrence is located by ID.
+   * on the chosen song. With shuffle on MusicKit reorders the rest, so the
+   * chosen occurrence is located by ID. Songs MusicKit removed as restricted
+   * are already out of Arlet's queue (`reconcileRestrictedDrops`), so the
+   * chosen song is found here. The given index is only the fallback for a
+   * runtime that reorders or drops songs without reporting it. `force` selects
+   * the chosen song even when MusicKit appears to sit on it, for a start whose
+   * own item was removed (see the call sites).
    */
   const providerStartIndex = (
     instance: MusicKit.MusicKitInstance,
     queue: readonly Track[],
     startIndex: number,
+    force = false,
   ): number | undefined => {
     const chosen = queue[startIndex];
     const provider = readMusicKitQueue(instance);
@@ -172,7 +194,7 @@ export function createPlayTracks(
     const onChosen = shuffled
       ? matches.includes(provider.index)
       : provider.index === expected;
-    if (onChosen) return undefined;
+    if (onChosen && !force) return undefined;
     return expected ?? matches[0];
   };
 
@@ -236,13 +258,51 @@ export function createPlayTracks(
       reportPlayFailure("Play failed", error);
       throw error;
     }
+    // Hold queue inserts while Clean checks catalog ratings, so an insertion
+    // started after this Play can target the queue this Play will set.
+    const releaseQueueSetup = beginQueueSetup(session);
+    let tracks = requestedTracks;
+    let startIndex = requestedStart;
+    if (getState().settings.explicitContent === "clean") {
+      let clean: Awaited<ReturnType<typeof resolveCleanTracks>>;
+      try {
+        clean = await resolveCleanTracks(instance, requestedTracks);
+      } catch (error) {
+        releaseQueueSetup();
+        reportPlayFailure("Play failed", error);
+        throw error;
+      }
+      if (!request.current()) {
+        releaseQueueSetup();
+        return undefined;
+      }
+      tracks = clean.tracks;
+      if (clean.lookupFailures > 0) {
+        log(
+          `Clean could not verify ${clean.lookupFailures} catalog song lookup${clean.lookupFailures === 1 ? "" : "s"}.`,
+        );
+      }
+      if (clean.skipped.length > 0) {
+        const count = clean.skipped.length;
+        reportNotice(
+          `Clean skipped ${count} song${count === 1 ? "" : "s"} without a verified clean rating.`,
+        );
+      }
+      const nextClean = clean.originalIndices.findIndex(
+        (index) => index >= requestedStart,
+      );
+      if (nextClean < 0) {
+        releaseQueueSetup();
+        const error = new Error(
+          "No verified clean songs are available from this selection.",
+        );
+        reportPlayFailure("Play failed", error);
+        throw error;
+      }
+      startIndex = nextClean;
+    }
     const shuffled = readPlaybackModes(instance).shuffleMode === "songs";
-    const split = startWindow(
-      requestedTracks,
-      requestedStart,
-      shuffled,
-      options,
-    );
+    const split = startWindow(tracks, startIndex, shuffled, options);
     let batch = split.batch;
     let rest = split.rest;
     const playbackBefore = getState().playback;
@@ -274,17 +334,87 @@ export function createPlayTracks(
       if (!request.current()) {
         throw new Error("Play request is no longer current.");
       }
+      if (
+        getState().settings.explicitContent === "clean" &&
+        tracks.some((track) => track.explicit !== false)
+      ) {
+        throw new Error(
+          "Clean was enabled while the queue was being prepared. Try Play again.",
+        );
+      }
       await instance.setQueue(options);
+    };
+    /**
+     * Under a content restriction MusicKit removes explicit songs from the
+     * queue during setQueue and reports that only once the queue is empty.
+     * The removals are found by comparing what Arlet queued with what MusicKit
+     * holds, never by reading the restriction itself. Returns the queue and
+     * start to use from here on. When the chosen song was removed, `startIndex`
+     * moves to its replacement's position in `tracks`, except with shuffle,
+     * whose batch does not map onto `tracks` in order. `moved` reports that
+     * the chosen song itself was removed. With shuffle MusicKit has reordered
+     * the batch, so when no kept song follows the chosen one, playback starts
+     * at the first kept song instead.
+     */
+    const reconcileRestrictedDrops = (
+      instance: MusicKit.MusicKitInstance,
+      queued: readonly Track[],
+      queuedStart: number,
+    ): { queue: Track[]; start: number; moved: boolean } => {
+      // A superseded Play must not judge the queue a newer Play now holds.
+      const provider = request.current()
+        ? readMusicKitQueue(instance)
+        : undefined;
+      if (!provider) {
+        return { queue: [...queued], start: queuedStart, moved: false };
+      }
+      const { dropped: droppedIndexes } = findRestrictedDrops(
+        queued,
+        provider.items.map((item) => normalizeTrack(item)),
+      );
+      const dropped = new Set<number>(droppedIndexes);
+      if (dropped.size === 0) {
+        return { queue: [...queued], start: queuedStart, moved: false };
+      }
+      const kept = queued
+        .map((track, index) => ({ track, index }))
+        .filter((entry) => !dropped.has(entry.index));
+      let start = kept.findIndex((entry) => entry.index >= queuedStart);
+      if (start < 0) {
+        // In-order play has no later song to fall back to, and nothing kept
+        // means nothing to play; both are reported as a restricted song.
+        if (!(shuffled && !options.keepOrder) || kept.length === 0) {
+          throw new Error(
+            "MusicKit restricted this song. Check your Apple Music content settings.",
+          );
+        }
+        start = 0;
+      }
+      const queue = kept.map((entry) => entry.track);
+      const count = dropped.size;
+      log(
+        `MusicKit removed ${count} explicit song${count === 1 ? "" : "s"} from the queue as restricted.`,
+      );
+      setQueue(queue, start);
+      reportNotice(restrictedSkipNotice(count));
+      const chosenDropped = dropped.has(queuedStart);
+      if (chosenDropped && !(shuffled && !options.keepOrder)) {
+        const movedIndex = tracks.findIndex(
+          (track, index) =>
+            index >= startIndex && isSameTrack(track, queue[start]),
+        );
+        if (movedIndex >= 0) startIndex = movedIndex;
+      }
+      return { queue, start, moved: chosenDropped };
     };
     if (rest.length) {
       log(
-        `Queued ${batch.length} of ${requestedTracks.length} songs; the rest load as the queue plays.`,
+        `Queued ${batch.length} of ${tracks.length} songs; the rest load as the queue plays.`,
       );
     }
     clearPlaybackError();
     // Inserts wait on this while the Play replaces the provider queue, so they
     // plan against the new queue instead of the one being replaced.
-    const releaseQueueSetup = beginQueueSetup(session);
     try {
       // Live MusicKit reshuffles the whole queue on every setQueue while its
       // shuffle is on, which would undo a resume's saved order. With keepOrder
@@ -299,7 +429,7 @@ export function createPlayTracks(
       let batchStart = split.startIndex;
       setQueue([...batch], batchStart);
       // A Play starts a new collection: the whole list in the order it came.
-      session.collection = [...requestedTracks];
+      session.collection = [...tracks];
       session.collectionIntact = true;
       session.occurrences = [];
       // The previous song's position would otherwise show until MusicKit's
@@ -386,14 +516,25 @@ export function createPlayTracks(
           if (message) reportActionError(new Error(message));
         }
       }
+      const reconciled = reconcileRestrictedDrops(instance, queue, start);
+      queue = reconciled.queue;
+      start = reconciled.start;
       if (request.current()) {
         session.startHistory = split.history;
         session.historyAnchor = queue[start];
       }
       // Normally undefined: MusicKit already sits on the chosen song. Kept
       // as a safety net for a runtime that reorders or drops items, and shows
-      // as a "select" step in the timing log when it is needed.
-      const index = providerStartIndex(instance, queue, start);
+      // as a "select" step in the timing log when it is needed. Live MusicKit
+      // leaves its position at -1 when the start song itself was removed, and
+      // readMusicKitQueue then falls back to 0, so a moved start is always
+      // selected rather than read as already in place.
+      const index = providerStartIndex(
+        instance,
+        queue,
+        start,
+        reconciled.moved,
+      );
       if (index !== undefined && request.current()) {
         const selected = await changeToMediaAtIndex(instance, index);
         if (!selected) {
@@ -406,7 +547,7 @@ export function createPlayTracks(
       // The rest of the playlist is still recorded below for a paused queue.
       let retriedById = false;
       try {
-        await startAudio(instance, request);
+        await startAudio(instance, request, options.startPaused !== true);
       } catch (error) {
         // MusicKit took the song details but could not start them: queue the
         // same songs by ID once, which makes it look them up first.
@@ -439,8 +580,28 @@ export function createPlayTracks(
             if (message) reportActionError(new Error(message));
           }
         }
+        const reconciledRetry = reconcileRestrictedDrops(
+          instance,
+          queue,
+          start,
+        );
+        queue = reconciledRetry.queue;
+        start = reconciledRetry.start;
         if (request.current()) session.historyAnchor = queue[start];
-        await startAudio(instance, request);
+        // Same -1 position as the first setup when the retried start was removed.
+        const retriedIndex = reconciledRetry.moved
+          ? providerStartIndex(instance, queue, start, true)
+          : undefined;
+        if (retriedIndex !== undefined && request.current()) {
+          const selected = await changeToMediaAtIndex(instance, retriedIndex);
+          if (!selected) {
+            throw new Error(
+              "Selecting a song in the MusicKit queue is not available in this runtime.",
+            );
+          }
+          step("select");
+        }
+        await startAudio(instance, request, options.startPaused !== true);
       }
       step(retriedById ? "play() after ID retry" : "play()");
       // Labels the chosen song's collection index on the queue MusicKit now
@@ -453,7 +614,7 @@ export function createPlayTracks(
           now.queue,
           now.queueIndex,
           [],
-          requestedStart,
+          startIndex,
         );
       }
       if (generation === session.restGeneration) {

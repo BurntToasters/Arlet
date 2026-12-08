@@ -58,6 +58,18 @@ function escapeClosesQueue(drawer: HTMLElement | null): boolean {
   );
 }
 
+/**
+ * A keyboard Move up/down that must keep focus on the moved row. The row's key
+ * changes with its index, so the row remounts and its button would be lost.
+ */
+interface PendingMoveFocus {
+  trackId: string;
+  index: number;
+  action: "up" | "down";
+  /** Set once the move has finished, win or lose. */
+  settled: boolean;
+}
+
 /** A queue song with its real queue position, which edits and playback use. */
 interface QueueEntry {
   track: Track;
@@ -87,6 +99,9 @@ function trackContextAttributes(track: Track): Record<string, string> {
       ? { "data-context-resource-type": track.resourceType }
       : {}),
     ...(track.catalogId ? { "data-context-catalog-id": track.catalogId } : {}),
+    ...(track.explicit !== undefined
+      ? { "data-context-explicit": String(track.explicit) }
+      : {}),
     ...(track.catalogUrl
       ? { "data-context-catalog-url": track.catalogUrl }
       : {}),
@@ -129,6 +144,33 @@ export function QueueDrawer(): JSX.Element | null {
   // The control that had focus when the drawer opened; focus returns to it.
   const openerRef = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(queueOpen);
+  const moveFocus = useRef<PendingMoveFocus | undefined>(undefined);
+  // Bumped when a move settles, so the focus effect runs after the queue renders.
+  const [, setMoveSettledTick] = useState(0);
+
+  useEffect(() => {
+    const pending = moveFocus.current;
+    if (!pending) return;
+    const shell = Array.from(
+      drawerRef.current?.querySelectorAll<HTMLElement>(
+        `.queue-row-shell[data-context-queue-index="${pending.index}"]`,
+      ) ?? [],
+    ).find((element) => element.dataset.contextId === pending.trackId);
+    if (!shell) {
+      if (pending.settled) moveFocus.current = undefined;
+      return;
+    }
+    moveFocus.current = undefined;
+    const control = (action: "up" | "down"): HTMLButtonElement | null =>
+      shell.querySelector<HTMLButtonElement>(`[data-queue-action="${action}"]`);
+    // The same action on the moved row; at the top or bottom, the opposite one.
+    const sameAction = control(pending.action);
+    const target =
+      sameAction && !sameAction.disabled
+        ? sameAction
+        : control(pending.action === "up" ? "down" : "up");
+    if (target && !target.disabled) target.focus();
+  });
 
   useEffect(() => {
     if (queueOpen === wasOpen.current) return;
@@ -220,8 +262,31 @@ export function QueueDrawer(): JSX.Element | null {
     void controller.playQueueItem(index).catch(reportActionError);
   };
 
-  const moveTo = (from: number, to: number): void => {
-    reportQueueEdit(controller.moveQueueItem(from, to, queue[from]?.id));
+  const moveTo = (
+    from: number,
+    to: number,
+    focusAction?: "up" | "down",
+  ): void => {
+    const trackId = queue[from]?.id;
+    const pending =
+      focusAction && trackId !== undefined
+        ? {
+            trackId,
+            index: to,
+            action: focusAction,
+            settled: false,
+          }
+        : undefined;
+    moveFocus.current = pending;
+    const edit = controller.moveQueueItem(from, to, trackId);
+    reportQueueEdit(edit);
+    if (pending) {
+      const settle = (): void => {
+        pending.settled = true;
+        setMoveSettledTick((tick) => tick + 1);
+      };
+      void edit.then(settle, settle);
+    }
   };
 
   const renderRow = ({ track, index }: QueueEntry): JSX.Element => {
@@ -286,7 +351,15 @@ export function QueueDrawer(): JSX.Element | null {
                   aria-label={`Move ${track.title} up`}
                   title="Move up"
                   disabled={index === current + 1}
-                  onClick={() => moveTo(index, index - 1)}
+                  onClick={(event) =>
+                    moveTo(
+                      index,
+                      index - 1,
+                      event.currentTarget === document.activeElement
+                        ? "up"
+                        : undefined,
+                    )
+                  }
                 >
                   <ChevronUp aria-hidden="true" size={15} />
                 </button>
@@ -297,7 +370,15 @@ export function QueueDrawer(): JSX.Element | null {
                   aria-label={`Move ${track.title} down`}
                   title="Move down"
                   disabled={index === queue.length - 1}
-                  onClick={() => moveTo(index, index + 1)}
+                  onClick={(event) =>
+                    moveTo(
+                      index,
+                      index + 1,
+                      event.currentTarget === document.activeElement
+                        ? "down"
+                        : undefined,
+                    )
+                  }
                 >
                   <ChevronDown aria-hidden="true" size={15} />
                 </button>

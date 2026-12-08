@@ -24,6 +24,12 @@ export interface AutoSkipDependencies {
   skipToNext(): Promise<void>;
   notify(message: string): void;
   log(message: string): void;
+  /**
+   * True while a Play is still setting up its queue. MusicKit reports a
+   * restriction synchronously inside setQueue, before that Play has settled
+   * which songs it kept, so the Play path reports it instead.
+   */
+  isPlaySetupPending(): boolean;
 }
 
 export interface AutoSkip {
@@ -40,6 +46,12 @@ export function createAutoSkip(dependencies: AutoSkipDependencies): AutoSkip {
     onPlaybackError(error: unknown): boolean {
       const reason = musicKitReasonOf(error);
       if (!reason || !SKIPPABLE_REASONS.has(reason)) return false;
+      if (
+        reason === "CONTENT_RESTRICTED" &&
+        dependencies.isPlaySetupPending()
+      ) {
+        return false;
+      }
       const { current, queue, queueIndex, repeatMode } =
         dependencies.readPlayback();
       const hasNext =
@@ -49,7 +61,11 @@ export function createAutoSkip(dependencies: AutoSkipDependencies): AutoSkip {
       consecutive += 1;
       const title = current?.title ?? "A song";
       dependencies.log(`Skipping unplayable song (${reason}).`);
-      dependencies.notify(`Skipped “${title}” because it can't be played.`);
+      dependencies.notify(
+        reason === "CONTENT_RESTRICTED"
+          ? `Skipped “${title}” because MusicKit restricted this track.`
+          : `Skipped “${title}” because it can't be played.`,
+      );
       void dependencies.skipToNext().catch((skipError: unknown) => {
         dependencies.log(
           `Skip after playback error failed: ${
