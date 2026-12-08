@@ -433,8 +433,11 @@ pub(crate) fn write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// reqwest is built without a bundled crypto provider, as tauri-plugin-updater
 /// does, so ring becomes the process default before the first client exists.
+/// rustls 0.23.48 deprecates the ring provider because it has no post-quantum
+/// key exchange; it stays until the updater plugin moves off ring too.
 pub(crate) fn ensure_tls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 }
