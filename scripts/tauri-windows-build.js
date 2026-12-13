@@ -100,6 +100,51 @@ function buildEnv() {
   return env;
 }
 
+// Tauri uses the directory holding makensis.exe as the NSIS resource root.
+// Some installers keep only the compiler under Bin and put the launcher plus
+// Plugins\x86-unicode one level up, so promote that parent for the Tauri child.
+function isNsisRoot(dir) {
+  return (
+    statSync(path.join(dir, "makensis.exe"), {
+      throwIfNoEntry: false,
+    })?.isFile() &&
+    statSync(path.join(dir, "Plugins", "x86-unicode"), {
+      throwIfNoEntry: false,
+    })?.isDirectory()
+  );
+}
+
+function correctedNsisPath() {
+  const explicit = process.env.NSIS_PATH?.trim();
+  const candidates = explicit
+    ? [explicit]
+    : (process.env.PATH ?? "").split(";");
+  for (const candidate of candidates) {
+    const compilerDir = path.resolve(
+      root,
+      candidate.trim().replace(/^"(.*)"$/, "$1"),
+    );
+    if (
+      !statSync(path.join(compilerDir, "makensis.exe"), {
+        throwIfNoEntry: false,
+      })?.isFile()
+    ) {
+      continue;
+    }
+    if (path.basename(compilerDir).toLowerCase() !== "bin") return null;
+    if (
+      statSync(path.join(compilerDir, "Plugins", "x86-unicode"), {
+        throwIfNoEntry: false,
+      })?.isDirectory()
+    ) {
+      return null;
+    }
+    const parent = path.dirname(compilerDir);
+    return isNsisRoot(parent) ? parent : null;
+  }
+  return null;
+}
+
 function run(cmd, cmdArgs, options = {}) {
   console.log(`> ${cmd} ${cmdArgs.join(" ")}`);
   const result = spawnSync(cmd, cmdArgs, {
@@ -129,16 +174,29 @@ function powershell(script, scriptArgs = []) {
 
 // Build via the Tauri CLI so tauri.conf.json remains the bundle authority.
 const tauri = process.platform === "win32" ? "npx.cmd" : "npx";
-run(tauri, [
-  "tauri",
-  "build",
-  "--target",
-  target,
-  "--bundles",
-  bundles,
-  "--",
-  "--locked",
-]);
+const tauriEnv = buildEnv();
+const nsisPath = correctedNsisPath();
+if (nsisPath) {
+  const key =
+    Object.keys(tauriEnv).find((name) => name.toLowerCase() === "nsis_path") ??
+    "NSIS_PATH";
+  tauriEnv[key] = nsisPath;
+  console.log(`[tauri-windows-build] Using NSIS root: ${nsisPath}`);
+}
+run(
+  tauri,
+  [
+    "tauri",
+    "build",
+    "--target",
+    target,
+    "--bundles",
+    bundles,
+    "--",
+    "--locked",
+  ],
+  { env: tauriEnv },
+);
 
 // Sign the produced installer + binaries, then verify.
 if (!skipSigning) {
