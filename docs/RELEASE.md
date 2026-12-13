@@ -279,8 +279,10 @@ and does not call `gh release view` or another release API to source notes.
 `npm run b` and `npm run r` replace the local `beta` or `main` branch with
 the fetched origin branch, discarding local commits on the target. The current
 branch does not need an upstream. `npm run vi` also discards local commits when
-syncing to its upstream. These are disposable VM setup commands; uncommitted
-files still block setup, and a missing remote target fails before any reset.
+syncing to its upstream. These are disposable VM setup commands: they also
+discard tracked, staged, and untracked changes without asking, keeping only
+ignored files such as `.env`, `node_modules`, and build output. A missing remote
+target fails before anything is discarded.
 
 ```text
 npm run r                        # sync the VM to origin/main

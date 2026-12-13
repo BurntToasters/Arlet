@@ -6,10 +6,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-// Failure modes: vi resets or cleans tracked, staged, or untracked user work;
-// b/r switches over a dirty tree before vi gets a chance to refuse; current or
+// Failure modes: b/r or vi stop on tracked, staged, or untracked changes on
+// the VM instead of discarding them, or discard ignored files such as .env,
+// node_modules, or build output; an untracked file that the target branch
+// tracks blocks the switch; changes are discarded before a missing target is
+// detected; current or
 // target branch commits ahead of origin incorrectly block VM synchronization;
-// detached HEAD, missing branches, malformed remotes/refs, or a stale
+// missing branches, malformed remotes/refs, or a stale
 // remote ref are treated as safe; a failed npm setup happens after an unsafe
 // switch; npm is invoked through a shell; leaving a branch whose upstream was
 // deleted (beta after stable promotion) blocks switching to a valid target,
@@ -55,6 +58,8 @@ function fixture(t) {
   git(repo, ["init", "--initial-branch=main"]);
   git(repo, ["config", "user.name", "Arlet Script Test"]);
   git(repo, ["config", "user.email", "script-test@example.invalid"]);
+  git(repo, ["config", "core.autocrlf", "false"]);
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".env\nnode_modules/\n");
   fs.writeFileSync(path.join(repo, "tracked.txt"), "base\n");
   git(repo, ["add", "."]);
   git(repo, ["commit", "-m", "base"]);
@@ -119,32 +124,78 @@ test("branch setup uses the requested origin branch and no shell for npm", (t) =
   assert.match(source, /shell:\s*false/);
 });
 
-test("branch setup refuses tracked, staged, and untracked work before switching", (t) => {
-  for (const kind of ["tracked", "staged", "untracked"]) {
-    const f = fixture(t);
-    const trackedFile = path.join(f.repo, "tracked.txt");
-    if (kind === "untracked") {
-      fs.writeFileSync(path.join(f.repo, "untracked.txt"), "keep\n");
-    } else {
-      fs.writeFileSync(trackedFile, "local edits\n");
-      if (kind === "staged") git(f.repo, ["add", "tracked.txt"]);
-    }
-    const head = git(f.repo, ["rev-parse", "HEAD"]);
-    const result = runScript(f, "branch-setup.js", ["origin", "beta"]);
+function makeVmMess(f) {
+  fs.writeFileSync(path.join(f.repo, "tracked.txt"), "local edits\n");
+  fs.writeFileSync(path.join(f.repo, "staged.txt"), "staged\n");
+  git(f.repo, ["add", "staged.txt"]);
+  fs.writeFileSync(path.join(f.repo, "untracked.txt"), "scratch\n");
+  fs.writeFileSync(path.join(f.repo, ".env"), "SECRET=keep\n");
+  fs.mkdirSync(path.join(f.repo, "node_modules"));
+  fs.writeFileSync(path.join(f.repo, "node_modules", "dep.js"), "keep\n");
+}
 
-    assert.notEqual(result.status, 0, `${kind}: ${output(result)}`);
-    assert.match(output(result), /Working tree is not clean/);
-    assert.equal(git(f.repo, ["branch", "--show-current"]), "main");
-    assert.equal(git(f.repo, ["rev-parse", "HEAD"]), head);
-    if (kind === "untracked") {
-      assert.equal(
-        fs.readFileSync(path.join(f.repo, "untracked.txt"), "utf8"),
-        "keep\n",
-      );
-    } else {
-      assert.equal(fs.readFileSync(trackedFile, "utf8"), "local edits\n");
-    }
+function assertVmMessGone(f) {
+  assert.equal(git(f.repo, ["status", "--porcelain=v1", "-uall"]), "");
+  assert.equal(
+    fs.readFileSync(path.join(f.repo, "tracked.txt"), "utf8"),
+    "base\n",
+  );
+  assert.equal(fs.existsSync(path.join(f.repo, "staged.txt")), false);
+  assert.equal(fs.existsSync(path.join(f.repo, "untracked.txt")), false);
+  assert.equal(
+    fs.readFileSync(path.join(f.repo, ".env"), "utf8"),
+    "SECRET=keep\n",
+  );
+  assert.equal(
+    fs.readFileSync(path.join(f.repo, "node_modules", "dep.js"), "utf8"),
+    "keep\n",
+  );
+}
+
+test("branch setup discards tracked, staged, and untracked changes but keeps ignored files", (t) => {
+  for (const target of ["beta", "main"]) {
+    const f = fixture(t);
+    makeVmMess(f);
+    const result = runScript(f, "branch-setup.js", ["origin", target]);
+
+    assert.equal(result.status, 0, `${target}: ${output(result)}`);
+    assert.equal(git(f.repo, ["branch", "--show-current"]), target);
+    assert.equal(
+      git(f.repo, ["rev-parse", "HEAD"]),
+      git(f.repo, ["rev-parse", `origin/${target}`]),
+    );
+    assertVmMessGone(f);
+    assert.equal(fs.readFileSync(f.marker, "utf8"), "run vi");
   }
+});
+
+test("branch setup replaces an untracked file that the target branch tracks", (t) => {
+  const f = fixture(t);
+  const expectedTip = advanceRemoteBeta(f);
+  fs.writeFileSync(path.join(f.repo, "beta.txt"), "local scratch\n");
+
+  const result = runScript(f, "branch-setup.js", ["origin", "beta"]);
+
+  assert.equal(result.status, 0, output(result));
+  assert.equal(git(f.repo, ["rev-parse", "HEAD"]), expectedTip);
+  assert.equal(
+    fs.readFileSync(path.join(f.repo, "beta.txt"), "utf8"),
+    "remote beta\n",
+  );
+});
+
+test("branch setup keeps changes when the target is missing", (t) => {
+  const f = fixture(t);
+  git(f.temp, ["--git-dir", f.remote, "update-ref", "-d", "refs/heads/beta"]);
+  fs.writeFileSync(path.join(f.repo, "tracked.txt"), "local edits\n");
+
+  const result = runScript(f, "branch-setup.js", ["origin", "beta"]);
+
+  assert.notEqual(result.status, 0, output(result));
+  assert.equal(
+    fs.readFileSync(path.join(f.repo, "tracked.txt"), "utf8"),
+    "local edits\n",
+  );
 });
 
 test("branch setup leaves unpublished current commits without blocking setup", (t) => {
@@ -203,17 +254,13 @@ test("branch setup refuses a missing target even when its remote-tracking ref is
   assert.equal(git(f.repo, ["rev-parse", "HEAD"]), head);
 });
 
-test("vi refuses dirty work but discards unpublished VM commits", (t) => {
+test("vi discards local changes and unpublished VM commits", (t) => {
   const dirty = fixture(t);
-  fs.writeFileSync(path.join(dirty.repo, "untracked.txt"), "keep\n");
-  const dirtyHead = git(dirty.repo, ["rev-parse", "HEAD"]);
+  makeVmMess(dirty);
   const dirtyResult = runScript(dirty, "vi.js");
-  assert.notEqual(dirtyResult.status, 0, output(dirtyResult));
-  assert.equal(git(dirty.repo, ["rev-parse", "HEAD"]), dirtyHead);
-  assert.equal(
-    fs.readFileSync(path.join(dirty.repo, "untracked.txt"), "utf8"),
-    "keep\n",
-  );
+  assert.equal(dirtyResult.status, 0, output(dirtyResult));
+  assertVmMessGone(dirty);
+  assert.equal(fs.readFileSync(dirty.marker, "utf8"), "ci --ignore-scripts");
 
   const ahead = fixture(t);
   fs.writeFileSync(path.join(ahead.repo, "local-commit.txt"), "keep\n");
@@ -230,7 +277,7 @@ test("vi refuses dirty work but discards unpublished VM commits", (t) => {
   assert.equal(fs.existsSync(path.join(ahead.repo, "local-commit.txt")), false);
 });
 
-test("branch setup rejects invalid refs and detached HEAD but allows no upstream", (t) => {
+test("branch setup rejects invalid refs but allows detached HEAD and no upstream", (t) => {
   const f = fixture(t);
   for (const args of [
     ["github", "beta"],
@@ -248,10 +295,9 @@ test("branch setup rejects invalid refs and detached HEAD but allows no upstream
   git(f.repo, ["checkout", "--detach"]);
   const detachedHead = git(f.repo, ["rev-parse", "HEAD"]);
   const detached = runScript(f, "branch-setup.js", ["origin", "beta"]);
-  assert.notEqual(detached.status, 0, output(detached));
-  assert.match(output(detached), /detached HEAD/);
-  assert.equal(git(f.repo, ["branch", "--show-current"]), "");
-  assert.equal(git(f.repo, ["rev-parse", "HEAD"]), detachedHead);
+  assert.equal(detached.status, 0, output(detached));
+  assert.equal(git(f.repo, ["branch", "--show-current"]), "beta");
+  assert.equal(git(f.repo, ["rev-parse", "main"]), detachedHead);
 
   const noUpstream = fixture(t);
   git(noUpstream.repo, ["switch", "-c", "local-only"]);
