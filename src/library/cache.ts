@@ -32,7 +32,11 @@ export interface LibraryCache {
     section: string,
     page: CachedPage<T>,
   ): Promise<void>;
-  clearSection(scope: string, section: string): Promise<void>;
+  replaceSection<T>(
+    scope: string,
+    section: string,
+    pages: CachedPage<T>[],
+  ): Promise<void>;
   setMeta(meta: CacheMeta): Promise<void>;
   getMeta(scope: string): Promise<CacheMeta | undefined>;
   clear(scope?: string): Promise<void>;
@@ -85,8 +89,12 @@ export class NativeLibraryCache implements LibraryCache {
     await this.call("library_cache_write_page", { scope, section, page });
   }
 
-  async clearSection(scope: string, section: string): Promise<void> {
-    await this.call("library_cache_clear_section", { scope, section });
+  async replaceSection<T>(
+    scope: string,
+    section: string,
+    pages: CachedPage<T>[],
+  ): Promise<void> {
+    await this.call("library_cache_replace_section", { scope, section, pages });
   }
 
   async setMeta(meta: CacheMeta): Promise<void> {
@@ -194,10 +202,28 @@ export class MemoryLibraryCache implements LibraryCache {
     });
   }
 
-  async clearSection(scope: string, section: string): Promise<void> {
+  async replaceSection<T>(
+    scope: string,
+    section: string,
+    pages: CachedPage<T>[],
+  ): Promise<void> {
+    // Build the replacement before clearing, so it mirrors an all-or-nothing
+    // section swap.
+    const replacement: Array<[string, MemoryPage]> = pages.map((page) => [
+      `${scope}\u0000${section}\u0000${pageCursor(page.cursor)}`,
+      {
+        page: {
+          ...page,
+          items: [...page.items],
+        },
+      },
+    ]);
     const prefix = `${scope}\u0000${section}\u0000`;
     for (const key of this.pages.keys()) {
       if (key.startsWith(prefix)) this.pages.delete(key);
+    }
+    for (const [key, value] of replacement) {
+      this.pages.set(key, value);
     }
   }
 

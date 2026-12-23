@@ -9,10 +9,15 @@ const FENCE_VERSION = 1;
 let memoryBlocked = new Set<AccountDataCategory>();
 let storageFailedClosed = false;
 let fenceRevision = 0;
+/** Categories blocked before the oldest outstanding lease, restored when all cancel. */
+let baselineBlocked: Set<AccountDataCategory> | undefined;
+/** Outstanding popup leases that may still cancel back to the baseline. */
+const outstandingLeases = new Set<number>();
+let nextLeaseId = 0;
 
+/** One outstanding account transition; pass it back to cancel it. */
 export interface AccountDataInvalidation {
-  revision: number;
-  previousBlocked: AccountDataCategory[];
+  readonly id: number;
 }
 
 interface StoredFence {
@@ -90,9 +95,11 @@ function unionCategories(
 }
 
 /**
- * Persistently fences categories before an account transition starts. A
- * returned lease can undo only this transition's fence if authorization fails
- * before the account changes.
+ * Persistently fences categories before an account transition starts. The
+ * first outstanding lease remembers the blocked set from before it; further
+ * leases while any is outstanding keep that baseline. A returned lease can
+ * undo this transition's fence only if every overlapping attempt is cancelled
+ * before an account changes.
  */
 export function beginAccountDataInvalidation(
   categories: readonly AccountDataCategory[] = ACCOUNT_DATA_CATEGORIES,
@@ -109,24 +116,47 @@ export function beginAccountDataInvalidation(
     ? unionCategories(stored.blocked, memoryBlocked)
     : allCategories();
   const blocked = unionCategories(previous, new Set(categories));
+  const lease: AccountDataInvalidation = { id: ++nextLeaseId };
   writeFence(blocked);
-  return {
-    revision: fenceRevision,
-    previousBlocked: ACCOUNT_DATA_CATEGORIES.filter((category) =>
-      previous.has(category),
-    ),
-  };
+  if (outstandingLeases.size === 0) {
+    baselineBlocked = new Set(previous);
+  }
+  outstandingLeases.add(lease.id);
+  return lease;
 }
 
-/** Clears a pre-transition fence only if no later fence operation superseded it. */
+/**
+ * Cancels one outstanding lease; an unknown or already committed lease is
+ * ignored. The baseline returns only when no lease remains, so another pending
+ * popup keeps the data fenced.
+ */
 export function cancelAccountDataInvalidation(
   invalidation: AccountDataInvalidation,
 ): void {
-  if (storageFailedClosed || invalidation.revision !== fenceRevision) return;
-  writeFence(new Set(invalidation.previousBlocked));
+  if (!outstandingLeases.delete(invalidation.id)) return;
+  if (outstandingLeases.size > 0) return;
+  const baseline = baselineBlocked;
+  baselineBlocked = undefined;
+  if (storageFailedClosed) return;
+  writeFence(new Set(baseline ?? allCategories()));
 }
 
-/** Unblocks a category only after its persisted data clear has succeeded. */
+/**
+ * Drops every outstanding lease without unblocking anything. Called once
+ * authorization succeeds or explicit sign-out starts, so a late failure from
+ * an older popup cannot restore an earlier fence; only a successful
+ * completeAccountDataClear may unblock afterwards.
+ */
+export function commitAccountDataInvalidation(): void {
+  outstandingLeases.clear();
+  baselineBlocked = undefined;
+}
+
+/**
+ * Unblocks a category only after its persisted data clear has succeeded. The
+ * category also leaves the remembered baseline so cancelling another lease
+ * cannot block it again.
+ */
 export function completeAccountDataClear(category: AccountDataCategory): void {
   if (storageFailedClosed) {
     throw new Error(
@@ -152,6 +182,7 @@ export function completeAccountDataClear(category: AccountDataCategory): void {
   const blocked = new Set(stored.blocked);
   blocked.delete(category);
   writeFence(blocked);
+  baselineBlocked?.delete(category);
 }
 
 /** Returns true on malformed, unavailable, or outstanding fences. */

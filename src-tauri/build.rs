@@ -31,6 +31,7 @@ fn main() {
         "library_cache_read_page",
         "library_cache_read_section",
         "library_cache_write_page",
+        "library_cache_replace_section",
         "library_cache_clear_section",
         "library_cache_set_meta",
         "library_cache_get_meta",

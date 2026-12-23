@@ -2,6 +2,7 @@
 
 import { waitFor as pollFor } from "./e2e-helpers.js";
 
+const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const PLAYLIST_ID = "playlist-1";
 const ALBUM_ID = "album-1";
 const SECOND_PLAYLIST_PAGE =
@@ -990,6 +991,120 @@ export async function runPlaylistPlayback({ page, check }) {
         `return Boolean(document.querySelector(".player-error"));`,
       )),
     { missingId, unresolvedOrder, finalIds: finalQueue?.ids },
+  );
+  await page.evaluate(`
+    window.__ARLET_E2E_MUSIC__.reset();
+    location.hash = "#/home";
+    return true;
+  `);
+
+  // Failure modes: playing the later copy of a duplicated song settles on the
+  // earlier copy while only the first playlist page is loaded, so the queue
+  // starts at the wrong occurrence and its next song is the early copy's.
+  await page.evaluate(`
+    const fixture = window.__ARLET_E2E_MUSIC__;
+    fixture.reset();
+    fixture.configure({
+      bigPlaylistDuplicate: { from: 3, to: 550 },
+      failNextLibraryPage: {
+        path: "playlist-big/tracks?offset=600",
+        once: true,
+      },
+    });
+    location.hash = "#/playlist/playlist-big";
+    return true;
+  `);
+  const bigPlaylistPartial = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.some((request) =>
+        String(request.path).includes("playlists/playlist-big/tracks?offset=600") &&
+        request.failedPage === true
+      ) && (() => {
+        const scroller = document.querySelector(".content-scroll");
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        const numbers = [...document.querySelectorAll(".library-row-number")];
+        return numbers.at(-1)?.textContent?.trim() === "600";
+      })()`,
+    20_000,
+  );
+  const BIG_ROW_NUMBER = "551";
+  const BIG_ROW_TITLE = "Big Track 550";
+  const bigPlaylistRowVisible = await waitFor(
+    page,
+    `(() => {
+      const target = ${JSON.stringify(BIG_ROW_NUMBER)};
+      const row = [...document.querySelectorAll(".library-row-number")]
+        .find((node) => node.textContent.trim() === target);
+      if (row) return true;
+      const scroller = document.querySelector(".content-scroll");
+      const list = document.querySelector(".library-track-list");
+      if (!scroller || !list) return false;
+      const rowHeight =
+        list.querySelector(".library-track-row")?.closest("li")?.getBoundingClientRect().height || 65;
+      const listTop =
+        list.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+      scroller.scrollTop = listTop + (Number(target) - 1) * rowHeight;
+      return false;
+    })()`,
+    10_000,
+  );
+  const bigPlaylistMark = await snapshotOf(page);
+  const bigPlaylistClick = await page.evaluate(`
+    const target = ${JSON.stringify(BIG_ROW_NUMBER)};
+    const expectedTitle = ${JSON.stringify(BIG_ROW_TITLE)};
+    const numberNode = [...document.querySelectorAll(".library-row-number")]
+      .find((node) => node.textContent.trim() === target);
+    const row = numberNode?.closest("li");
+    const button = row?.querySelector("button.library-track-row");
+    const number = numberNode?.textContent.trim() ?? null;
+    const title = row?.querySelector(".library-row-copy strong")?.textContent.trim() ?? null;
+    const matches = Boolean(button) && number === target && title === expectedTitle;
+    if (matches) button.click();
+    return { found: Boolean(button), matches, number, title, clicked: matches };
+  `);
+  const bigPlaylistQueued = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().transitions
+      .slice(${bigPlaylistMark.transitions.length})
+      .some((item) => item.type === "setQueue" && item.ids?.[0] === "big-0003")`,
+    15_000,
+  );
+  const bigPlaylistAfter = await snapshotOf(page);
+  const bigPlaylistSet = bigPlaylistAfter.transitions
+    .slice(bigPlaylistMark.transitions.length)
+    .find((item) => item.type === "setQueue" && item.ids?.[0] === "big-0003");
+  await page.evaluate(
+    `window.__ARLET_E2E_MUSIC__.configure({ failNextLibraryPage: null }); return true;`,
+  );
+  const bigPlaylistNext = await stepQueue(page, "Next track");
+  check(
+    "a duplicated song on a later playlist page plays that later occurrence",
+    bigPlaylistPartial &&
+      bigPlaylistRowVisible &&
+      bigPlaylistClick.found &&
+      bigPlaylistClick.matches &&
+      bigPlaylistClick.clicked &&
+      bigPlaylistClick.number === BIG_ROW_NUMBER &&
+      bigPlaylistClick.title === BIG_ROW_TITLE &&
+      bigPlaylistQueued &&
+      bigPlaylistSet?.ids?.[1] === "big-0551" &&
+      bigPlaylistAfter.queue.index === 0 &&
+      bigPlaylistAfter.queue.activeId === "big-0003" &&
+      bigPlaylistAfter.queue.items[1]?.id === "big-0551" &&
+      bigPlaylistNext.queue.activeId === "big-0551",
+    {
+      partial: bigPlaylistPartial,
+      rowVisible: bigPlaylistRowVisible,
+      clickedRowNumber: bigPlaylistClick.number,
+      clickedRowTitle: bigPlaylistClick.title,
+      clicked: bigPlaylistClick.clicked,
+      setQueue: bigPlaylistSet ?? null,
+      queue: bigPlaylistAfter.queue,
+      next: bigPlaylistNext.queue,
+      requests: bigPlaylistAfter.requests.slice(
+        bigPlaylistMark.requests.length,
+      ),
+    },
   );
   await page.evaluate(`
     window.__ARLET_E2E_MUSIC__.reset();

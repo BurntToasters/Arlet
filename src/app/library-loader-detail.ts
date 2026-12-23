@@ -32,10 +32,80 @@ import {
 } from "./library-loader-helpers.ts";
 
 /**
- * Upper bound for one detail list. The native cache takes at most 10,000
- * entries per page, and the playlist or album record itself takes one.
+ * Upper bound for one detail list: Apple's library limit. The cap only stops
+ * asking for more pages; songs already fetched are never dropped, and a
+ * remaining `next` keeps the list incomplete.
  */
-const MAX_DETAIL_ITEMS = 9_999;
+const MAX_DETAIL_ITEMS = 100_000;
+
+/**
+ * Detail cache pages stay well under the native page caps (10,000 items and
+ * 16 MiB of item data) so one big detail can be split across chained pages.
+ */
+const DETAIL_CACHE_PAGE_ITEMS = 4_000;
+const DETAIL_CACHE_PAGE_BYTES = 8 * 1024 * 1024;
+const DETAIL_CACHE_CURSOR_PREFIX = "arlet-detail-page-";
+
+/** Show every page up to this many items, then throttle publishes. */
+const DETAIL_PUBLISH_EVERY_PAGE_LIMIT = 1_000;
+/** Pages between intermediate publishes beyond the short-list limit. */
+const DETAIL_PUBLISH_PAGES = 10;
+
+const utf8 = new TextEncoder();
+
+function serializedItemBytes(item: unknown): number {
+  const text = JSON.stringify(item);
+  return text === undefined ? 0 : utf8.encode(text).length;
+}
+
+/**
+ * Splits one detail's cached items into chained pages. Small details stay a
+ * single page; big ones link chunks with internal cursors and only the last
+ * chunk keeps the real remaining `next`.
+ */
+function detailCachePages(
+  entries: LibraryEntity[],
+  next: string | undefined,
+  updatedAt: number,
+): CachedPage<LibraryEntity>[] {
+  const chunks: LibraryEntity[][] = [];
+  let chunk: LibraryEntity[] = [];
+  let chunkBytes = 0;
+  for (const entry of entries) {
+    const size = serializedItemBytes(entry);
+    if (
+      chunk.length > 0 &&
+      (chunk.length >= DETAIL_CACHE_PAGE_ITEMS ||
+        chunkBytes + size > DETAIL_CACHE_PAGE_BYTES)
+    ) {
+      chunks.push(chunk);
+      chunk = [];
+      chunkBytes = 0;
+    }
+    chunk.push(entry);
+    chunkBytes += size;
+  }
+  if (chunk.length > 0) chunks.push(chunk);
+  if (chunks.length <= 1) {
+    return [
+      {
+        cursor: undefined,
+        items: chunks[0] ?? [],
+        next,
+        updatedAt,
+      },
+    ];
+  }
+  return chunks.map((items, index) => ({
+    cursor: index === 0 ? undefined : `${DETAIL_CACHE_CURSOR_PREFIX}${index}`,
+    items,
+    next:
+      index === chunks.length - 1
+        ? next
+        : `${DETAIL_CACHE_CURSOR_PREFIX}${index + 1}`,
+    updatedAt,
+  }));
+}
 
 interface DetailResult {
   item?: LibraryEntity;
@@ -205,12 +275,18 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
     const generation = cache.currentGeneration();
     const cacheSection = detailCacheSection(kind, id, source);
     const cursors = new Set<string>();
-    let items = first.items;
+    const items = [...first.items];
     let cursor: string | undefined = followableCursor(first.next);
     let failure: string | undefined;
+    let pagesSincePublish = 0;
+    const publish = (): void => {
+      onPage?.([...items], cursor);
+      pagesSincePublish = 0;
+    };
     while (cursor && items.length < MAX_DETAIL_ITEMS) {
       if (cursors.has(cursor)) {
-        log(`Detail paging stopped: Apple Music repeated a ${kind} page.`);
+        failure = `Apple Music repeated a ${kind} page.`;
+        log(`Detail paging stopped: ${failure}`);
         break;
       }
       cursors.add(cursor);
@@ -223,30 +299,35 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         break;
       }
       if (!isCurrent()) return undefined;
-      // One new array per page; the earlier items keep their identity.
-      const merged = [...items, ...page.items];
-      items =
-        merged.length > MAX_DETAIL_ITEMS
-          ? merged.slice(0, MAX_DETAIL_ITEMS)
-          : merged;
+      for (const item of page.items) items.push(item);
       cursor = followableCursor(page.next);
-      onPage?.(items, cursor);
+      pagesSincePublish += 1;
+      if (
+        items.length <= DETAIL_PUBLISH_EVERY_PAGE_LIMIT ||
+        pagesSincePublish >= DETAIL_PUBLISH_PAGES
+      ) {
+        publish();
+      }
     }
     if (!isCurrent()) return undefined;
     // A partial refresh must not replace the cache or the list already shown.
-    if (failure) return { items, next: cursor, failed: failure };
+    if (failure) {
+      // Show every page fetched before the failure when there is no cache.
+      if (pagesSincePublish > 0) publish();
+      return { items, next: cursor, failed: failure };
+    }
     try {
       await ensureLibraryCache(generation);
       if (!isCurrent()) return undefined;
-      await enqueueCacheMutation(isCurrent, async () => {
-        await libraryCache.clearSection(LIBRARY_CACHE_SCOPE, cacheSection);
-        await libraryCache.writePage(LIBRARY_CACHE_SCOPE, cacheSection, {
-          cursor: undefined,
-          items: first.item ? [first.item, ...items] : items,
-          next: cursor,
-          updatedAt: now(),
-        });
-      });
+      const updatedAt = now();
+      const entries = first.item ? [first.item, ...items] : items;
+      await enqueueCacheMutation(isCurrent, () =>
+        libraryCache.replaceSection(
+          LIBRARY_CACHE_SCOPE,
+          cacheSection,
+          detailCachePages(entries, cursor, updatedAt),
+        ),
+      );
     } catch (error) {
       log(`${detailLabels(kind).write}: ${safeErrorMessage(error)}`);
     }
@@ -361,14 +442,13 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         await ensureLibraryCache(generation);
         if (!isCurrent()) return;
         try {
-          await enqueueCacheMutation(isCurrent, async () => {
-            await libraryCache.clearSection(LIBRARY_CACHE_SCOPE, cacheSection);
-            await libraryCache.writePage(
+          await enqueueCacheMutation(isCurrent, () =>
+            libraryCache.replaceSection(
               LIBRARY_CACHE_SCOPE,
               cacheSection,
-              page,
-            );
-          });
+              detailCachePages(page.items, page.next, page.updatedAt),
+            ),
+          );
         } catch (error) {
           log(`${labels.write}: ${safeErrorMessage(error)}`);
         }

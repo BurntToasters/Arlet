@@ -5,6 +5,7 @@ import {
   ACCOUNT_DATA_CATEGORIES,
   beginAccountDataInvalidation,
   cancelAccountDataInvalidation,
+  commitAccountDataInvalidation,
   completeAccountDataClear,
   storedBlockedAccountData,
   type AccountDataCategory,
@@ -446,6 +447,9 @@ export function createControllerAccount(
       log("Authorizing… waiting for Apple Music sign-in window.");
       const userToken = await authorize(instance);
       authorized = true;
+      // The popup authorized: keep the fence until the clears succeed, and
+      // ignore late failures from overlapping popups.
+      commitAccountDataInvalidation();
       registerSensitiveValue(userToken);
       if (await stopIfSignedOut()) return;
       // MusicKit may have switched accounts while the popup was open. Drop
@@ -591,6 +595,8 @@ export function createControllerAccount(
     // Establish the durable fence before resetting state or dropping Apple's
     // token. If storage cannot verify it, no destructive transition proceeds.
     beginAccountDataInvalidation();
+    // Explicit sign-out owns the fence; late popup failures must not lift it.
+    commitAccountDataInvalidation();
     signOutGeneration += 1;
     // Explicit sign-out revokes every still-running popup, including one the
     // user previously cancelled. Cancel alone does not invalidate success.

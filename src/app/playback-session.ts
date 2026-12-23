@@ -320,6 +320,11 @@ export interface PlaybackSession {
   isResuming(): boolean;
   /** Deletes the saved file and cancels any save already scheduled. */
   clear(): Promise<void>;
+  /**
+   * Deletes the saved file, scheduled saves and any prefetched or in-flight
+   * startup read, without dropping the parked queue or a resume in flight.
+   */
+  discardSavedSession(): Promise<void>;
   /** Saves now and resolves once the write finished (before quitting). */
   saveNow(): Promise<void>;
 }
@@ -355,12 +360,16 @@ export function createPlaybackSession(
   let settingsLoaded = false;
   let restoreStarted = false;
   // The saved-file read started before MusicKit was ready, if restore is on.
-  let prefetched: { generation: number; payload: Promise<unknown> } | undefined;
+  let prefetched:
+    { fileGeneration: number; payload: Promise<unknown> } | undefined;
   // Saves stay off until the saved file has been read or deliberately skipped;
   // otherwise an early save would overwrite the file before it is restored.
   let ready = false;
-  // Bumped on clear so an in-flight load or save cannot bring the file back.
+  // Bumped on clear so a resume in flight sees it is no longer current.
   let generation = 0;
+  // Bumped when the saved file is invalidated so a queued save or a startup
+  // read cannot bring it back.
+  let fileGeneration = 0;
   let chain: Promise<void> = Promise.resolve();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let lastSaveAt = Number.NEGATIVE_INFINITY;
@@ -424,9 +433,9 @@ export function createPlaybackSession(
       return;
     }
     lastSaveAt = savedAt;
-    const saveGeneration = generation;
+    const saveGeneration = fileGeneration;
     void enqueue(async () => {
-      if (saveGeneration !== generation) return;
+      if (saveGeneration !== fileGeneration) return;
       await savePlaybackSessionPayload(json, invokeFn);
     }).catch((error: unknown) => {
       dependencies.log(
@@ -496,7 +505,8 @@ export function createPlaybackSession(
   /**
    * Reads the saved file ahead of MusicKit configure when restore is on. The
    * read only fetches; it applies nothing until tryRestore sees an authorized
-   * account, and clear() bumps the generation so a stale read is dropped.
+   * account, and clear or discarding bumps the file generation so a stale read
+   * is dropped.
    */
   const prefetchSavedSession = (): void => {
     if (prefetched || restoreStarted || !getState().settings.restoreSession) {
@@ -505,7 +515,7 @@ export function createPlaybackSession(
     const payload = enqueue(() => loadPlaybackSessionPayload(invokeFn));
     // Nobody may await it yet, so a failed read must not go unhandled here.
     void payload.catch(() => undefined);
-    prefetched = { generation, payload };
+    prefetched = { fileGeneration, payload };
   };
 
   const tryRestore = (): void => {
@@ -520,16 +530,16 @@ export function createPlaybackSession(
       ready = true;
       return;
     }
-    const restoreGeneration = generation;
+    const restoreGeneration = fileGeneration;
     const payload =
-      prefetched?.generation === generation
+      prefetched?.fileGeneration === fileGeneration
         ? prefetched.payload
         : enqueue(() => loadPlaybackSessionPayload(invokeFn));
     prefetched = undefined;
     void payload
       .then((raw) => {
         if (
-          restoreGeneration === generation &&
+          restoreGeneration === fileGeneration &&
           !isAccountDataBlocked("queue")
         ) {
           applySnapshot(parsePlaybackSession(raw));
@@ -709,9 +719,24 @@ export function createPlaybackSession(
 
     async clear(): Promise<void> {
       generation += 1;
+      fileGeneration += 1;
       prefetched = undefined;
       cancelSaveTimer();
       if (getState().playback.pendingRestore) setPendingRestore(undefined);
+      try {
+        await enqueue(() => deletePlaybackSessionPayload(invokeFn));
+      } catch (error) {
+        dependencies.log(
+          `Playback session clear failed: ${safeErrorMessage(error)}`,
+        );
+        throw error;
+      }
+    },
+
+    async discardSavedSession(): Promise<void> {
+      fileGeneration += 1;
+      prefetched = undefined;
+      cancelSaveTimer();
       try {
         await enqueue(() => deletePlaybackSessionPayload(invokeFn));
       } catch (error) {

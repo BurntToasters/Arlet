@@ -67,9 +67,9 @@ export function createLibraryCacheCoordinator(
       await storedCache.writePage(scope, section, page);
       assertAccountDataAvailable("library");
     },
-    clearSection: async (scope, section) => {
+    replaceSection: async (scope, section, pages) => {
       assertAccountDataAvailable("library");
-      await storedCache.clearSection(scope, section);
+      await storedCache.replaceSection(scope, section, pages);
       assertAccountDataAvailable("library");
     },
     setMeta: async (meta) => {

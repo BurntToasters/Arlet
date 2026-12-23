@@ -43,6 +43,7 @@
     "allow-library-cache-read-page",
     "allow-library-cache-read-section",
     "allow-library-cache-write-page",
+    "allow-library-cache-replace-section",
     "allow-library-cache-clear-section",
     "allow-library-cache-set-meta",
     "allow-library-cache-get-meta",

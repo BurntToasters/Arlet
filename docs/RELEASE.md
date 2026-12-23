@@ -298,9 +298,11 @@ verified; only that suite can be deferred. `test:all` and `release-session`
 print a reminder. Before `release:publish`, run `npm run test:e2e:app` at a
 Windows desktop on the release commit, then `npm run release:verify:e2e`.
 Publication independently enforces a passing full-suite report from the exact
-commit, a clean worktree at build, run, and publication time, and a matching
-E2E binary hash. The report expires after 24 hours. Focused scenario runs, SSH
-runs, and reports from dirty or different commits do not count. Non-Windows
+commit, complete coverage of every registered scenario with recorded completion
+and a passing isolation check per scenario, a clean worktree at build, run, and
+publication time, and a matching E2E binary hash. The report expires after 24
+hours. Focused scenario runs, SSH runs, old reports without completion
+evidence, and reports from dirty or different commits do not count. Non-Windows
 hosts still fail.
 
 `release:win:continue` runs: session verify → licenses → draft (single

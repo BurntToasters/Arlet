@@ -291,6 +291,80 @@ async function idleCap(page, check, artifactDir) {
     },
   );
 
+  // The timer expires while MusicKit reports loading between songs: the
+  // expiry is remembered and fires as soon as playing resumes, once, with the
+  // pause and notice following promptly rather than arming four fresh hours.
+  // Failure modes: the expiry is forgotten (no prompt pause or notice), it
+  // fires twice, or the notice or pause arrives late.
+  const loadingMark = await mark(page);
+  await page.evaluate(`
+    window.__ARLET_IDLE_NOTICES__ = [];
+    window.__ARLET_IDLE_ON_NOTICE__ = (event) =>
+      window.__ARLET_IDLE_NOTICES__.push(event.detail);
+    window.addEventListener("arlet:action-notice", window.__ARLET_IDLE_ON_NOTICE__);
+    return true;
+  `);
+  const loadingPlayAt = Date.now();
+  const loadingStarted = await clickPlayButton(page);
+  const loadingPlaying = await buttonIs(page, "Pause", 5000);
+  await sleepUntil(loadingPlayAt + 2000);
+  await fixtureCall(page, "emitPlaybackState", [1]);
+  await sleepUntil(loadingPlayAt + IDLE_TEST_MS + 500);
+  const loadingStillHeld = await page.evaluate(`
+    return {
+      pauses: window.__ARLET_E2E_MUSIC__.snapshot().transitions
+        .slice(${loadingMark.transitions})
+        .filter((item) => item.type === "pause").length,
+      notices: window.__ARLET_IDLE_NOTICES__.length,
+    };
+  `);
+  const loadingPlayingAgainAt = Date.now();
+  await fixtureCall(page, "emitPlaybackState", [2]);
+  const loadingPauseLanded = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions
+      .slice(${loadingMark.transitions})
+      .some((item) => item.type === "pause")`,
+    2000,
+  );
+  const loadingPauseDelay = Date.now() - loadingPlayingAgainAt;
+  await sleep(1000);
+  const loadingResult = await page.evaluate(`
+    const notices = [...window.__ARLET_IDLE_NOTICES__];
+    window.removeEventListener("arlet:action-notice", window.__ARLET_IDLE_ON_NOTICE__);
+    delete window.__ARLET_IDLE_ON_NOTICE__;
+    delete window.__ARLET_IDLE_NOTICES__;
+    return {
+      pauses: window.__ARLET_E2E_MUSIC__.snapshot().transitions
+        .slice(${loadingMark.transitions})
+        .filter((item) => item.type === "pause").length,
+      notices,
+      button: document.querySelector(".play-button")?.getAttribute("aria-label") ?? null,
+    };
+  `);
+  check(
+    "idle cap: an expiry during loading pauses promptly once when playing resumes",
+    loadingStarted &&
+      loadingPlaying &&
+      loadingStillHeld.pauses === 0 &&
+      loadingStillHeld.notices === 0 &&
+      loadingPlayingAgainAt > loadingPlayAt + IDLE_TEST_MS &&
+      loadingPauseLanded &&
+      loadingPauseDelay <= 1500 &&
+      loadingResult.pauses === 1 &&
+      loadingResult.button === "Play" &&
+      loadingResult.notices.length === 1 &&
+      loadingResult.notices[0] === IDLE_NOTICE,
+    {
+      loadingStarted,
+      loadingPlaying,
+      loadingStillHeld,
+      loadingPauseLanded,
+      loadingPauseDelay,
+      loadingResult,
+    },
+  );
+
   // Restored before Play, so the next timer uses the real limit.
   await restoreTimers(page);
   await clickPlayButton(page);

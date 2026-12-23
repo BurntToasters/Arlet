@@ -365,7 +365,7 @@ export function createControllerSettings(
       ...getState().settings,
       restoreSession: enabled,
     });
-    if (!enabled) await playbackSession.clear();
+    if (!enabled) await playbackSession.discardSavedSession();
   };
 
   const setUpdateChannel = async (channel: UpdateChannel): Promise<void> => {

@@ -2,18 +2,19 @@
 
 This document tracks our progress through the Arlet `docs/history/plan.md` architecture brief to easily pick up where we left off.
 
-## 📌 Status (2026-12-06 — read first)
+## 📌 Status (2026-12-22 — read first)
 
-The current version is `0.5.0-beta.2` (`package.json` and
-`src-tauri/tauri.conf.json`). `v0.5.0-beta.1` (hosted MusicKit token) is
-tagged, and `v0.5.0-beta.2` is written up in `CHANGELOG.md`. As of 2026-12-01,
+`v0.5.0` is the latest stable release. `0.5.1-beta.1` is in progress on
+`next-0.5.1` (`package.json` and `src-tauri/tauri.conf.json`): the fixes from
+the 2026-12-22 audit of `v0.5.0`. It is planned as the only beta before
+`0.5.1`. As of 2026-12-01,
 `music-api.arlet.rosiecdn.win` resolves (CNAME to the DigitalOcean Spaces
 CDN), and `musickit/arlet-token.json` is live (HTTP 200, keys `version`,
 `token`, `signature`). `musickit/min-version.json` is live as of 2026-12-06: the stable minimum is
 `0.0.0`, the beta minimum is `0.5.0-beta.1`, and its signature is verified.
 The hosted token had 164 days left as of 2026-12-06.
 Run `npm run sync-version` when the version changes.
-0.3.0 and 0.4.0 shipped; their items below are kept for history.
+0.3.0, 0.4.0, and 0.5.0 shipped; their items below are kept for history.
 
 - [x] **0.3.0 performance:** virtualized library grid and Up Next, store
       subscriptions split by slice, sized artwork, batched ratings, WAL
@@ -132,7 +133,7 @@ Added in the 2026-12-06 pre-stable audit:
 **Rust**
 
 - [ ] Library cache corruption is handled only at open (`library_cache.rs`); later read errors are not recovered.
-- [ ] Each page write rescans its section.
+- [x] Each page write rescans its section.
 - [ ] Sign-out leaves rows in free pages of the cache file.
 - [ ] A partial media-session setup leaks handlers (`windows_media.rs`).
 

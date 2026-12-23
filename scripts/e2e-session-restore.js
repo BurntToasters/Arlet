@@ -398,6 +398,81 @@ export async function runSessionRestore({ page, check, dataDir }) {
     },
   );
 
+  // 4b. Turning Resume off while a restored queue is parked deletes the file
+  // but leaves the parked queue playable from its saved position.
+  // Failure modes: turning Resume off clears pendingRestore so Play starts
+  // nothing, or the file survives and would restore on the next launch.
+  await page.evaluate("window.__ARLET_E2E_MUSIC__.reset(); return true;");
+  await sleep(2500);
+  fs.rmSync(backupFile, { force: true });
+  seedSession(sessionFile);
+  await reloadApp(page);
+  const parkedRestored = await waitFor(
+    page,
+    `document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent === "Track C" &&
+      document.querySelector(".player-progress span")?.textContent === "0:42"`,
+    15_000,
+  );
+  await page.evaluate('location.hash = "#/settings"; return true;');
+  await waitFor(page, 'document.querySelector("#playback-heading")');
+  await setResumeToggle(page, false);
+  const parkedFileGone = await waitForFile(sessionFile, false);
+  const parkedStillShown = await page.evaluate(`
+    return {
+      title: document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent ?? null,
+      position: document.querySelector(".player-progress span")?.textContent ?? null,
+      button: document.querySelector(".play-button")?.getAttribute("aria-label") ?? null,
+    };`);
+  const parkedMark = await page.evaluate(`
+    return window.__ARLET_E2E_MUSIC__.snapshot().transitions.length;`);
+  await page.evaluate(`
+    document.querySelector(".play-button")?.click();
+    return true;`);
+  const parkedResumed = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions
+      .slice(${parkedMark})
+      .some((item) => item.type === "play")`,
+    15_000,
+  );
+  const parkedTransitions = await page.evaluate(
+    `return window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${parkedMark});`,
+  );
+  const parkedSetQueue = parkedTransitions.find(
+    (item) => item.type === "setQueue",
+  );
+  const parkedSeek = parkedTransitions.find(
+    (item) => item.type === "seekToTime",
+  );
+  await sleep(2500);
+  check(
+    "turning Resume off while a restored queue is parked keeps it playable from its position",
+    parkedRestored &&
+      parkedFileGone &&
+      !fs.existsSync(sessionFile) &&
+      parkedStillShown.title === "Track C" &&
+      parkedStillShown.position === "0:42" &&
+      parkedStillShown.button === "Play" &&
+      parkedResumed &&
+      JSON.stringify(parkedSetQueue?.ids) ===
+        JSON.stringify(SAVED_IDS.slice(SAVED_INDEX)) &&
+      parkedSetQueue?.options?.startWith === 0 &&
+      parkedSeek !== undefined &&
+      Math.abs((parkedSeek?.seconds ?? -1) - SAVED_POSITION) < 0.001 &&
+      !fs.existsSync(sessionFile),
+    {
+      parkedRestored,
+      parkedFileGone,
+      parkedStillShown,
+      parkedResumed,
+      parkedSetQueue,
+      parkedSeek,
+      order: parkedTransitions.map((item) => item.type),
+      fileAfterPlay: fs.existsSync(sessionFile),
+    },
+  );
+  await setResumeToggle(page, true);
+
   // 5. Sign-out deletes the file, and no save follows it.
   await page.evaluate('location.hash = "#/settings"; return true;');
   await clickByText(page, "button", "Sign out");

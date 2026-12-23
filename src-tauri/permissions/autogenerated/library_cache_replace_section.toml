@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-cache-replace-section"
+description = "Enables the library_cache_replace_section command without any pre-configured scope."
+commands.allow = ["library_cache_replace_section"]
+
+[[permission]]
+identifier = "deny-library-cache-replace-section"
+description = "Denies the library_cache_replace_section command without any pre-configured scope."
+commands.deny = ["library_cache_replace_section"]

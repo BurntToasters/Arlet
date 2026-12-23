@@ -31,6 +31,9 @@
 // 11. Auto-load loops forever after a page error, or Load more stays visible
 //    while auto-loading. Checked by the bounded request count and the
 //    Load more checks.
+// 12. A cyclic list cursor loops hundreds of times instead of stopping with
+//    the loaded items and a recoverable error, or Refresh cannot recover it.
+//    Checked by "a cyclic list cursor stops requesting" and its Refresh check.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -861,6 +864,92 @@ export async function runLibraryView({ page, check, artifactDir }) {
         attemptsLate,
         loadingAll: errorView.loadingAll,
         loadMore: errorView.loadMore,
+      },
+    );
+
+    // Cyclic list cursor: a returned next that was already requested keeps
+    // the items, stops paging, shows an error, and Refresh recovers.
+    await reloadApp(page);
+    await startFixture(page, { repeatLibraryCursor: true });
+    await page.evaluate(
+      `localStorage.setItem(${q(STORAGE_KEY)}, JSON.stringify({ albums: { sort: "title-desc", favorites: false, content: "all" } })); return true;`,
+    );
+    const listRequests = async () =>
+      (await snapshot(page)).requests.filter(
+        (request) =>
+          request.path.split("?")[0] === LIST_PATHS.albums &&
+          !request.path.includes("ids=") &&
+          request.query?.ids === undefined,
+      ).length;
+    await openSection(page, "albums");
+    const cycleNoteShown = await waitFor(
+      page,
+      `[...document.querySelectorAll(".library-stale-note")].some((node) => node.textContent.includes("Refresh failed"))`,
+      15_000,
+    );
+    const cycleSettled = await waitFor(
+      page,
+      `!document.querySelector("[data-library-loading-all]")`,
+      10_000,
+    );
+    const cycleRequestsEarly = await listRequests();
+    await sleep(1500);
+    const cycleRequestsLate = await listRequests();
+    const cycleView = await readView(page, "albums");
+    const cycleCache = await page.evaluate(`
+      const cached = await window.__TAURI_INTERNALS__.invoke(
+        "library_cache_read_section",
+        { scope: ${q(LIBRARY_CACHE_SCOPE)}, section: "albums" },
+      );
+      return {
+        count: cached?.items?.length ?? 0,
+        next: cached?.next ?? null,
+      };`);
+    record(
+      "a cyclic list cursor stops requesting, keeps the items, and shows the error",
+      cycleNoteShown &&
+        cycleSettled &&
+        cycleRequestsEarly >= 2 &&
+        cycleRequestsEarly <= 4 &&
+        cycleRequestsLate === cycleRequestsEarly &&
+        cycleView.count === "200 of 200" &&
+        cycleView.items.length > 0 &&
+        cycleCache.count === 200 &&
+        cycleCache.next === null,
+      {
+        cycleNoteShown,
+        cycleSettled,
+        cycleRequestsEarly,
+        cycleRequestsLate,
+        count: cycleView.count,
+        rendered: cycleView.items.length,
+        cycleCache,
+      },
+    );
+
+    await fixtureCall(page, "configure", [{ repeatLibraryCursor: false }]);
+    await page.evaluate(
+      `document.querySelector('button[aria-label="Refresh library"]')?.click(); return true;`,
+    );
+    const cycleRecovered = await waitFor(
+      page,
+      `document.querySelector(".library-result-count")?.textContent.trim() === "250 of 250" && !document.querySelector(".library-stale-note")`,
+      20_000,
+    );
+    const recoveredRequests = await listRequests();
+    const recoveredView = await readView(page, "albums");
+    record(
+      "Refresh recovers from a cyclic list cursor once the fixture is normal",
+      cycleRecovered &&
+        recoveredRequests > cycleRequestsLate &&
+        recoveredView.count === "250 of 250" &&
+        recoveredView.items.length > 0,
+      {
+        cycleRecovered,
+        before: cycleRequestsLate,
+        after: recoveredRequests,
+        count: recoveredView.count,
+        rendered: recoveredView.items.length,
       },
     );
 

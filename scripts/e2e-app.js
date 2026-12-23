@@ -65,6 +65,7 @@ import {
   isIgnorableReleaseDirtyPath,
   porcelainPaths,
 } from "./release-session.js";
+import { SCENARIO_NAMES } from "./e2e-scenario-names.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TARGET_DIR = path.join(root, "src-tauri", "target", "e2e");
@@ -206,6 +207,14 @@ const SCENARIO_REGISTRY = [
   ["session-restore", runSessionRestore],
 ];
 
+// Fail fast if the registry drifts from the shared release-verifier list.
+const registeredScenarioNames = SCENARIO_REGISTRY.map(([name]) => name);
+if (registeredScenarioNames.join() !== SCENARIO_NAMES.join()) {
+  throw new Error(
+    `[e2e-app] SCENARIO_REGISTRY must match scripts/e2e-scenario-names.js in names and order. Registry: ${registeredScenarioNames.join(", ")}. Shared: ${SCENARIO_NAMES.join(", ")}.`,
+  );
+}
+
 // Scenarios that intentionally end signed out. The isolation guard skips the
 // signed-in invariant for these only.
 const SCENARIOS_ENDING_SIGNED_OUT = new Set(["session-restore"]);
@@ -219,11 +228,13 @@ const FIXTURE_CONTROL_DEFAULTS = {
   holdSeek: false,
   hangAuthorize: false,
   delayPaths: [],
+  bigPlaylistDuplicate: null,
   delayTerms: {},
   queueEditDelayMs: 0,
   rejectPaths: [],
   failNextLibraryPage: null,
   failNextPlaylistAdd: null,
+  holdPlaylistAdd: false,
   rejectQueryKeys: [],
   rejectMeStatus: 0,
   rejectAuthorize: false,
@@ -233,6 +244,8 @@ const FIXTURE_CONTROL_DEFAULTS = {
   rejectPlayTimes: 0,
   repeatPlaylistCursor: false,
   repeatViewCursor: false,
+  repeatLibraryCursor: false,
+  tenThousandPlaylist: false,
   pinArtListExpired: false,
   // Replay shelves answer data (configure({ replay }) in e2e-music-fixture.js).
   replay: "data",
@@ -2332,6 +2345,7 @@ async function run() {
   const artifactDir = path.join(root, "e2e-artifacts", stamp);
   const checks = [];
   let selectedScenarios = [];
+  const completedScenarios = [];
   let fullSuite = false;
   let scenarioSelectionError = null;
   const check = (name, passed, detail) => {
@@ -3576,6 +3590,7 @@ async function run() {
               return { page, exited: restarted.exited, ready };
             },
           });
+          completedScenarios.push(name);
         } catch (error) {
           check(`${name} completes`, false, String(error?.message ?? error));
         } finally {
@@ -3799,12 +3814,22 @@ async function run() {
       },
     );
     const version = db.prepare("PRAGMA user_version").get().user_version;
+    // Schema 3 stores each page's item bytes; a page left at 0 was not filled.
+    const pagesWithoutSize = db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM music_pages p
+         WHERE p.item_bytes = 0 AND EXISTS (
+           SELECT 1 FROM music_page_items i WHERE i.scope = p.scope
+             AND i.section = p.section AND i.cursor = p.cursor)`,
+      )
+      .get().count;
     db.close();
     check(
-      "isolated legacy cache moved to local data and migrated to schema 2",
-      version === 2 && !fs.existsSync(legacyDb),
+      "isolated legacy cache moved to local data and migrated to schema 3",
+      version === 3 && pagesWithoutSize === 0 && !fs.existsSync(legacyDb),
       {
         version,
+        pagesWithoutSize,
         legacyLeft: fs.existsSync(legacyDb),
       },
     );
@@ -4041,6 +4066,7 @@ async function run() {
     e2eBuild: buildProof ?? null,
     tokenMode,
     selectedScenarios,
+    completedScenarios,
     scenarioCount: selectedScenarios.length,
     fullSuite,
     releaseProofEligible:

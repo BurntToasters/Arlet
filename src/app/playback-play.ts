@@ -50,7 +50,7 @@ import {
 import { errorMessage, safeErrorMessage } from "./controller-support.ts";
 import { holdPlaybackSessionSave } from "./playback-session.ts";
 import type { PlaybackContext } from "./playback.ts";
-import { beginQueueSetup } from "./queue-setup.ts";
+import { beginQueueSetup, waitForCleanClear } from "./queue-setup.ts";
 import {
   findRestrictedDrops,
   restrictedSkipNotice,
@@ -288,9 +288,19 @@ export function createPlayTracks(
           `Clean skipped ${count} song${count === 1 ? "" : "s"} without a verified clean rating.`,
         );
       }
-      const nextClean = clean.originalIndices.findIndex(
+      let nextClean = clean.originalIndices.findIndex(
         (index) => index >= requestedStart,
       );
+      // With provider shuffle on, the start position does not name a song;
+      // fall back to the first verified clean song when none follows it.
+      if (
+        nextClean < 0 &&
+        clean.originalIndices.length > 0 &&
+        !options.keepOrder &&
+        readPlaybackModes(instance).shuffleMode === "songs"
+      ) {
+        nextClean = 0;
+      }
       if (nextClean < 0) {
         releaseQueueSetup();
         const error = new Error(
@@ -416,6 +426,13 @@ export function createPlayTracks(
     // Inserts wait on this while the Play replaces the provider queue, so they
     // plan against the new queue instead of the one being replaced.
     try {
+      // A newer Play waits for an older Clean clear first, so the clear's
+      // empty setQueue cannot land after this Play's queue.
+      if (session.cleanClear) {
+        if (!(await waitForCleanClear(session, request.current))) {
+          return undefined;
+        }
+      }
       // Live MusicKit reshuffles the whole queue on every setQueue while its
       // shuffle is on, which would undo a resume's saved order. With keepOrder
       // and shuffle on, hold MusicKit's shuffle off for this queue; the UI

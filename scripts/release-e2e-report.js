@@ -7,6 +7,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertReleaseTreeClean } from "./release-session.js";
+import { SCENARIO_NAMES } from "./e2e-scenario-names.js";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const defaultRoot = path.resolve(scriptDirectory, "..");
@@ -20,6 +21,32 @@ function asTimestamp(value, label) {
     throw new Error(`Release E2E report has an invalid ${label} timestamp.`);
   }
   return timestamp;
+}
+
+function assertCoversEveryScenario(names, field) {
+  if (!Array.isArray(names)) {
+    throw new Error(
+      `Release E2E report has no ${field} list; run the full suite with the current runner.`,
+    );
+  }
+  const missing = SCENARIO_NAMES.filter((name) => !names.includes(name));
+  const unknown = names.filter(
+    (name) => typeof name !== "string" || !SCENARIO_NAMES.includes(name),
+  );
+  const duplicates = [
+    ...new Set(names.filter((name, index) => names.indexOf(name) !== index)),
+  ];
+  if (missing.length > 0 || unknown.length > 0 || duplicates.length > 0) {
+    const details = [];
+    if (missing.length > 0) details.push(`missing: ${missing.join(", ")}`);
+    if (unknown.length > 0) details.push(`unknown: ${unknown.join(", ")}`);
+    if (duplicates.length > 0) {
+      details.push(`duplicate: ${duplicates.join(", ")}`);
+    }
+    throw new Error(
+      `Release E2E report ${field} does not cover the registered scenarios; ${details.join("; ")}.`,
+    );
+  }
 }
 
 function validateReleaseE2eReport(
@@ -62,24 +89,40 @@ function validateReleaseE2eReport(
   if (report.scenarioSelectionError) {
     throw new Error("Release E2E report has a scenario selection error.");
   }
-  if (
-    !Array.isArray(report.selectedScenarios) ||
-    report.selectedScenarios.length === 0 ||
-    report.selectedScenarios.some(
-      (scenario) => typeof scenario !== "string" || !scenario.trim(),
-    ) ||
-    new Set(report.selectedScenarios).size !==
-      report.selectedScenarios.length ||
-    report.scenarioCount !== report.selectedScenarios.length
-  ) {
-    throw new Error("Release E2E report has incomplete scenario coverage.");
+  assertCoversEveryScenario(report.selectedScenarios, "selectedScenarios");
+  if (report.scenarioCount !== SCENARIO_NAMES.length) {
+    throw new Error(
+      `Release E2E report scenarioCount ${report.scenarioCount ?? "missing"} does not match ${SCENARIO_NAMES.length} registered scenarios.`,
+    );
   }
+  if (!Array.isArray(report.completedScenarios)) {
+    throw new Error(
+      "Release E2E report has no completedScenarios completion evidence; run the full suite with the current runner.",
+    );
+  }
+  assertCoversEveryScenario(report.completedScenarios, "completedScenarios");
   if (
     !Array.isArray(report.checks) ||
     report.checks.length === 0 ||
     report.checks.some((check) => check?.passed !== true)
   ) {
     throw new Error("Release E2E report has missing or failed checks.");
+  }
+  const passedCheckNames = new Set(
+    report.checks
+      .filter((check) => typeof check?.name === "string")
+      .map((check) => check.name),
+  );
+  const missingIsolation = SCENARIO_NAMES.filter(
+    (name) =>
+      !passedCheckNames.has(
+        `${name} leaves the app ready for the next scenario`,
+      ),
+  );
+  if (missingIsolation.length > 0) {
+    throw new Error(
+      `Release E2E report is missing the passing isolation check for ${missingIsolation.length} scenario(s): ${missingIsolation.join(", ")}.`,
+    );
   }
 
   const startedAt = asTimestamp(report.startedAt, "start");

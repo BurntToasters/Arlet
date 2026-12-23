@@ -77,13 +77,14 @@ export function createPlaylistFolderLoader(deps: PlaylistFolderDeps) {
       await ensureLibraryCache(generation);
       if (!isCurrent()) return;
       try {
-        await enqueueCacheMutation(isCurrent, async () => {
-          await libraryCache.clearSection(LIBRARY_CACHE_SCOPE, section);
-          await libraryCache.writePage(LIBRARY_CACHE_SCOPE, section, {
-            items: detail.item ? [detail.item, ...items] : items,
-            updatedAt,
-          });
-        });
+        await enqueueCacheMutation(isCurrent, () =>
+          libraryCache.replaceSection(LIBRARY_CACHE_SCOPE, section, [
+            {
+              items: detail.item ? [detail.item, ...items] : items,
+              updatedAt,
+            },
+          ]),
+        );
       } catch (cacheError) {
         log(
           `Playlist folder cache write failed: ${safeErrorMessage(cacheError)}`,

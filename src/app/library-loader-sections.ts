@@ -29,6 +29,9 @@ import {
  */
 const MAX_LOAD_ALL_PAGES = 500;
 
+const REPEATED_LIBRARY_PAGE_MESSAGE =
+  "Apple Music repeated a library page. Refresh to try again.";
+
 const libraryMethodForSection: Record<LibrarySection, string> = {
   recent: "getRecentlyAdded",
   history: "getRecentlyPlayedTracks",
@@ -67,6 +70,19 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     LibrarySection,
     { generation: number; load: Promise<void> }
   >();
+  /** Cursors requested since the last first-page load, to spot a cycle. */
+  const requestedCursors = new Map<LibrarySection, Set<string>>();
+  const cursorHistory = (section: LibrarySection): Set<string> => {
+    let history = requestedCursors.get(section);
+    if (!history) {
+      history = new Set();
+      requestedCursors.set(section, history);
+    }
+    return history;
+  };
+  const resetCursorHistory = (section: LibrarySection): void => {
+    requestedCursors.delete(section);
+  };
 
   const fetchSectionPage = (
     client: AppleMusicLibraryClient,
@@ -110,6 +126,7 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
         section,
       );
       if (isCurrent() && cached && cached.items.length > 0) {
+        resetCursorHistory(section);
         setLibraryCollectionItems(section, cached.items, {
           source: "cache",
           status: "success",
@@ -136,6 +153,7 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     const isCurrent = (): boolean =>
       isAccountGenerationCurrent(generation) &&
       libraryRequests.get(section) === requestId;
+    resetCursorHistory(section);
     const current = getState().library.collections[section];
     setLibraryCollectionState(section, {
       status: current.items.length > 0 ? "refreshing" : "loading",
@@ -146,10 +164,7 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     try {
       await refresh;
     } finally {
-      if (
-        libraryRequests.get(section) === requestId ||
-        !isAccountGenerationCurrent(generation)
-      ) {
+      if (refreshingSections.get(section) === refresh) {
         refreshingSections.delete(section);
       }
     }
@@ -176,16 +191,17 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
       setAccountSummary({ lastRefreshAt: page.updatedAt });
       await ensureLibraryCache(generation);
       if (!isCurrent()) return;
+      let stored = false;
       try {
-        await enqueueCacheMutation(isCurrent, async () => {
-          await libraryCache.clearSection(LIBRARY_CACHE_SCOPE, section);
-          await libraryCache.writePage(LIBRARY_CACHE_SCOPE, section, page);
-        });
+        stored = await enqueueCacheMutation(isCurrent, () =>
+          libraryCache.replaceSection(LIBRARY_CACHE_SCOPE, section, [page]),
+        );
       } catch (error) {
         log(
           `Library cache write failed (${section}): ${safeErrorMessage(error)}`,
         );
       }
+      if (!stored) return;
       try {
         await enqueueCacheMutation(isCurrent, () =>
           libraryCache.setMeta({
@@ -254,6 +270,7 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     const current = getState().library.collections[section];
     const cursor = safeNextPath(cursorOverride ?? current.next, ["/v1/me/"]);
     if (!cursor) return;
+    const history = cursorHistory(section);
     const requestId = (libraryRequests.get(section) ?? 0) + 1;
     libraryRequests.set(section, requestId);
     const isCurrent = (): boolean =>
@@ -267,11 +284,21 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
       const raw = await fetchSectionPage(client, section, cursor);
       const page = asPage(raw, cursor, now());
       if (!isCurrent()) return;
+      const nextPath =
+        page.next === undefined
+          ? undefined
+          : safeNextPath(page.next, ["/v1/me/"]);
+      const repeated =
+        nextPath === cursor ||
+        (nextPath !== undefined && history.has(nextPath));
+      // A repeated cursor would loop forever, so the cached page and the list
+      // both drop that cursor while keeping the items already received.
+      const storedPage = repeated ? { ...page, next: undefined } : page;
       await ensureLibraryCache(generation);
       if (!isCurrent()) return;
       try {
         await enqueueCacheMutation(isCurrent, () =>
-          libraryCache.writePage(LIBRARY_CACHE_SCOPE, section, page),
+          libraryCache.writePage(LIBRARY_CACHE_SCOPE, section, storedPage),
         );
       } catch (error) {
         log(
@@ -279,11 +306,23 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
         );
       }
       if (!isCurrent()) return;
+      history.add(cursor);
       appendLibraryCollectionItems(section, page.items, {
         source: "network",
-        next: page.next,
+        next: storedPage.next,
         lastUpdatedAt: page.updatedAt,
       });
+      if (repeated) {
+        const latest = getState().library.collections[section];
+        setLibraryCollectionState(section, {
+          status: latest.items.length > 0 ? "success" : "error",
+          error: REPEATED_LIBRARY_PAGE_MESSAGE,
+          stale: latest.items.length > 0,
+        });
+        log(
+          `Library paging stopped (${section}): ${REPEATED_LIBRARY_PAGE_MESSAGE}`,
+        );
+      }
     } catch (error) {
       if (!isCurrent()) return;
       const message = safeErrorMessage(error);
@@ -346,6 +385,7 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
       refreshedSections.clear();
       refreshingSections.clear();
       libraryRequests.clear();
+      requestedCursors.clear();
     },
     refreshLibrarySection,
     loadLibrarySection,

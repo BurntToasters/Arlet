@@ -1050,4 +1050,416 @@ export async function runExplicitContent({ page, check }) {
     window.__ARLET_CLEAN_EQUIVALENCE_CALLS__ = [];
     return true;
   `);
+
+  // Start these checks from a clean app: earlier restricted cases leave a
+  // queue behind whose Clean enforcement could race a new Play.
+  await fixtureCall(page, "reset");
+  await sleep(2500);
+  await deleteSavedQueue(page);
+  await reloadApp(page);
+  await fixtureCall(page, "reset");
+
+  // Failure modes: Clean stops after the first all-explicit page and reports
+  // no clean songs instead of loading page 2 and playing its clean song; or
+  // it keeps loading pages after a clean song at the chosen position is in.
+  const firstBigPageIds = Array.from(
+    { length: 300 },
+    (_, index) => `big-${String(index).padStart(4, "0")}`,
+  );
+  const BIG_PAGE_TWO_FIRST_ID = "big-0300";
+  await fixtureCall(page, "configure", [
+    {
+      explicitSongIds: firstBigPageIds,
+      cleanSongIds: [BIG_PAGE_TWO_FIRST_ID],
+    },
+  ]);
+  const cleanPagesMode = await chooseExplicit(page, "clean");
+  const cleanPagesMark = await snapshot(page);
+  await fixtureCall(page, "selectContext", [
+    { id: "playlist-big", kind: "playlist", source: "library" },
+  ]);
+  const cleanPagesMenu = await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="play-now"]:not(:disabled)')`,
+  );
+  await page.evaluate(`
+    document.querySelector('.context-menu [data-menu-item="play-now"]')?.click();
+    return true;
+  `);
+  const cleanPagesPlayed = await waitFor(
+    page,
+    FIXTURE +
+      `.snapshot().transitions.slice(${cleanPagesMark.transitions.length})
+        .some((item) => item.type === "play") && ` +
+      `window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === ${q(BIG_PAGE_TWO_FIRST_ID)}`,
+    15_000,
+  );
+  const cleanPagesAfter = await snapshot(page);
+  const cleanPagesRequests = cleanPagesAfter.requests
+    .slice(cleanPagesMark.requests.length)
+    .map((request) => String(request.path));
+  const cleanPagesQueue = await page.evaluate(`
+    return {
+      title: document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null,
+      error: Boolean(document.querySelector(".player-error")),
+    };
+  `);
+  check(
+    "Clean loads past an all-explicit first page to play the clean song after it",
+    cleanPagesMode &&
+      cleanPagesMenu &&
+      cleanPagesPlayed &&
+      cleanPagesRequests.some((path) =>
+        path.includes("playlists/playlist-big/tracks?offset=300"),
+      ) &&
+      cleanPagesAfter.queue.activeId === BIG_PAGE_TWO_FIRST_ID &&
+      cleanPagesQueue.title === "Big Track 300" &&
+      !cleanPagesQueue.error,
+    {
+      cleanPagesMode,
+      cleanPagesMenu,
+      cleanPagesPlayed,
+      cleanPagesQueue,
+      requests: cleanPagesRequests,
+      activeId: cleanPagesAfter.queue.activeId,
+    },
+  );
+
+  // Failure modes: Clean removes the parked current song but leaves the old
+  // position and duration, so the replacement shows 72 s of 240 s and Play
+  // seeks to the old position instead of starting the new song at zero.
+  const RELEASE_DELAY_MS = 60_000;
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    {
+      explicitSongIds: ["song-a", "song-duplicate", "song-c"],
+      cleanSongIds: ["song-e", "song-f"],
+      restricted: false,
+    },
+  ]);
+  await chooseExplicit(page, "auto");
+  await clickTrackRow(page, "song-a");
+  const parkedQueuePlaying = await waitFor(
+    page,
+    `document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+  );
+  await fixtureCall(page, "emitPlaybackTime", [72, 240]);
+  const parkMark = await snapshot(page);
+  await page.evaluate(`
+    window.__ARLET_EXPLICIT_NATIVE_SET_TIMEOUT__ ??= window.setTimeout;
+    const native = window.__ARLET_EXPLICIT_NATIVE_SET_TIMEOUT__;
+    window.setTimeout = (callback, delay, ...rest) =>
+      native(callback, delay === ${RELEASE_DELAY_MS} ? 50 : delay, ...rest);
+    return true;
+  `);
+  await page.evaluate(`
+    document.querySelector(".play-button")?.click();
+    return true;
+  `);
+  const parkedHandoff = await waitFor(
+    page,
+    FIXTURE +
+      `.snapshot().transitions.slice(${parkMark.transitions.length})
+        .some((item) => item.type === "stop")`,
+  );
+  await page.evaluate(`
+    if (window.__ARLET_EXPLICIT_NATIVE_SET_TIMEOUT__) {
+      window.setTimeout = window.__ARLET_EXPLICIT_NATIVE_SET_TIMEOUT__;
+      delete window.__ARLET_EXPLICIT_NATIVE_SET_TIMEOUT__;
+    }
+    return true;
+  `);
+  const parkedBeforeClean = await page.evaluate(`
+    const input = document.querySelector('.player-progress input');
+    return {
+      title: document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null,
+      position: input?.getAttribute("aria-valuetext") ?? null,
+    };
+  `);
+  await chooseExplicit(page, "clean");
+  const parkedCleanShown = await waitFor(
+    page,
+    `document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Track E" &&
+      document.querySelector(".player-progress input")?.getAttribute("aria-valuetext") === "0:00 of 3:00"`,
+    10_000,
+  );
+  const parkedAfterClean = await page.evaluate(`
+    const input = document.querySelector('.player-progress input');
+    return {
+      title: document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null,
+      position: input?.getAttribute("aria-valuetext") ?? null,
+    };
+  `);
+  const parkedPlayMark = await snapshot(page);
+  await page.evaluate(`
+    document.querySelector(".play-button")?.click();
+    return true;
+  `);
+  const parkedPlayed = await waitFor(
+    page,
+    FIXTURE +
+      `.snapshot().transitions.slice(${parkedPlayMark.transitions.length})
+        .some((item) => item.type === "play")`,
+    10_000,
+  );
+  await sleep(500);
+  const parkedAfterPlay = await snapshot(page);
+  const parkedPlayTransitions = parkedAfterPlay.transitions.slice(
+    parkedPlayMark.transitions.length,
+  );
+  check(
+    "Clean removing a parked current song resets the replacement to position zero",
+    parkedQueuePlaying &&
+      parkedHandoff &&
+      parkedBeforeClean.title === "Track A" &&
+      parkedBeforeClean.position === "1:12 of 4:00" &&
+      parkedCleanShown &&
+      parkedAfterClean.title === "Track E" &&
+      parkedAfterClean.position === "0:00 of 3:00" &&
+      parkedPlayed &&
+      parkedAfterPlay.queue.activeId === "song-e" &&
+      parkedAfterPlay.queue.items.map((item) => item.id).join(",") ===
+        "song-e,song-f" &&
+      !parkedPlayTransitions.some((item) => item.type === "seekToTime"),
+    {
+      parkedQueuePlaying,
+      parkedHandoff,
+      beforeClean: parkedBeforeClean,
+      cleanShown: parkedCleanShown,
+      afterClean: parkedAfterClean,
+      parkedPlayed,
+      queue: parkedAfterPlay.queue,
+      transitions: parkedPlayTransitions,
+    },
+  );
+
+  // Failure modes: a Play started while a Clean clear is in flight has its
+  // queue or state wiped by the stale clear, its empty setQueue lands after the
+  // new Play's setQueue, or the superseded clear still shows its notice.
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    {
+      explicitSongIds: [
+        "song-a",
+        "song-duplicate",
+        "song-c",
+        "song-e",
+        "song-f",
+      ],
+      cleanSongIds: [],
+    },
+  ]);
+  await chooseExplicit(page, "auto");
+  await clickTrackRow(page, "song-a");
+  const clearRacePlaying = await waitFor(
+    page,
+    `document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+  );
+  await fixtureCall(page, "configure", [{ holdSetQueue: true }]);
+  const clearRaceMode = await chooseExplicit(page, "clean");
+  const clearRaceHeld = await waitFor(
+    page,
+    FIXTURE + ".snapshot().queueEdit.setQueueHeld === 1",
+    10_000,
+  );
+  await fixtureCall(page, "configure", [
+    { explicitSongIds: [], cleanSongIds: ["song-e", "song-f"] },
+  ]);
+  await startActionWatch(page);
+  const clearRaceMark = await snapshot(page);
+  const clearRaceStartsBefore = clearRaceMark.queueEdit.setQueueStarts;
+  await fixtureCall(page, "selectContext", [
+    { id: "playlist-1", kind: "playlist", source: "library" },
+  ]);
+  const clearRaceMenu = await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="play-now"]:not(:disabled)')`,
+  );
+  await page.evaluate(`
+    document.querySelector('.context-menu [data-menu-item="play-now"]')?.click();
+    return true;
+  `);
+  const clearRaceRequested = await waitFor(
+    page,
+    FIXTURE +
+      `.snapshot().requests.slice(${clearRaceMark.requests.length})
+        .some((request) => String(request.path).includes("playlists/playlist-1/tracks?offset=4"))`,
+    10_000,
+  );
+  await sleep(500);
+  const clearRaceWaiting = await snapshot(page);
+  const heldWhileWaiting = {
+    starts: clearRaceWaiting.queueEdit.setQueueStarts - clearRaceStartsBefore,
+    held: clearRaceWaiting.queueEdit.setQueueHeld,
+  };
+  await fixtureCall(page, "configure", [{ holdSetQueue: false }]);
+  await fixtureCall(page, "releaseSetQueue");
+  const clearRacePlayed = await waitFor(
+    page,
+    FIXTURE +
+      `.snapshot().transitions.slice(${clearRaceMark.transitions.length})
+        .some((item) => item.type === "play") &&
+      window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === "song-e"`,
+    15_000,
+  );
+  await sleep(500);
+  const clearRaceActions = await stopActionWatch(page);
+  const clearRaceAfter = await snapshot(page);
+  const clearRaceQueue = await page.evaluate(`
+    return {
+      title: document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null,
+      label: document.querySelector(".play-button")?.getAttribute("aria-label") ?? null,
+    };
+  `);
+  const clearRaceSetQueues = clearRaceAfter.transitions
+    .slice(clearRaceMark.transitions.length)
+    .filter((item) => item.type === "setQueue");
+  check(
+    "a Play started while a Clean clear is in flight keeps its queue and plays",
+    clearRacePlaying &&
+      clearRaceMode &&
+      clearRaceHeld &&
+      clearRaceMenu &&
+      clearRaceRequested &&
+      heldWhileWaiting.starts === 0 &&
+      heldWhileWaiting.held === 1 &&
+      clearRacePlayed &&
+      clearRaceQueue.title === "Track E" &&
+      clearRaceQueue.label === "Pause" &&
+      clearRaceAfter.queue.activeId === "song-e" &&
+      clearRaceAfter.queue.items.map((item) => item.id).join(",") ===
+        "song-e,song-f" &&
+      clearRaceSetQueues.length >= 1 &&
+      clearRaceSetQueues.at(-1)?.ids?.join(",") === "song-e,song-f" &&
+      !clearRaceActions.notices.some((notice) =>
+        notice.includes("Clean stopped playback"),
+      ),
+    {
+      clearRacePlaying,
+      clearRaceMode,
+      clearRaceHeld,
+      clearRaceMenu,
+      clearRaceRequested,
+      heldWhileWaiting,
+      clearRacePlayed,
+      queue: clearRaceAfter.queue,
+      ui: clearRaceQueue,
+      setQueues: clearRaceSetQueues,
+      notices: clearRaceActions.notices,
+      errors: clearRaceActions.errors,
+    },
+  );
+
+  // Shuffle Play on a list whose only clean song is the first one. A random
+  // start after it must fall back to that first clean song.
+  // Failure modes: a shuffled Play whose random start lands after the only
+  // clean song fails with "No verified clean songs are available from this
+  // selection." instead of playing the clean song; repeated attempts make a
+  // start after row 1 overwhelmingly likely.
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    {
+      explicitSongIds: ["song-duplicate", "song-c", "song-e", "song-f"],
+      cleanSongIds: ["song-a"],
+    },
+  ]);
+  const shuffleCleanMode = await chooseExplicit(page, "clean");
+  await page.evaluate('location.hash = "#/playlist/playlist-1"; return true;');
+  const shuffleCleanReady = await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-row").length >= 6 &&
+      [...document.querySelectorAll("button")].some(
+        (button) => button.textContent.trim() === "Shuffle" && !button.disabled,
+      )`,
+  );
+  const SHUFFLE_CLEAN_ATTEMPTS = 20;
+  let shuffleCleanSuccesses = 0;
+  let shuffleCleanFailures = 0;
+  if (shuffleCleanReady) {
+    await startActionWatch(page);
+    for (let attempt = 0; attempt < SHUFFLE_CLEAN_ATTEMPTS; attempt += 1) {
+      const attemptMark = await snapshot(page);
+      const errorsBefore = await page.evaluate(
+        "return window.__ARLET_EXPLICIT_ACTIONS__?.errors?.length ?? 0;",
+      );
+      const clicked = await page.evaluate(`
+        const button = [...document.querySelectorAll("button")]
+          .find((node) => node.textContent.trim() === "Shuffle");
+        if (!button || button.disabled) return false;
+        button.click();
+        return true;
+      `);
+      const settled =
+        clicked &&
+        (await waitFor(
+          page,
+          `(() => {
+            const trace = window.__ARLET_E2E_MUSIC__.snapshot();
+            const played = trace.transitions
+              .slice(${attemptMark.transitions.length})
+              .some((item) => item.type === "play");
+            const errored =
+              (window.__ARLET_EXPLICIT_ACTIONS__?.errors?.length ?? 0) >
+              ${errorsBefore};
+            return played || errored;
+          })()`,
+          8_000,
+        ));
+      const afterAttempt = await snapshot(page);
+      const played = afterAttempt.transitions
+        .slice(attemptMark.transitions.length)
+        .some((item) => item.type === "play");
+      const errored =
+        (await page.evaluate(
+          "return window.__ARLET_EXPLICIT_ACTIONS__?.errors?.length ?? 0;",
+        )) > errorsBefore;
+      if (played && !errored) shuffleCleanSuccesses += 1;
+      if (errored || !settled) shuffleCleanFailures += 1;
+      await waitFor(
+        page,
+        `[...document.querySelectorAll("button")].some(
+          (button) => button.textContent.trim() === "Shuffle" && !button.disabled,
+        )`,
+        5_000,
+      );
+      await sleep(100);
+    }
+    const shuffleCleanActions = await stopActionWatch(page);
+    const shuffleCleanFinal = await snapshot(page);
+    check(
+      "Clean Shuffle Play falls back to the first clean song when the random start passes it",
+      shuffleCleanSuccesses === SHUFFLE_CLEAN_ATTEMPTS &&
+        shuffleCleanFailures === 0 &&
+        shuffleCleanActions.errors.length === 0 &&
+        shuffleCleanFinal.queue.activeId === "song-a" &&
+        shuffleCleanFinal.queue.items.map((item) => item.id).join(",") ===
+          "song-a",
+      {
+        shuffleCleanMode,
+        shuffleCleanReady,
+        attempts: SHUFFLE_CLEAN_ATTEMPTS,
+        successes: shuffleCleanSuccesses,
+        failures: shuffleCleanFailures,
+        errors: shuffleCleanActions.errors,
+        queue: shuffleCleanFinal.queue,
+      },
+    );
+  } else {
+    check(
+      "Clean Shuffle Play falls back to the first clean song when the random start passes it",
+      false,
+      { shuffleCleanMode, shuffleCleanReady, attempts: SHUFFLE_CLEAN_ATTEMPTS },
+    );
+  }
+  await setShuffle(page, false);
+
+  await chooseExplicit(page, "auto");
+  await fixtureCall(page, "configure", [
+    {
+      explicitSongIds: [],
+      cleanSongIds: [],
+      holdSetQueue: false,
+    },
+  ]);
+  await fixtureCall(page, "releaseSetQueue");
 }

@@ -415,14 +415,17 @@ export function createAppController(
       log(`Required-update pause failed: ${safeErrorMessage(error)}`);
     });
   });
-  // Unattended playback cap: playing with no activity for hours is paused.
+  // Unattended playback cap: playing with no activity for hours is paused,
+  // even when the timer expired during a song change.
   const idle = createIdleGuard(() => {
     if (getState().playback.status !== "playing") return;
     void playback.pause();
     reportNotice("Paused after 4 hours without activity.");
   });
   const ratings = createRatings(context);
-  const playlists = createPlaylistEditing(context, library);
+  const playlists = createPlaylistEditing(context, library, {
+    accountGeneration: () => accounts.generation(),
+  });
   const pinning = createControllerPins(context, {
     invokeFn,
     libraryClient: () => library.client(),
@@ -1005,6 +1008,8 @@ export function createAppController(
     log,
 
     dispose(): void {
+      // Stop reacting to state changes before cleanup changes state.
+      playback.dispose();
       idle.dispose();
       stopMinimumVersionChecks?.();
       stopMinimumVersionChecks = undefined;

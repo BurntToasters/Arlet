@@ -1,11 +1,11 @@
-<!-- > [!NOTE]
-> 🅱️ This is a Beta build. -->
+> [!NOTE]
+> 🅱️ This is a Beta build.
 
 # ⬇️ Downloads
 
-| <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/windows.png" /> Windows                                                                                            | <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/mac.png" /> macOS | <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/linux.png" /> Linux |
-| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------- |
-| **EXE:** [x64](https://github.com/BurntToasters/Arlet/releases/download/v0.5.0/Arlet-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Arlet/releases/download/v0.5.0/Arlet-Windows-arm64.exe) |                                                                                                         |                                                                                                           |
+| <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/windows.png" /> Windows                                                                                                          | <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/mac.png" /> macOS | <img height="20" src="https://raw.githubusercontent.com/BurntToasters/bcls/main/media/linux.png" /> Linux |
+| :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------- |
+| **EXE:** [x64](https://github.com/BurntToasters/Arlet/releases/download/v0.5.1-beta.1/Arlet-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Arlet/releases/download/v0.5.1-beta.1/Arlet-Windows-arm64.exe) |                                                                                                         |                                                                                                           |
 
 > Arlet requires Windows 10 version 22H2 (build 19045) or newer.
 
@@ -22,6 +22,21 @@
 ### ℹ️ Enjoying Arlet? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 
 Arlet! An Apple Music client for Windows built on Tauri V2!
+
+## Changes in `v0.5.1-beta.1:`
+
+- **Fix:** Saving a long queue or adding many songs to a playlist stops if the Apple Music account changes partway, and tells you how many songs were saved. The remaining songs are no longer sent with the new account.
+- **Fix:** Cancelling Sign in again and retrying no longer clears your cached library, pinned playlists, and saved queue at the next start when every attempt fails.
+- **Fix:** Playing a song that appears more than once in a long playlist starts the copy you picked.
+- **Fix:** With Explicit content set to Clean, long playlists keep looking for a clean song past the first 100 songs, Shuffle finds a clean song wherever it is in the list, a restored queue no longer starts the next clean song partway through, and pressing Play while the queue is being filtered keeps the new queue.
+- **Fix:** The 4-hour inactivity pause still happens when the limit is reached between two songs.
+- **Fix:** Turning off Resume where I left off keeps the queue on screen playable from its saved position.
+- **Fix:** Playlists with 10,000 songs or more are no longer cut off at 9,999.
+- **Fix:** A failed library refresh or cache write keeps the last saved list, and a page that Apple Music repeats stops loading with a message instead of requesting it over and over.
+- **Fix:** Settings saved by a newer Arlet are read the same way at startup and in Settings.
+- **UI:** Saving large libraries to the local cache is faster.
+- **Codebase:** Publishing now requires proof that every registered E2E scenario ran, finished, and left the app ready for the next one.
+- **Testing:** Extended the E2E scenarios for account changes during saves, overlapping sign-ins, duplicate songs, Clean playback, the inactivity pause, restored queues, and library paging and caching.
 
 ## Changes in `v0.5.0:`
 

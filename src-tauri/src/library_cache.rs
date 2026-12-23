@@ -1,5 +1,9 @@
 //! Library metadata cache in SQLite, behind fixed commands. The webview gets
 //! no generic SQL access, and the schema carries its own version.
+//!
+//! Failure modes: a failed section replacement must leave the previous cache
+//! exactly as it was; a page write must not re-scan the whole section; an
+//! interrupted schema upgrade must roll back and be safe to retry.
 
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -40,7 +44,7 @@ pub struct CacheMeta {
     pub last_refresh_at: Option<i64>,
 }
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 /// Apple pages hold a few hundred items; this bounds a hostile write.
 pub const MAX_PAGE_ITEMS: usize = 10_000;
 pub const MAX_KEY_LENGTH: usize = 2048;
@@ -89,6 +93,19 @@ DELETE FROM music_resources WHERE NOT EXISTS (
     AND i.resource_id = music_resources.resource_id);
 ";
 
+/// Version 3 keeps each page's item byte total, so writing a page does not
+/// re-sum the whole section, and backfills existing pages once.
+const SCHEMA_V3: &str = "
+ALTER TABLE music_pages ADD COLUMN item_bytes INTEGER NOT NULL DEFAULT 0;
+UPDATE music_pages SET item_bytes = COALESCE((
+  SELECT SUM(LENGTH(CAST(r.payload AS BLOB)))
+  FROM music_page_items i
+  JOIN music_resources r ON r.scope = i.scope
+    AND r.resource_type = i.resource_type AND r.resource_id = i.resource_id
+  WHERE i.scope = music_pages.scope AND i.section = music_pages.section
+    AND i.cursor = music_pages.cursor), 0);
+";
+
 /// Deletes a resource once no page links to it.
 const DELETE_IF_ORPHAN: &str = "DELETE FROM music_resources
   WHERE scope = ?1 AND resource_type = ?2 AND resource_id = ?3
@@ -126,6 +143,9 @@ pub fn migrate(conn: &mut Connection) -> Result<(), String> {
     }
     if version < 2 {
         tx.execute_batch(SCHEMA_V2).map_err(sql_error)?;
+    }
+    if version < 3 {
+        tx.execute_batch(SCHEMA_V3).map_err(sql_error)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(sql_error)?;
@@ -450,24 +470,19 @@ pub fn read_section(
     }))
 }
 
-/// Item bytes and page count currently stored for one section, measured the
-/// way `read_section` returns them (a resource linked twice counts twice).
+/// Item bytes and page count currently stored for one section. The byte total
+/// comes from each page's stored `item_bytes`, so a page write does not scan
+/// the section. A resource later updated through another section can make a
+/// page's total slightly stale; that drift is acceptable for a soft cap.
 fn section_usage(conn: &Connection, scope: &str, section: &str) -> Result<(i64, i64), String> {
-    let pages: i64 = conn
-        .prepare_cached("SELECT COUNT(*) FROM music_pages WHERE scope = ?1 AND section = ?2")
-        .and_then(|mut statement| statement.query_row([scope, section], |row| row.get(0)))
-        .map_err(sql_error)?;
-    let bytes: i64 = conn
-        .prepare_cached(
-            "SELECT COALESCE(SUM(LENGTH(CAST(r.payload AS BLOB))), 0)
-             FROM music_page_items i
-             JOIN music_resources r ON r.scope = i.scope
-               AND r.resource_type = i.resource_type AND r.resource_id = i.resource_id
-             WHERE i.scope = ?1 AND i.section = ?2",
-        )
-        .and_then(|mut statement| statement.query_row([scope, section], |row| row.get(0)))
-        .map_err(sql_error)?;
-    Ok((pages, bytes))
+    conn.prepare_cached(
+        "SELECT COUNT(*), COALESCE(SUM(item_bytes), 0) FROM music_pages
+         WHERE scope = ?1 AND section = ?2",
+    )
+    .and_then(|mut statement| {
+        statement.query_row([scope, section], |row| Ok((row.get(0)?, row.get(1)?)))
+    })
+    .map_err(sql_error)
 }
 
 /// Evicts the oldest pages until a section is inside both caps. The page just
@@ -481,30 +496,21 @@ fn evict_section_overflow(
 ) -> Result<(), String> {
     let (mut pages, mut bytes) = section_usage(tx, scope, section)?;
     while pages > MAX_SECTION_PAGES || bytes > MAX_SECTION_BYTES {
-        let oldest: Option<String> = tx
+        let oldest: Option<(String, i64)> = tx
             .prepare_cached(
-                "SELECT cursor FROM music_pages
+                "SELECT cursor, item_bytes FROM music_pages
                  WHERE scope = ?1 AND section = ?2 AND cursor <> ?3
                  ORDER BY updated_at ASC, cursor ASC LIMIT 1",
             )
             .map_err(sql_error)?
-            .query_row([scope, section, keep_cursor], |row| row.get(0))
+            .query_row([scope, section, keep_cursor], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()
             .map_err(sql_error)?;
-        let Some(oldest) = oldest else {
+        let Some((oldest, removed_bytes)) = oldest else {
             break;
         };
-        let removed_bytes: i64 = tx
-            .prepare_cached(
-                "SELECT COALESCE(SUM(LENGTH(CAST(r.payload AS BLOB))), 0)
-                 FROM music_page_items i
-                 JOIN music_resources r ON r.scope = i.scope
-                   AND r.resource_type = i.resource_type AND r.resource_id = i.resource_id
-                 WHERE i.scope = ?1 AND i.section = ?2 AND i.cursor = ?3",
-            )
-            .map_err(sql_error)?
-            .query_row([scope, section, oldest.as_str()], |row| row.get(0))
-            .map_err(sql_error)?;
         let previous = linked_resources(
             tx,
             "SELECT DISTINCT resource_type, resource_id FROM music_page_items
@@ -542,65 +548,104 @@ fn database_used_bytes(conn: &Connection) -> Result<i64, String> {
 }
 
 /// Evicts the oldest pages in any scope or section until the database is
-/// inside `cap`. The page just written is kept; if it alone exceeds the cap,
-/// the loop stops once nothing else is left.
+/// inside `cap`. The page just written, or the whole section a replacement
+/// wrote when `keep_cursor` is none, is kept; if those pages alone exceed the
+/// cap, the loop stops once nothing else is left. Every page in the chosen
+/// scope and section with the same updated_at leaves in that step: pages from
+/// one replacement share a timestamp and form a chain, so evicting only its
+/// first page would leave a broken chain.
 fn evict_database_overflow(
     tx: &rusqlite::Transaction<'_>,
-    keep: (&str, &str, &str),
+    keep_scope: &str,
+    keep_section: &str,
+    keep_cursor: Option<&str>,
     cap: i64,
 ) -> Result<(), String> {
-    let (keep_scope, keep_section, keep_cursor) = keep;
     while database_used_bytes(tx)? > cap {
-        let oldest: Option<(String, String, String)> = tx
+        let oldest: Option<(String, String, i64)> = tx
             .prepare_cached(
-                "SELECT scope, section, cursor FROM music_pages
-                 WHERE NOT (scope = ?1 AND section = ?2 AND cursor = ?3)
+                "SELECT scope, section, updated_at FROM music_pages
+                 WHERE NOT (scope = ?1 AND section = ?2 AND (?3 IS NULL OR cursor = ?3))
                  ORDER BY updated_at ASC, scope ASC, section ASC, cursor ASC LIMIT 1",
             )
             .map_err(sql_error)?
-            .query_row([keep_scope, keep_section, keep_cursor], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
+            .query_row(
+                rusqlite::params![keep_scope, keep_section, keep_cursor],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .optional()
             .map_err(sql_error)?;
-        let Some((scope, section, cursor)) = oldest else {
+        let Some((scope, section, updated_at)) = oldest else {
             break;
         };
-        let previous = linked_resources(
-            tx,
-            "SELECT DISTINCT resource_type, resource_id FROM music_page_items
-             WHERE scope = ?1 AND section = ?2 AND cursor = ?3",
-            &[&scope, &section, &cursor],
-        )?;
-        for table in ["music_page_items", "music_pages"] {
-            tx.prepare_cached(&format!(
-                "DELETE FROM {table} WHERE scope = ?1 AND section = ?2 AND cursor = ?3"
-            ))
-            .map_err(sql_error)?
-            .execute([scope.as_str(), section.as_str(), cursor.as_str()])
-            .map_err(sql_error)?;
-        }
+        let previous = {
+            let mut statement = tx
+                .prepare_cached(
+                    "SELECT DISTINCT resource_type, resource_id FROM music_page_items
+                     WHERE scope = ?1 AND section = ?2 AND cursor IN (
+                       SELECT cursor FROM music_pages
+                       WHERE scope = ?1 AND section = ?2 AND updated_at = ?3
+                         AND NOT (scope = ?4 AND section = ?5
+                           AND (?6 IS NULL OR cursor = ?6)))",
+                )
+                .map_err(sql_error)?;
+            let rows = statement
+                .query_map(
+                    rusqlite::params![
+                        scope.as_str(),
+                        section.as_str(),
+                        updated_at,
+                        keep_scope,
+                        keep_section,
+                        keep_cursor
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(sql_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error)?;
+            rows
+        };
+        tx.prepare_cached(
+            "DELETE FROM music_page_items
+             WHERE scope = ?1 AND section = ?2 AND cursor IN (
+               SELECT cursor FROM music_pages
+               WHERE scope = ?1 AND section = ?2 AND updated_at = ?3
+                 AND NOT (scope = ?4 AND section = ?5
+                   AND (?6 IS NULL OR cursor = ?6)))",
+        )
+        .map_err(sql_error)?
+        .execute(rusqlite::params![
+            scope.as_str(),
+            section.as_str(),
+            updated_at,
+            keep_scope,
+            keep_section,
+            keep_cursor
+        ])
+        .map_err(sql_error)?;
+        tx.prepare_cached(
+            "DELETE FROM music_pages
+             WHERE scope = ?1 AND section = ?2 AND updated_at = ?3
+               AND NOT (scope = ?4 AND section = ?5
+                 AND (?6 IS NULL OR cursor = ?6))",
+        )
+        .map_err(sql_error)?
+        .execute(rusqlite::params![
+            scope.as_str(),
+            section.as_str(),
+            updated_at,
+            keep_scope,
+            keep_section,
+            keep_cursor
+        ])
+        .map_err(sql_error)?;
         delete_orphans(tx, &scope, &previous)?;
     }
     Ok(())
 }
 
-pub fn write_page(
-    conn: &mut Connection,
-    scope: &str,
-    section: &str,
-    page: &CachedPage,
-) -> Result<(), String> {
-    write_page_capped(conn, scope, section, page, MAX_DATABASE_BYTES)
-}
-
-fn write_page_capped(
-    conn: &mut Connection,
-    scope: &str,
-    section: &str,
-    page: &CachedPage,
-    database_cap: i64,
-) -> Result<(), String> {
+fn validate_page(scope: &str, section: &str, page: &CachedPage) -> Result<(), String> {
     check_key("scope", scope)?;
     check_key("section", section)?;
     let cursor = page.cursor.as_deref().unwrap_or("");
@@ -614,26 +659,22 @@ fn write_page_capped(
             page.items.len()
         ));
     }
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(sql_error)?;
-    tx.prepare_cached(
-        "INSERT INTO music_pages(scope, section, cursor, next_cursor, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(scope, section, cursor) DO UPDATE SET
-           next_cursor = excluded.next_cursor, updated_at = excluded.updated_at",
-    )
-    .map_err(sql_error)?
-    .execute(rusqlite::params![
-        scope,
-        section,
-        cursor,
-        page.next,
-        page.updated_at
-    ])
-    .map_err(sql_error)?;
+    Ok(())
+}
+
+/// Writes one page inside the caller's transaction, replacing its items and
+/// dropping resources that lost their last link. Shared by `write_page` and
+/// atomic section replacement so both store the same rows.
+fn write_page_rows(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &str,
+    section: &str,
+    page: &CachedPage,
+) -> Result<(), String> {
+    validate_page(scope, section, page)?;
+    let cursor = page.cursor.as_deref().unwrap_or("");
     let previous = linked_resources(
-        &tx,
+        tx,
         "SELECT resource_type, resource_id FROM music_page_items
          WHERE scope = ?1 AND section = ?2 AND cursor = ?3",
         &[scope, section, cursor],
@@ -644,6 +685,7 @@ fn write_page_capped(
     .map_err(sql_error)?
     .execute([scope, section, cursor])
     .map_err(sql_error)?;
+    let mut payload_bytes = 0usize;
     {
         let mut upsert = tx
             .prepare_cached(
@@ -659,7 +701,6 @@ fn write_page_capped(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .map_err(sql_error)?;
-        let mut payload_bytes = 0usize;
         for (position, item) in page.items.iter().enumerate() {
             let kind = resource_type(item);
             check_key("item type", &kind)?;
@@ -688,9 +729,85 @@ fn write_page_capped(
             .map_err(sql_error)?;
         }
     }
-    delete_orphans(&tx, scope, &previous)?;
+    tx.prepare_cached(
+        "INSERT INTO music_pages(scope, section, cursor, next_cursor, updated_at, item_bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(scope, section, cursor) DO UPDATE SET
+           next_cursor = excluded.next_cursor, updated_at = excluded.updated_at,
+           item_bytes = excluded.item_bytes",
+    )
+    .map_err(sql_error)?
+    .execute(rusqlite::params![
+        scope,
+        section,
+        cursor,
+        page.next,
+        page.updated_at,
+        payload_bytes as i64
+    ])
+    .map_err(sql_error)?;
+    delete_orphans(tx, scope, &previous)
+}
+
+pub fn write_page(
+    conn: &mut Connection,
+    scope: &str,
+    section: &str,
+    page: &CachedPage,
+) -> Result<(), String> {
+    write_page_capped(conn, scope, section, page, MAX_DATABASE_BYTES)
+}
+
+fn write_page_capped(
+    conn: &mut Connection,
+    scope: &str,
+    section: &str,
+    page: &CachedPage,
+    database_cap: i64,
+) -> Result<(), String> {
+    let cursor = page.cursor.as_deref().unwrap_or("");
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    write_page_rows(&tx, scope, section, page)?;
     evict_section_overflow(&tx, scope, section, cursor)?;
-    evict_database_overflow(&tx, (scope, section, cursor), database_cap)?;
+    evict_database_overflow(&tx, scope, section, Some(cursor), database_cap)?;
+    tx.commit().map_err(sql_error)
+}
+
+/// Replaces every page of a section in one transaction. The section is
+/// cleared and the new pages are written together, so any validation, cap,
+/// or disk error rolls back and leaves the previous cache intact. Section
+/// caps are checked against the replacement itself: an oversized section
+/// fails instead of evicting its first chunk.
+pub fn replace_section(
+    conn: &mut Connection,
+    scope: &str,
+    section: &str,
+    pages: &[CachedPage],
+) -> Result<(), String> {
+    check_key("scope", scope)?;
+    check_key("section", section)?;
+    if pages.len() as i64 > MAX_SECTION_PAGES {
+        return Err(format!(
+            "Library cache section replacement has {} pages (max {MAX_SECTION_PAGES})",
+            pages.len()
+        ));
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    clear_section_rows(&tx, scope, section)?;
+    for page in pages {
+        write_page_rows(&tx, scope, section, page)?;
+    }
+    let (page_count, bytes) = section_usage(&tx, scope, section)?;
+    if page_count > MAX_SECTION_PAGES || bytes > MAX_SECTION_BYTES {
+        return Err(format!(
+            "Library cache section exceeds its caps ({page_count} pages, {bytes} bytes)"
+        ));
+    }
+    evict_database_overflow(&tx, scope, section, None, MAX_DATABASE_BYTES)?;
     tx.commit().map_err(sql_error)
 }
 
@@ -726,14 +843,15 @@ fn delete_orphans(
     Ok(())
 }
 
-pub fn clear_section(conn: &mut Connection, scope: &str, section: &str) -> Result<(), String> {
-    check_key("scope", scope)?;
-    check_key("section", section)?;
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(sql_error)?;
+/// Empties one section inside an open transaction, deleting resources that
+/// lost their last page link.
+fn clear_section_rows(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &str,
+    section: &str,
+) -> Result<(), String> {
     let previous = linked_resources(
-        &tx,
+        tx,
         "SELECT DISTINCT resource_type, resource_id FROM music_page_items
          WHERE scope = ?1 AND section = ?2",
         &[scope, section],
@@ -746,7 +864,16 @@ pub fn clear_section(conn: &mut Connection, scope: &str, section: &str) -> Resul
         .execute([scope, section])
         .map_err(sql_error)?;
     }
-    delete_orphans(&tx, scope, &previous)?;
+    delete_orphans(tx, scope, &previous)
+}
+
+pub fn clear_section(conn: &mut Connection, scope: &str, section: &str) -> Result<(), String> {
+    check_key("scope", scope)?;
+    check_key("section", section)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    clear_section_rows(&tx, scope, section)?;
     tx.commit().map_err(sql_error)
 }
 
@@ -951,6 +1078,16 @@ pub fn library_cache_write_page(
     page: CachedPage,
 ) -> Result<(), String> {
     with_conn(&app, |conn| write_page(conn, &scope, &section, &page))
+}
+
+#[tauri::command(async)]
+pub fn library_cache_replace_section(
+    app: tauri::AppHandle,
+    scope: String,
+    section: String,
+    pages: Vec<CachedPage>,
+) -> Result<(), String> {
+    with_conn(&app, |conn| replace_section(conn, &scope, &section, &pages))
 }
 
 #[tauri::command(async)]
@@ -1306,7 +1443,9 @@ mod tests {
     // a new section or scope each time grows the file without bound; the
     // database cap evicts the page just written; eviction picks a newer page
     // over an older one; evicted pages leave orphaned resources behind; a
-    // database under the cap loses pages.
+    // database under the cap loses pages; pages written together by one
+    // replacement share updated_at, and evicting only the first chunk breaks
+    // the chain so a song reads as the section's first item.
     #[test]
     fn database_cap_evicts_oldest_pages_across_sections_and_scopes() {
         const CAP: i64 = 1024 * 1024;
@@ -1365,5 +1504,53 @@ mod tests {
             let section = format!("section-{index}");
             assert!(read_page(&small, "s", &section, None).unwrap().is_some());
         }
+
+        let mut chained = memory();
+        let chunk_blob = "c".repeat(300 * 1024);
+        let chunk = |id: &str| vec![json!({ "id": id, "type": "songs", "blob": chunk_blob })];
+        write_page_capped(
+            &mut chained,
+            "s",
+            "detail",
+            &page(None, chunk("chunk-first"), Some("page-2"), 10),
+            CAP,
+        )
+        .unwrap();
+        write_page_capped(
+            &mut chained,
+            "s",
+            "detail",
+            &page(Some("page-2"), chunk("chunk-second"), None, 10),
+            CAP,
+        )
+        .unwrap();
+        for index in 0..40_i64 {
+            write_page_capped(
+                &mut chained,
+                "s",
+                &format!("later-{index}"),
+                &page(None, heavy(&format!("later-{index}")), None, 100 + index),
+                CAP,
+            )
+            .unwrap();
+            if read_page(&chained, "s", "detail", None).unwrap().is_none() {
+                break;
+            }
+        }
+        assert!(read_page(&chained, "s", "detail", None).unwrap().is_none());
+        assert!(read_page(&chained, "s", "detail", Some("page-2"))
+            .unwrap()
+            .is_none());
+        assert!(read_section(&chained, "s", "detail").unwrap().is_none());
+        let orphans: i64 = chained
+            .query_row(
+                "SELECT COUNT(*) FROM music_resources r WHERE NOT EXISTS (
+                   SELECT 1 FROM music_page_items i WHERE i.scope = r.scope
+                     AND i.resource_type = r.resource_type AND i.resource_id = r.resource_id)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0);
     }
 }

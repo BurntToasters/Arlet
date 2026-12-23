@@ -208,7 +208,9 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   while nativeQueueEdit is on, forcing the rebuild tier; configure({
  *   setQueueDelayMs: 150 }) slows every setQueue() so a queue edit races a
  *   second click in tests. snapshot().queueEdit.setQueueStarts counts entries,
- *   so a test can click while one is still delayed.
+ *   so a test can click while one is still delayed. configure({
+ *   bigPlaylistDuplicate: { from: 3, to: 550 } }) serves playlist-big row `to`
+ *   under row `from`'s ID, so a later page can repeat an earlier song.
  * Event controls (payloads as the app's MusicKit events reader expects them):
  *   emitAuthorizationStatus(false) sets isAuthorized = false, then emits
  *     authorizationStatusDidChange {}; true sets it back the same way.
@@ -257,9 +259,9 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   configure({ hangAuthorize: true }) makes authorize() record
  *     { type: "authorize", popup: true, hung: true } and wait, like a sign-in
  *     window whose closed-window poll never fires. Each held call is counted
- *     in snapshot().authorizeHeld until releaseAuthorize() (returns how many
- *     it released) lets it finish through the normal path. reset() releases
- *     any held call too.
+ *     in snapshot().authorizeHeld until releaseAuthorize(count) (default all;
+ *     returns how many it released) lets the oldest calls finish through the
+ *     normal path. reset() releases any held call too.
  *
  * API object (docs/TESTING.md "Audit fixes"): like MusicKit, every sign-in,
  *   sign-out and authorizationStatusDidChange replaces instance.api with a
@@ -278,6 +280,11 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   (two named "Sunday Drive") and a "Road Trip" folder holding two of them.
  *   configure({ ratings: { "library-albums:<id>": 1 } }) replaces the rating
  *   map; reset() clears it and libraryView.
+ *   configure({ repeatLibraryCursor: true }) makes every library list page
+ *   after the first carry its own offset as `next`, so following it loops.
+ *   configure({ tenThousandPlaylist: true }) serves detail-only playlist
+ *   playlist-10000 with 10,000 songs paged 100 at a time; off by default so
+ *   no other scenario's lists or counts include it. reset() clears both.
  *
  * Pinned playlist artwork (scripts/e2e-pin-artwork.js; docs/TESTING.md
  *   "Pinned playlist artwork"): playlist-pin-art has an uploaded cover signed
@@ -298,6 +305,9 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   order, each add carrying its IDs and a failed flag. configure({
  *   failNextPlaylistAdd: { nth: 3 } }) rejects the nth add POST once (set
  *   once: false to repeat every nth); reset() clears all playlists and counts.
+ *   configure({ holdPlaylistAdd: true }) holds every add POST until
+ *   releasePlaylistAdd() resolves them (returns how many); held calls are
+ *   counted in snapshot().playlistAddHeld. reset() releases them too.
  *
  * Catalog extras (scripts/e2e-catalog-extras.js; docs/TESTING.md "Catalog
  *   extras"). Replay: GET /v1/me/music-summaries with filter[year]=latest
@@ -722,6 +732,8 @@ function installMusicKitFixture(fixtureSeed) {
     queueEditDelayMs: 0,
     // Test-only: widens the window between two queue edits.
     setQueueDelayMs: 0,
+    // Test-only: serves playlist-big row `to` under row `from`'s ID.
+    bigPlaylistDuplicate: null,
     holdSetQueue: false,
     setQueueReleases: [],
     // Cumulative setQueue() entries; a delayed call is observable from here.
@@ -740,10 +752,15 @@ function installMusicKitFixture(fixtureSeed) {
     playlistAddAttempts: 0,
     // Test-only: fail the nth add-to-playlist POST once.
     failNextPlaylistAdd: null,
+    // Test-only: hold every add-to-playlist POST until releasePlaylistAdd().
+    holdPlaylistAdd: false,
+    playlistAddReleases: [],
     // Generated library albums and artists; 0 keeps the seed data only.
     librarySize: 0,
     // Library songs, playlists and the playlist folder (header comment).
     libraryView: false,
+    // Detail-only 10,000-song playlist (header comment); off by default.
+    tenThousandPlaylist: false,
     // album-1 links its catalog twin cat-album-1 (header comment); off, so
     // other suites keep a library-only album-1.
     albumCatalogTwin: false,
@@ -763,6 +780,8 @@ function installMusicKitFixture(fixtureSeed) {
     delayTerms: {},
     rejectQueryKeys: [],
     repeatViewCursor: false,
+    // Library list pages after the first repeat themselves (header comment).
+    repeatLibraryCursor: false,
     liveMetadata: null,
     // Sign-in expiry controls (header comment).
     rejectMeStatus: 0,
@@ -777,9 +796,15 @@ function installMusicKitFixture(fixtureSeed) {
     authorizeReleases: [],
     configureOptions: null,
   };
-  // Lets every held authorize() call finish through the normal path.
-  const releaseHeldAuthorize = () => {
-    const releases = state.authorizeReleases.splice(0);
+  // Lets the oldest held authorize() calls finish through the normal path.
+  const releaseHeldAuthorize = (count = Infinity) => {
+    const releases = state.authorizeReleases.splice(0, count);
+    for (const release of releases) release();
+    return releases.length;
+  };
+  // Lets every held playlist add POST finish through the normal path.
+  const releaseHeldPlaylistAdd = () => {
+    const releases = state.playlistAddReleases.splice(0);
     for (const release of releases) release();
     return releases.length;
   };
@@ -1237,13 +1262,72 @@ function installMusicKitFixture(fixtureSeed) {
       new URLSearchParams(String(path).split("?")[1] ?? "").get("offset") ?? 0,
     );
     const next = offset + BIG_PAGE_SIZE;
+    const duplicate = state.bigPlaylistDuplicate;
+    const copySource =
+      duplicate &&
+      Number.isInteger(duplicate.from) &&
+      Number.isInteger(duplicate.to) &&
+      offset <= duplicate.to &&
+      duplicate.to < next
+        ? bigItems[duplicate.from]
+        : undefined;
     return {
-      data: bigItems
-        .slice(offset, next)
-        .map((item) => clone(withFixtureRating(item))),
+      data: bigItems.slice(offset, next).map((item, index) => {
+        const copy =
+          copySource && offset + index === duplicate.to
+            ? {
+                ...item,
+                id: copySource.id,
+                attributes: {
+                  ...item.attributes,
+                  playParams: clone(copySource.attributes.playParams),
+                },
+              }
+            : item;
+        return clone(withFixtureRating(copy));
+      }),
       ...(next < BIG_PLAYLIST_SIZE
         ? {
             next: `/v1/me/library/playlists/playlist-big/tracks?offset=${next}`,
+          }
+        : {}),
+    };
+  };
+  // Detail-only 10,000-song playlist (header comment); pages build tracks on
+  // demand so the fixture pays nothing unless the control is enabled.
+  const TEN_THOUSAND_PLAYLIST_SIZE = 10_000;
+  const tenThousandPlaylist = {
+    id: "playlist-10000",
+    type: "library-playlists",
+    attributes: {
+      name: "Ten Thousand Playlist",
+      artistName: "Arlet E2E",
+      trackCount: TEN_THOUSAND_PLAYLIST_SIZE,
+      canEdit: false,
+    },
+  };
+  const tenThousandPlaylistPage = (path) => {
+    const params = new URLSearchParams(String(path).split("?")[1] ?? "");
+    const offset =
+      Math.max(0, Math.floor(Number(params.get("offset") ?? 0))) || 0;
+    const requested = Math.floor(Number(params.get("limit") ?? 100));
+    const limit =
+      Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, 100)
+        : 100;
+    const end = Math.min(TEN_THOUSAND_PLAYLIST_SIZE, offset + limit);
+    return {
+      data: Array.from({ length: Math.max(0, end - offset) }, (_, index) => {
+        const number = offset + index;
+        return track(
+          `tenk-${String(number).padStart(5, "0")}`,
+          `Ten Thousand Track ${number + 1}`,
+          "Ten Thousand Album",
+        );
+      }),
+      ...(end < TEN_THOUSAND_PLAYLIST_SIZE
+        ? {
+            next: `/v1/me/library/playlists/playlist-10000/tracks?offset=${end}&limit=${limit}`,
           }
         : {}),
     };
@@ -3144,12 +3228,15 @@ function installMusicKitFixture(fixtureSeed) {
         ? Math.min(requested, LIBRARY_MAX_PAGE_SIZE)
         : LIBRARY_MAX_PAGE_SIZE;
     const end = Math.min(total, offset + limit);
+    const repeating = state.repeatLibraryCursor && offset > 0;
     return {
       data: Array.from({ length: Math.max(0, end - offset) }, (_, index) =>
         makeItem(offset + index),
       ),
-      ...(end < total
-        ? { next: `${pathname}?offset=${end}&limit=${limit}` }
+      ...(repeating || end < total
+        ? {
+            next: `${pathname}?offset=${repeating ? offset : end}&limit=${limit}`,
+          }
         : {}),
     };
   };
@@ -3533,6 +3620,16 @@ function installMusicKitFixture(fixtureSeed) {
     if (pathname === "/v1/me/library/playlists/playlist-big/tracks") {
       return bigPlaylistPage(path);
     }
+    if (pathname === "/v1/me/library/playlists/playlist-10000") {
+      return state.tenThousandPlaylist
+        ? itemResponse(tenThousandPlaylist)
+        : { data: [] };
+    }
+    if (pathname === "/v1/me/library/playlists/playlist-10000/tracks") {
+      return state.tenThousandPlaylist
+        ? tenThousandPlaylistPage(path)
+        : { data: [] };
+    }
     if (pathname === "/v1/catalog/us/playlists/pl.catalog-fixture") {
       return itemResponse(catalogPlaylist);
     }
@@ -3747,12 +3844,15 @@ function installMusicKitFixture(fixtureSeed) {
           ? Math.min(requested, LIBRARY_MAX_PAGE_SIZE)
           : LIBRARY_PAGE_SIZE;
       const end = Math.min(state.librarySize, offset + limit);
+      const repeating = state.repeatLibraryCursor && offset > 0;
       return {
         data: Array.from({ length: Math.max(0, end - offset) }, (_, index) =>
           libraryItem(libraryKind, offset + index),
         ),
-        ...(end < state.librarySize
-          ? { next: `${pathname}?offset=${end}&limit=${limit}` }
+        ...(repeating || end < state.librarySize
+          ? {
+              next: `${pathname}?offset=${repeating ? offset : end}&limit=${limit}`,
+            }
           : {}),
       };
     }
@@ -3848,6 +3948,9 @@ function installMusicKitFixture(fixtureSeed) {
       request.method === "POST"
         ? playlistAddRequest(pathText.split("?", 1)[0], request.body)
         : undefined;
+    if (playlistAdd && state.holdPlaylistAdd) {
+      await new Promise((resolve) => state.playlistAddReleases.push(resolve));
+    }
     if (playlistAdd) {
       state.playlistAddAttempts += 1;
       const fail = state.failNextPlaylistAdd;
@@ -4560,9 +4663,13 @@ function installMusicKitFixture(fixtureSeed) {
 
   const fixture = {
     seed: fixtureSeed,
-    /** Lets every held authorize() call finish; returns how many it released. */
-    releaseAuthorize() {
-      return releaseHeldAuthorize();
+    /** Lets the oldest held authorize() calls finish; count defaults to all. */
+    releaseAuthorize(count = Infinity) {
+      return releaseHeldAuthorize(count);
+    },
+    /** Lets every held playlist add POST finish; returns how many it released. */
+    releasePlaylistAdd() {
+      return releaseHeldPlaylistAdd();
     },
     /** Lets every held setQueue() call finish; returns how many it released. */
     releaseSetQueue() {
@@ -4601,6 +4708,9 @@ function installMusicKitFixture(fixtureSeed) {
             }
           : null;
         state.playlistAddAttempts = 0;
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "holdPlaylistAdd")) {
+        state.holdPlaylistAdd = options.holdPlaylistAdd === true;
       }
       if (Object.prototype.hasOwnProperty.call(options, "delayMs")) {
         state.delayMs = Math.max(0, Number(options.delayMs) || 0);
@@ -4653,6 +4763,11 @@ function installMusicKitFixture(fixtureSeed) {
       if (Object.prototype.hasOwnProperty.call(options, "libraryView")) {
         state.libraryView = options.libraryView === true;
       }
+      if (
+        Object.prototype.hasOwnProperty.call(options, "tenThousandPlaylist")
+      ) {
+        state.tenThousandPlaylist = options.tenThousandPlaylist === true;
+      }
       if (Object.prototype.hasOwnProperty.call(options, "albumCatalogTwin")) {
         state.albumCatalogTwin = options.albumCatalogTwin === true;
       }
@@ -4697,6 +4812,18 @@ function installMusicKitFixture(fixtureSeed) {
           Number(options.setQueueDelayMs) || 0,
         );
       }
+      if (
+        Object.prototype.hasOwnProperty.call(options, "bigPlaylistDuplicate")
+      ) {
+        const value = options.bigPlaylistDuplicate;
+        state.bigPlaylistDuplicate =
+          value && typeof value === "object"
+            ? {
+                from: Number(value.from),
+                to: Number(value.to),
+              }
+            : null;
+      }
       if (Object.prototype.hasOwnProperty.call(options, "holdSetQueue")) {
         state.holdSetQueue = options.holdSetQueue === true;
       }
@@ -4718,6 +4845,11 @@ function installMusicKitFixture(fixtureSeed) {
       }
       if (Object.prototype.hasOwnProperty.call(options, "repeatViewCursor")) {
         state.repeatViewCursor = options.repeatViewCursor === true;
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(options, "repeatLibraryCursor")
+      ) {
+        state.repeatLibraryCursor = options.repeatLibraryCursor === true;
       }
       if (Object.prototype.hasOwnProperty.call(options, "rejectMeStatus")) {
         state.rejectMeStatus = Math.max(0, Number(options.rejectMeStatus) || 0);
@@ -4795,6 +4927,8 @@ function installMusicKitFixture(fixtureSeed) {
       state.rejectPaths = [];
       state.failNextLibraryPage = null;
       state.failNextPlaylistAdd = null;
+      state.holdPlaylistAdd = false;
+      releaseHeldPlaylistAdd();
       state.playlistAddAttempts = 0;
       state.playlistCreates = [];
       state.playlistAdds = [];
@@ -4818,6 +4952,7 @@ function installMusicKitFixture(fixtureSeed) {
       state.hideQueueSplice = false;
       state.queueEditDelayMs = 0;
       state.setQueueDelayMs = 0;
+      state.bigPlaylistDuplicate = null;
       state.holdSetQueue = false;
       releaseHeldSetQueue();
       state.setQueueStarts = 0;
@@ -4827,6 +4962,7 @@ function installMusicKitFixture(fixtureSeed) {
       state.libraryAdds = [];
       state.librarySize = 0;
       state.libraryView = false;
+      state.tenThousandPlaylist = false;
       state.albumCatalogTwin = false;
       state.artworkTemplate = "";
       state.artworkGrid = false;
@@ -4835,6 +4971,7 @@ function installMusicKitFixture(fixtureSeed) {
       state.delayTerms = {};
       state.rejectQueryKeys = [];
       state.repeatViewCursor = false;
+      state.repeatLibraryCursor = false;
       state.liveMetadata = null;
       state.rejectMeStatus = 0;
       state.rejectAuthorize = false;
@@ -5191,16 +5328,21 @@ function installMusicKitFixture(fixtureSeed) {
         storedRestriction: readStoredItre(),
         apiGeneration,
         authorizeHeld: state.authorizeReleases.length,
+        playlistAddHeld: state.playlistAddReleases.length,
         // Request controls a scenario can leave set; the runner's isolation
         // guard compares them with the defaults after each scenario.
         controls: {
           holdSetQueue: state.holdSetQueue,
           holdSeek: state.holdSeek,
           hangAuthorize: state.hangAuthorize,
+          holdPlaylistAdd: state.holdPlaylistAdd,
           startUnauthorized: state.startUnauthorized,
           otherAccount: state.otherAccount,
           delayPaths: clone(state.delayPaths),
           delayMs: state.delayMs,
+          bigPlaylistDuplicate: state.bigPlaylistDuplicate
+            ? clone(state.bigPlaylistDuplicate)
+            : null,
           delayTerms: clone(state.delayTerms),
           queueEditDelayMs: state.queueEditDelayMs,
           rejectPaths: clone(state.rejectPaths),
@@ -5220,6 +5362,8 @@ function installMusicKitFixture(fixtureSeed) {
           longLabelDescription: state.longLabelDescription,
           repeatPlaylistCursor: state.repeatPlaylistCursor,
           repeatViewCursor: state.repeatViewCursor,
+          repeatLibraryCursor: state.repeatLibraryCursor,
+          tenThousandPlaylist: state.tenThousandPlaylist,
           pinArtListExpired: state.pinArtListExpired,
           replay: state.replay,
           selectStops: state.selectStops,

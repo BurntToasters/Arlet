@@ -4,10 +4,13 @@
 // MusicKit and Play resumes in place; a rejected token shows the banner with
 // one probe and keeps data until reauthorization; a license error with a
 // healthy token does not; every successful Sign in again clears old pins and
-// the saved queue. The 60 s delay is
-// shortened by remapping setTimeout (removed before Play). The 30 s probe
-// cooldown uses the app's own Date.now, so the page reloads first and the one
-// second-probe check waits. Leaves the app signed in and healthy.
+// the saved queue. The 60 s delay is shortened by remapping setTimeout
+// (removed before Play). The 30 s probe cooldown uses the app's own Date.now,
+// so the page reloads first and the one second-probe check waits. Leaves the
+// app signed in and healthy. Failure modes for overlapping failed sign-ins:
+// cancelling one popup drops the fence while another is pending; rejecting
+// the last popup leaves data fenced so the next startup deletes the library
+// cache, pins and queue; an early rejection unblocks before the other ends.
 
 import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
 import fs from "node:fs";
@@ -39,6 +42,15 @@ const q = (value) => JSON.stringify(value);
 const waitFor = (page, expression, timeoutMs = 10_000) =>
   pollFor(page, expression, timeoutMs, 50);
 const snapshot = (page) => fixtureCall(page, "snapshot");
+const accountDataFence = (page) =>
+  page.evaluate(`
+    try {
+      const value = JSON.parse(localStorage.getItem(${q(ACCOUNT_DATA_FENCE_KEY)}));
+      return Array.isArray(value?.blocked) ? value.blocked : null;
+    } catch {
+      return null;
+    }
+  `);
 
 /** Runs one group; a throw becomes one failed check instead of a lost run. */
 async function group(check, name, body) {
@@ -1028,6 +1040,339 @@ async function licenseError(page, check, lastProbeAt) {
 
 const pageNow = (page) => page.evaluate("return Date.now();");
 
+/** Starts "Sign in again" from Settings; the authorize popup is expected to hold. */
+async function startHeldSignInAgain(page) {
+  const ready = await waitFor(
+    page,
+    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
+    15_000,
+  );
+  const clicked = await page.evaluate(`
+    const button = [...document.querySelectorAll(".account-card button")]
+      .find((node) => node.textContent.trim() === "Sign in again" && !node.disabled);
+    button?.click();
+    return Boolean(button);`);
+  return { ready, clicked };
+}
+
+/** Cancels the pending re-auth from the account card, leaving its popup held. */
+async function cancelHeldSignInAgain(page) {
+  const clicked = await page.evaluate(`
+    const button = document.querySelector('.account-card button[data-action="cancel-sign-in"]');
+    button?.click();
+    return Boolean(button);`);
+  const cleared = await waitFor(
+    page,
+    `!document.querySelector('.account-card button[data-action="cancel-sign-in"]')`,
+    8000,
+  );
+  return { clicked, cleared };
+}
+
+/**
+ * Overlapping failed "Sign in again" popups keep the account data fenced until
+ * every attempt fails, then restore the pre-transition fence so the next
+ * startup keeps the user's library cache, pins and saved queue.
+ */
+async function overlappingSignIns(page, check) {
+  const seed = await seedAccountData(page);
+  const seedPins = await storedPinIds(page);
+  const seedSession = await savedPlaybackSession(page);
+  check(
+    "overlapping sign-in checks start with persisted library, pins and queue",
+    seed.library &&
+      seed.pinned &&
+      seed.playing &&
+      Array.isArray(seedPins) &&
+      seedPins.includes(FIXTURE_PIN_ID) &&
+      Array.isArray(seedSession?.items) &&
+      seedSession.items.length > 0,
+    { ...seed, pins: seedPins, session: seedSession },
+  );
+
+  await openHash(
+    page,
+    "#/settings",
+    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
+    15_000,
+  );
+  await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
+  const first = await startHeldSignInAgain(page);
+  const firstHeld = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 1`,
+    8000,
+  );
+  const firstCancelled = await cancelHeldSignInAgain(page);
+  const noticeAfterCancel = await noticeShown(page);
+  const fenceAfterCancel = await accountDataFence(page);
+  check(
+    "cancelling one overlapping Sign in again keeps the data fenced while its popup is held",
+    first.ready &&
+      first.clicked &&
+      firstHeld &&
+      firstCancelled.clicked &&
+      firstCancelled.cleared &&
+      noticeAfterCancel &&
+      Array.isArray(fenceAfterCancel) &&
+      ACCOUNT_DATA_CATEGORIES.every((category) =>
+        fenceAfterCancel.includes(category),
+      ),
+    {
+      first,
+      firstHeld,
+      firstCancelled,
+      noticeAfterCancel,
+      fence: fenceAfterCancel,
+    },
+  );
+
+  const second = await clickNotice(page, "Sign in again");
+  const secondHeld = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 2`,
+    8000,
+  );
+  const pendingSecond = await waitFor(
+    page,
+    `Boolean(document.querySelector('.account-card button[data-action="cancel-sign-in"]'))`,
+    8000,
+  );
+  await fixtureCall(page, "configure", [
+    { hangAuthorize: false, rejectAuthorize: true },
+  ]);
+  const releasedBoth = await fixtureCall(page, "releaseAuthorize");
+  const settledBoth = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 0 && !document.querySelector('.account-card button[data-action="cancel-sign-in"]')`,
+    15_000,
+  );
+  const fenceRestored = await waitFor(
+    page,
+    `(() => {
+      try {
+        const value = JSON.parse(localStorage.getItem(${q(ACCOUNT_DATA_FENCE_KEY)}));
+        return Array.isArray(value?.blocked) && value.blocked.length === 0;
+      } catch {
+        return false;
+      }
+    })()`,
+    5000,
+  );
+  const fenceAfterBoth = await accountDataFence(page);
+  const traceAfterBoth = await snapshot(page);
+  const rejectedAfterBoth = traceAfterBoth.transitions.filter(
+    (item) => item.type === "authorize" && item.rejected === true,
+  ).length;
+  const pinsAfterBoth = await pinsOf(page);
+  check(
+    "rejecting both overlapping Sign in again popups restores the fence without clearing data",
+    second &&
+      secondHeld &&
+      pendingSecond &&
+      releasedBoth === 2 &&
+      settledBoth &&
+      fenceRestored &&
+      Array.isArray(fenceAfterBoth) &&
+      fenceAfterBoth.length === 0 &&
+      rejectedAfterBoth === 2 &&
+      (await pinKept(page)),
+    {
+      second,
+      secondHeld,
+      pendingSecond,
+      releasedBoth,
+      settledBoth,
+      fenceRestored,
+      fence: fenceAfterBoth,
+      rejected: rejectedAfterBoth,
+      pins: pinsAfterBoth,
+    },
+  );
+
+  const restarted = await reloadWithOfflineAccountData(page);
+  const libraryShown = await cachedLibraryShown(page);
+  const pinShown = await waitFor(
+    page,
+    `[...document.querySelectorAll(${q(PINS)})].some((node) => node.textContent.startsWith("Fixture Playlist"))`,
+    10_000,
+  );
+  const pinsAfterReload = await storedPinIds(page);
+  const sessionAfterReload = await savedPlaybackSession(page);
+  const fenceAfterReload = await accountDataFence(page);
+  check(
+    "after a reload following overlapping failed sign-ins, library, pins and queue are still saved",
+    restarted &&
+      libraryShown &&
+      pinShown &&
+      Array.isArray(pinsAfterReload) &&
+      pinsAfterReload.includes(FIXTURE_PIN_ID) &&
+      Array.isArray(sessionAfterReload?.items) &&
+      sessionAfterReload.items.length > 0 &&
+      Array.isArray(fenceAfterReload) &&
+      fenceAfterReload.length === 0,
+    {
+      restarted,
+      libraryShown,
+      pinShown,
+      pins: pinsAfterReload,
+      session: sessionAfterReload,
+      fence: fenceAfterReload,
+    },
+  );
+
+  const healthy = await reloadWithFixtureOptions(page, {});
+  const connected = await waitFor(
+    page,
+    `document.querySelector(${q(STATUS)})?.textContent.includes("Connected") && ${FIXTURE}.snapshot().authorized === true`,
+    20_000,
+  );
+  const reseeded = await seedAccountData(page);
+  check(
+    "persisted data is ready again before the early-rejection overlap check",
+    healthy &&
+      connected &&
+      reseeded.library &&
+      reseeded.pinned &&
+      reseeded.playing,
+    { healthy, connected, reseeded },
+  );
+
+  await openHash(
+    page,
+    "#/settings",
+    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
+    15_000,
+  );
+  await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
+  const firstAgain = await startHeldSignInAgain(page);
+  const firstAgainHeld = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 1`,
+    8000,
+  );
+  const firstAgainCancelled = await cancelHeldSignInAgain(page);
+  const noticeAgain = await noticeShown(page);
+  const secondAgain = await clickNotice(page, "Sign in again");
+  const secondAgainHeld = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 2`,
+    8000,
+  );
+  await fixtureCall(page, "configure", [
+    { hangAuthorize: false, rejectAuthorize: true },
+  ]);
+  const releasedFirst = await fixtureCall(page, "releaseAuthorize", [1]);
+  const firstRejected = await waitFor(
+    page,
+    `(() => {
+      const trace = ${FIXTURE}.snapshot();
+      return trace.authorizeHeld === 1 &&
+        trace.transitions.filter((item) => item.type === "authorize" && item.rejected === true).length === 1;
+    })()`,
+    8000,
+  );
+  await sleep(150);
+  const fenceWhileSecondPending = await accountDataFence(page);
+  const secondPending = await waitFor(
+    page,
+    `Boolean(document.querySelector('.account-card button[data-action="cancel-sign-in"]')) && ${FIXTURE}.snapshot().authorizeHeld === 1`,
+    5000,
+  );
+  check(
+    "when the first overlapping popup rejects while the second is pending, the data stays fenced",
+    firstAgain.ready &&
+      firstAgain.clicked &&
+      firstAgainHeld &&
+      firstAgainCancelled.clicked &&
+      firstAgainCancelled.cleared &&
+      noticeAgain &&
+      secondAgain &&
+      secondAgainHeld &&
+      releasedFirst === 1 &&
+      firstRejected &&
+      secondPending &&
+      Array.isArray(fenceWhileSecondPending) &&
+      ACCOUNT_DATA_CATEGORIES.every((category) =>
+        fenceWhileSecondPending.includes(category),
+      ),
+    {
+      firstAgain,
+      firstAgainHeld,
+      firstAgainCancelled,
+      noticeAgain,
+      secondAgain,
+      secondAgainHeld,
+      releasedFirst,
+      firstRejected,
+      secondPending,
+      fence: fenceWhileSecondPending,
+    },
+  );
+
+  const releasedSecond = await fixtureCall(page, "releaseAuthorize", [1]);
+  const secondSettled = await waitFor(
+    page,
+    `(() => {
+      const trace = ${FIXTURE}.snapshot();
+      return trace.authorizeHeld === 0 &&
+        !document.querySelector('.account-card button[data-action="cancel-sign-in"]') &&
+        trace.transitions.filter((item) => item.type === "authorize" && item.rejected === true).length === 2;
+    })()`,
+    15_000,
+  );
+  const fenceAfterSecond = await waitFor(
+    page,
+    `(() => {
+      try {
+        const value = JSON.parse(localStorage.getItem(${q(ACCOUNT_DATA_FENCE_KEY)}));
+        return Array.isArray(value?.blocked) && value.blocked.length === 0;
+      } catch {
+        return false;
+      }
+    })()`,
+    5000,
+  );
+  const fenceAfterEarlyRejection = await accountDataFence(page);
+  const pinsAfterEarlyRejection = await storedPinIds(page);
+  const sessionAfterEarlyRejection = await savedPlaybackSession(page);
+  check(
+    "when the second overlapping popup rejects, the fence is restored and the data stays",
+    releasedSecond === 1 &&
+      secondSettled &&
+      fenceAfterSecond &&
+      Array.isArray(fenceAfterEarlyRejection) &&
+      fenceAfterEarlyRejection.length === 0 &&
+      Array.isArray(pinsAfterEarlyRejection) &&
+      pinsAfterEarlyRejection.includes(FIXTURE_PIN_ID) &&
+      Array.isArray(sessionAfterEarlyRejection?.items) &&
+      sessionAfterEarlyRejection.items.length > 0,
+    {
+      releasedSecond,
+      secondSettled,
+      fenceAfterSecond,
+      fence: fenceAfterEarlyRejection,
+      pins: pinsAfterEarlyRejection,
+      session: sessionAfterEarlyRejection,
+    },
+  );
+
+  await fixtureCall(page, "configure", [
+    { hangAuthorize: false, rejectAuthorize: false },
+  ]);
+  const recovered = await reloadWithFixtureOptions(page, {});
+  const healthyAgain = await waitFor(
+    page,
+    `document.querySelector(${q(STATUS)})?.textContent.includes("Connected") && ${FIXTURE}.snapshot().authorized === true`,
+    20_000,
+  );
+  check(
+    "overlapping failed sign-ins leave the app signed in and healthy",
+    recovered && healthyAgain,
+    { recovered, healthyAgain },
+  );
+}
+
 /** MusicKit revokes the token: banner, a closed window, then Sign out. */
 async function revocation(page, check, artifactDir, dataDir) {
   await openHash(page, "#/home");
@@ -1387,6 +1732,9 @@ export async function runAccountSession({ page, check, artifactDir, dataDir }) {
     );
     await group(check, "fresh sign-in after the token is lost", () =>
       freshSignIn(page, check),
+    );
+    await group(check, "overlapping failed sign-ins", () =>
+      overlappingSignIns(page, check),
     );
     await group(check, "revocation", () =>
       revocation(page, check, artifactDir, dataDir),

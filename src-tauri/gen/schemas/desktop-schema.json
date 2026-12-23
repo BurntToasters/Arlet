@@ -261,6 +261,12 @@
           "markdownDescription": "Enables the library_cache_read_section command without any pre-configured scope."
         },
         {
+          "description": "Enables the library_cache_replace_section command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-library-cache-replace-section",
+          "markdownDescription": "Enables the library_cache_replace_section command without any pre-configured scope."
+        },
+        {
           "description": "Enables the library_cache_set_meta command without any pre-configured scope.",
           "type": "string",
           "const": "allow-library-cache-set-meta",
@@ -493,6 +499,12 @@
           "type": "string",
           "const": "deny-library-cache-read-section",
           "markdownDescription": "Denies the library_cache_read_section command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the library_cache_replace_section command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-library-cache-replace-section",
+          "markdownDescription": "Denies the library_cache_replace_section command without any pre-configured scope."
         },
         {
           "description": "Denies the library_cache_set_meta command without any pre-configured scope.",

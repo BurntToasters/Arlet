@@ -16,7 +16,6 @@ static TRAY_ICON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static DEBUG_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const MAX_SETTINGS_BYTES: usize = 512 * 1024;
-pub const SETTINGS_SCHEMA_VERSION: u64 = 1;
 
 /// User-facing theme preference used when choosing the native material tint.
 /// The system variant follows the theme reported by the window runtime.
@@ -113,9 +112,10 @@ pub fn set_tray_icon(enabled: bool) {
     TRAY_ICON.store(enabled, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Parse only the stable appearance keys. Missing fields use the defaults;
-/// an explicitly unsupported schema version invalidates the appearance
-/// subset without touching the rest of the settings file.
+/// Parse only the stable appearance keys. Each missing or invalid field uses
+/// its own default. The schema version is not checked because
+/// `migrateSettings` in `src/app/settings.ts` reads field by field too, so
+/// native startup and the Settings page agree on a file from a newer Arlet.
 pub fn parse_startup_appearance(json: &str) -> StartupAppearance {
     let default = StartupAppearance::default();
     let Ok(value) = serde_json::from_str::<Value>(json) else {
@@ -124,15 +124,6 @@ pub fn parse_startup_appearance(json: &str) -> StartupAppearance {
     let Some(object) = value.as_object() else {
         return default;
     };
-
-    if object
-        .get("schemaVersion")
-        .map(Value::as_u64)
-        .unwrap_or(Some(SETTINGS_SCHEMA_VERSION))
-        != Some(SETTINGS_SCHEMA_VERSION)
-    {
-        return default;
-    }
 
     StartupAppearance {
         theme: ThemePreference::from_setting(object.get("theme").and_then(Value::as_str)),
@@ -578,11 +569,16 @@ mod tests {
         assert!(StartupAppearance::default().tray_icon);
     }
 
+    // Failure mode: native startup ignores a newer file that the frontend still
+    // reads, so the tray, window material, and Debug Mode disagree with the
+    // Settings page.
     #[test]
-    fn startup_appearance_rejects_unknown_schema() {
+    fn startup_appearance_reads_known_values_from_a_newer_schema() {
         let appearance = parse_startup_appearance(
-            r#"{"schemaVersion":2,"theme":"dark","windowEffect":"solid"}"#,
+            r#"{"schemaVersion":2,"theme":"dark","windowEffect":"future","trayIcon":false}"#,
         );
-        assert_eq!(appearance, StartupAppearance::default());
+        assert_eq!(appearance.theme, ThemePreference::Dark);
+        assert_eq!(appearance.window_effect, WindowEffectPreference::Acrylic);
+        assert!(!appearance.tray_icon);
     }
 }

@@ -8,11 +8,15 @@ import {
   validateReleaseE2eReport,
   verifyReleaseE2eReport,
 } from "./release-e2e-report.js";
+import { SCENARIO_NAMES } from "./e2e-scenario-names.js";
 
 // Failure modes to cover before implementing the release-report verifier:
 // - missing, malformed, focused, failed, or stale reports must not authorize publication;
 // - a report from another commit, a dirty worktree, SSH, or a non-Windows host must fail;
 // - a missing/failed check, missing scenario coverage, or selection error must fail;
+// - selectedScenarios must equal every registered name with no missing, unknown, or duplicate;
+// - every registered scenario needs completedScenarios and its passing isolation check;
+// - old reports without completion evidence and partial reports must fail closed;
 // - E2E binary and build hashes, source commit, build feature, and build cleanliness must agree;
 // - timestamps must prove a completed run built before the run and within the proof lifetime;
 // - after an SSH-deferred quality proof, only a later complete passing desktop report may pass;
@@ -21,6 +25,13 @@ import {
 const now = Date.parse("2026-11-27T12:00:00.000Z");
 const commit = "a".repeat(40);
 const digest = "b".repeat(64);
+
+function isolationCheck(name) {
+  return {
+    name: `${name} leaves the app ready for the next scenario`,
+    passed: true,
+  };
+}
 
 function e2eReport(overrides = {}) {
   return {
@@ -43,12 +54,16 @@ function e2eReport(overrides = {}) {
       commit,
       dirtyWorktree: false,
     },
-    selectedScenarios: ["discovery", "artwork"],
-    scenarioCount: 2,
+    selectedScenarios: [...SCENARIO_NAMES],
+    scenarioCount: SCENARIO_NAMES.length,
+    completedScenarios: [...SCENARIO_NAMES],
     fullSuite: true,
     releaseProofEligible: true,
     scenarioSelectionError: null,
-    checks: [{ name: "scenario selection is valid", passed: true }],
+    checks: [
+      { name: "scenario selection is valid", passed: true },
+      ...SCENARIO_NAMES.map(isolationCheck),
+    ],
     ...overrides,
   };
 }
@@ -104,6 +119,98 @@ test("release E2E report rejects incomplete, failed, focused, dirty, or wrong-ho
       label,
     );
   }
+});
+
+test("release E2E report rejects incomplete, unknown, duplicate, or uncompleted scenario coverage", () => {
+  const first = SCENARIO_NAMES[0];
+  const last = SCENARIO_NAMES.at(-1);
+  const cases = [
+    [
+      "missing scenario",
+      {
+        selectedScenarios: SCENARIO_NAMES.slice(0, -1),
+        scenarioCount: SCENARIO_NAMES.length - 1,
+      },
+      new RegExp(`missing.*${last}`, "i"),
+    ],
+    [
+      "unknown scenario",
+      {
+        selectedScenarios: [...SCENARIO_NAMES.slice(0, -1), "not-a-scenario"],
+      },
+      /unknown.*not-a-scenario/i,
+    ],
+    [
+      "duplicate scenario",
+      {
+        selectedScenarios: [...SCENARIO_NAMES, first],
+        scenarioCount: SCENARIO_NAMES.length + 1,
+      },
+      /duplicate/i,
+    ],
+    [
+      "selected but not completed",
+      { completedScenarios: SCENARIO_NAMES.slice(0, -1) },
+      new RegExp(`completedScenarios.*missing.*${last}`, "i"),
+    ],
+    [
+      "completed without isolation check",
+      {
+        checks: e2eReport().checks.filter(
+          (check) => check.name !== isolationCheck(first).name,
+        ),
+      },
+      new RegExp(`isolation check.*${first}`, "i"),
+    ],
+  ];
+  for (const [label, overrides, pattern] of cases) {
+    assert.throws(
+      () => validateReleaseE2eReport(e2eReport(overrides), commit, { now }),
+      pattern,
+      label,
+    );
+  }
+});
+
+test("release E2E report rejects old reports without completion evidence", () => {
+  const oldReport = e2eReport();
+  delete oldReport.completedScenarios;
+  assert.throws(
+    () => validateReleaseE2eReport(oldReport, commit, { now }),
+    /completedScenarios|completion evidence/i,
+  );
+  for (const completedScenarios of [null, "discovery", [1]]) {
+    assert.throws(
+      () =>
+        validateReleaseE2eReport(e2eReport({ completedScenarios }), commit, {
+          now,
+        }),
+      /completed/i,
+    );
+  }
+});
+
+test("release E2E report names every missing scenario readably", () => {
+  const selected = [SCENARIO_NAMES[0]];
+  assert.throws(
+    () =>
+      validateReleaseE2eReport(
+        e2eReport({
+          selectedScenarios: selected,
+          scenarioCount: selected.length,
+        }),
+        commit,
+        { now },
+      ),
+    (error) => {
+      assert.match(error.message, /missing/i);
+      assert.equal(error.message.includes("\n"), false);
+      for (const name of SCENARIO_NAMES.slice(1)) {
+        assert.ok(error.message.includes(name), name);
+      }
+      return true;
+    },
+  );
 });
 
 test("release E2E report rejects a stale, dirty, mismatched, or non-E2E build", () => {
@@ -196,4 +303,26 @@ test("release E2E verifier rejects missing or malformed report artifacts", () =>
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("native E2E runner validates the shared scenario list and records completion", () => {
+  assert.ok(SCENARIO_NAMES.length > 0);
+  assert.ok(
+    SCENARIO_NAMES.every((name) => typeof name === "string" && name.trim()),
+  );
+  assert.equal(new Set(SCENARIO_NAMES).size, SCENARIO_NAMES.length);
+  const source = fs.readFileSync(
+    new URL("./e2e-app.js", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    source,
+    /import \{ SCENARIO_NAMES \} from "\.\/e2e-scenario-names\.js";/,
+  );
+  assert.match(source, /SCENARIO_REGISTRY\.map\(\(\[name\]\) => name\)/);
+  assert.match(
+    source,
+    /await scenario\(\{[\s\S]*?\}\);\s*completedScenarios\.push\(name\);/,
+  );
+  assert.match(source, /completedScenarios,/);
 });

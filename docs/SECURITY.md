@@ -209,8 +209,10 @@ any disk or OS call:
   16 MiB of item data per page. A section keeps at most 512 pages and
   64 MiB, and the whole database at most 512 MiB; past either cap, a write
   evicts the oldest pages (never the one just written), so new sections or
-  scopes cannot fill the disk. A rejected write is rolled back. There is no
-  SQL.
+  scopes cannot fill the disk. `library_cache_replace_section` replaces a
+  section in one transaction and fails without evicting a chunk when the
+  replacement itself exceeds the section cap. A rejected write is rolled
+  back. There is no SQL.
 - `append_local_log`: 8 KiB per entry, line breaks escaped; the file rotates
   at 5 MiB. Native crash lines rotate at the same cap.
 - `update_windows_media_session`: title, artist, and album are cut to 1024

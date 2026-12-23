@@ -19,6 +19,11 @@ export interface CreatePlaylistRequest {
   parentFolderId?: string;
 }
 
+export interface PlaylistEditingDependencies {
+  /** Bumped on sign-in and sign-out; work started earlier must not land. */
+  accountGeneration(): number;
+}
+
 /**
  * Apple's library API caps batched IDs and paged reads at 100. The playlist
  * mutation endpoints publish no larger bound, so one request carries at most
@@ -46,6 +51,19 @@ export class PlaylistPartialSaveError extends Error {
 }
 
 /**
+ * A batched save stopped because the Apple Music account changed before the
+ * remaining batches were sent. It stays a partial save so callers close the
+ * form instead of retrying against the new account.
+ */
+export class PlaylistAccountChangedError extends PlaylistPartialSaveError {
+  constructor(savedCount: number, totalCount: number, playlistId?: string) {
+    super(savedCount, totalCount, playlistId);
+    this.name = "PlaylistAccountChangedError";
+    this.message = `The Apple Music account changed before all songs were saved. Saved ${savedCount} of ${totalCount} songs.`;
+  }
+}
+
+/**
  * Searching, creating, and adding to library playlists. Each change refreshes
  * the playlist list or the edited playlist so the library shows it.
  */
@@ -55,9 +73,15 @@ export function createPlaylistEditing(
     LibraryLoader,
     "requireLibrary" | "refreshPlaylistsAfterMutation" | "loadPlaylist"
   >,
+  deps: PlaylistEditingDependencies,
 ) {
   const { log } = context;
   const { requireLibrary } = library;
+  const { accountGeneration } = deps;
+
+  /** True while the operation still belongs to the account that started it. */
+  const isCurrentAccount = (generation: number): boolean =>
+    accountGeneration() === generation;
 
   /** Reloads the edited playlist after a write; a failed reload only logs. */
   const refreshEditedPlaylist = async (playlistId: string): Promise<void> => {
@@ -86,6 +110,7 @@ export function createPlaylistEditing(
       legacyDescription?: string,
       legacyTracks?: readonly Track[] | readonly string[],
     ): Promise<LibraryEntity | undefined> {
+      const generation = accountGeneration();
       const request: CreatePlaylistRequest =
         typeof requestOrName === "string"
           ? {
@@ -119,9 +144,11 @@ export function createPlaylistEditing(
       const items = asLibraryEntities(raw);
       const playlist = items[0];
       if (!playlist || refs.length <= PLAYLIST_TRACK_CHUNK_SIZE) {
-        await library.refreshPlaylistsAfterMutation(
-          "Playlist list refresh failed after create",
-        );
+        if (isCurrentAccount(generation)) {
+          await library.refreshPlaylistsAfterMutation(
+            "Playlist list refresh failed after create",
+          );
+        }
         return playlist;
       }
       let saved = firstChunk.length;
@@ -131,6 +158,13 @@ export function createPlaylistEditing(
           start < refs.length;
           start += PLAYLIST_TRACK_CHUNK_SIZE
         ) {
+          if (!isCurrentAccount(generation)) {
+            throw new PlaylistAccountChangedError(
+              saved,
+              refs.length,
+              playlist.id,
+            );
+          }
           const chunk = refs.slice(start, start + PLAYLIST_TRACK_CHUNK_SIZE);
           await libraryMethod(requireLibrary(), "addTracksToPlaylist")(
             playlist.id,
@@ -138,7 +172,14 @@ export function createPlaylistEditing(
           );
           saved += chunk.length;
         }
-      } catch {
+      } catch (error) {
+        if (!isCurrentAccount(generation)) {
+          // Nothing more may land on the new account, including a refresh
+          // after a batch that rejected because the account changed.
+          throw error instanceof PlaylistAccountChangedError
+            ? error
+            : new PlaylistAccountChangedError(saved, refs.length, playlist.id);
+        }
         // The playlist stays with the batches that did arrive. No retry:
         // retrying the save would create a second playlist.
         await library.refreshPlaylistsAfterMutation(
@@ -146,9 +187,11 @@ export function createPlaylistEditing(
         );
         throw new PlaylistPartialSaveError(saved, refs.length, playlist.id);
       }
-      await library.refreshPlaylistsAfterMutation(
-        "Playlist list refresh failed after create",
-      );
+      if (isCurrentAccount(generation)) {
+        await library.refreshPlaylistsAfterMutation(
+          "Playlist list refresh failed after create",
+        );
+      }
       return playlist;
     },
 
@@ -156,6 +199,7 @@ export function createPlaylistEditing(
       name: string,
       parentFolderId?: string,
     ): Promise<LibraryEntity | undefined> {
+      const generation = accountGeneration();
       const trimmed = name.trim();
       if (!trimmed) throw new Error("Folder name is required.");
       const raw = await libraryMethod(
@@ -163,9 +207,11 @@ export function createPlaylistEditing(
         "createPlaylistFolder",
       )({ name: trimmed, parentFolderId });
       const items = asLibraryEntities(raw);
-      await library.refreshPlaylistsAfterMutation(
-        "Playlist list refresh failed after folder create",
-      );
+      if (isCurrentAccount(generation)) {
+        await library.refreshPlaylistsAfterMutation(
+          "Playlist list refresh failed after folder create",
+        );
+      }
       return items[0];
     },
 
@@ -173,6 +219,7 @@ export function createPlaylistEditing(
       playlistId: string,
       tracks: readonly Track[] | readonly string[],
     ): Promise<void> {
+      const generation = accountGeneration();
       const ids = trackIds(tracks);
       if (!playlistId.trim()) throw new Error("Playlist id is required.");
       if (ids.length === 0) throw new Error("At least one track is required.");
@@ -200,6 +247,13 @@ export function createPlaylistEditing(
           start < refs.length;
           start += PLAYLIST_TRACK_CHUNK_SIZE
         ) {
+          if (!isCurrentAccount(generation)) {
+            throw new PlaylistAccountChangedError(
+              saved,
+              refs.length,
+              playlistId,
+            );
+          }
           const chunk = refs.slice(start, start + PLAYLIST_TRACK_CHUNK_SIZE);
           await libraryMethod(requireLibrary(), "addTracksToPlaylist")(
             playlistId,
@@ -208,11 +262,18 @@ export function createPlaylistEditing(
           saved += chunk.length;
         }
       } catch (error) {
+        if (!isCurrentAccount(generation)) {
+          throw error instanceof PlaylistAccountChangedError
+            ? error
+            : new PlaylistAccountChangedError(saved, refs.length, playlistId);
+        }
         if (saved === 0) throw error;
         await refreshEditedPlaylist(playlistId);
         throw new PlaylistPartialSaveError(saved, refs.length, playlistId);
       }
-      await refreshEditedPlaylist(playlistId);
+      if (isCurrentAccount(generation)) {
+        await refreshEditedPlaylist(playlistId);
+      }
     },
   };
 }

@@ -32,10 +32,11 @@ feature, the build time, and the binary's SHA-256. The binary embeds no token,
 so the proof records no token mode or fingerprint.
 
 The suite writes `e2e-artifacts/<timestamp>/report.json` (binary SHA-256,
-commit, startup arguments, process exit/error, and per-check results),
-`screenshot.png`, `arlet.log`, `browser-process.log`, and
-`webview-diagnostics.json` (WebView2 runtime versions, isolated browser
-arguments, and Windows event diagnostics). Close every running Arlet first;
+commit, selected and completed scenarios, startup arguments, process
+exit/error, and per-check results), `screenshot.png`, `arlet.log`,
+`browser-process.log`, and `webview-diagnostics.json` (WebView2 runtime
+versions, isolated browser arguments, and Windows event diagnostics). Close
+every running Arlet first;
 the app is single-instance. `npm run test:all -- --require-clean-proof` (every
 release proof) runs this suite on a Windows desktop. Over SSH (the release VM)
 WebView2 has no desktop, so the proof records this suite as deferred, not
@@ -144,11 +145,17 @@ For a focused diagnostic run, use
 `npm run test:e2e:app -- --skip-build --scenarios flows,discovery,account-session`
 after a matching E2E-feature build is available. `--scenarios` accepts only
 registered names and rejects unknown or repeated names before the harness
-builds or launches Arlet. The report records `selectedScenarios` and
-`fullSuite: false`; focused runs are useful for diagnosis and are never release
-proof. Omitting the option runs every registered scenario and records
-`fullSuite: true`. Both modes retain the isolated profile setup, startup
-diagnostics, tray/quit checks, process verification, and cleanup.
+builds or launches Arlet. The registered names and order live in
+`scripts/e2e-scenario-names.js`; the runner fails at startup if its registry
+drifts from that list. The report records `selectedScenarios`,
+`completedScenarios` (added only after a scenario function returns without
+throwing), and `fullSuite`. Focused runs record `fullSuite: false` and are
+useful for diagnosis, never release proof. Omitting the option runs every
+registered scenario and records `fullSuite: true`. `npm run release:verify:e2e`
+requires the complete registered list, every scenario in `completedScenarios`,
+and each scenario's passing isolation check in `checks`; old, focused, or
+partial reports fail closed. Both modes retain the isolated profile setup,
+startup diagnostics, tray/quit checks, process verification, and cleanup.
 
 After each native scenario the runner records one check, `<name> leaves the
 app ready for the next scenario`. It fails when the app is signed out (except
@@ -344,7 +351,11 @@ are not playable. Failure scenarios:
   playlist's rows, or block the first page from rendering.
 - Revisiting a long playlist collapses the cached full list to its first page
   and jumps the scroll, or a cache write is rejected for exceeding the native
-  10,000-entry page limit.
+  10,000-entry page limit. A 10,000-song playlist loses its last song.
+- A repeated detail or library-list cursor is saved as a complete list, or
+  requests the same pages hundreds of times. A rejected cache replacement
+  removes the last good list. `loader-robustness` and `library-view` cover
+  these.
 - Background queue refills show "skipped" toasts the user did not ask for.
 - A capped queue ends after its first window instead of loading the rest of
   the playlist as it plays; a refill fires twice, refills after a new play or
@@ -361,7 +372,8 @@ are not playable. Failure scenarios:
   re-selects it, so MusicKit prepares one song and switches to another (about
   1.3 seconds in a real log). MusicKit's queue must start at the clicked song.
 - The first `setQueue` holds more than one lookup's worth (16) of songs.
-- The wrong duplicate occurrence plays when a playlist lists a song twice.
+- The wrong duplicate occurrence plays when a playlist lists a song twice,
+  also when the chosen copy is on a page that is not loaded yet.
 - Previous on the first queued song restarts it instead of going to the song
   before it in the playlist, or steps back into a queue that was replaced.
 - The rest of the playlist is not appended once the first song starts, or is
@@ -482,6 +494,11 @@ fixture emits playback ticks, and holds `seekToTime` with
   `scripts/e2e-save-queue.js` proves it with a 600-song queue: one create
   with the first 100 then sequential adds to 600, a short save that stays a
   single create, and a failed third add that keeps 300 and stops.
+- The Apple Music account changes while a batched save or add is running, and
+  the remaining songs or the refresh go out with the new account. The same
+  script holds an add, signs in again as another account, releases the add, and
+  checks that no playlist request follows and that the message shows how many
+  songs were saved.
 - A runtime without the undocumented `Queue.splice` rebuilds the queue for
   every edit (`setQueue`, reselect, seek, resume). Two quick clicks used to
   plan from the same local snapshot, run both rebuilds together, and finish by
@@ -626,6 +643,8 @@ closing the window quits.
   update install needs a published release.)
 - An expired developer token shows "You're offline" with a Reconnect button
   that fails forever, instead of the restart notice.
+- Turning Resume off while a restored queue is on screen leaves a queue that
+  Play cannot start, or keeps the saved file.
 
 ## Stream handoff and sign-in expiry
 
@@ -660,6 +679,10 @@ closing the window quits.
 - Closing the sign-in window leaves Arlet half signed in (banner gone,
   MusicKit unauthorized).
 - "Sign out" from the expired state does not run the full local sign-out.
+- Two overlapping sign-in windows both fail, and the account data stays marked
+  for clearing, so the next start deletes the library cache, pins, and saved
+  queue. Or the first failure unmarks the data while the second window is
+  still open.
 
 `scripts/e2e-account-session.js` drives these against the MusicKit fixture
 (`stop` and `unauthorize` transitions, `configure({ rejectMeStatus: 403 })`
@@ -1385,7 +1408,8 @@ Failure modes:
   key, wheel, transport, queue, tray, or SMTC command is not paused. A pause
   fires during active use. The pause shows no "Paused after 4 hours without
   activity." notice. Two timers run, so the pause fires twice. The timer keeps
-  running while paused or not playing.
+  running while paused. The limit is reached between two songs and is forgotten,
+  so playback gets four more hours.
 - Cancel a stuck sign-in (item 5): Cancel leaves `auth.pending` set. An
   abandoned `authorize()` that later resolves leaves Arlet signed out. Its
   rejection shows an error instead of being ignored. A new sign-in click during
@@ -2003,6 +2027,13 @@ refill, the Up Next rest note still counts unqueued songs, `big-0115` is not
 queued, and the app log records the insert's removal and no "Queue was
 replaced" line. That log check turns Debug Mode on for its run and restores the
 saved value afterwards, since the app writes arlet.log only with it on.
+
+The Clean queue checks run last. A long playlist whose first page is all
+explicit loads its second page and plays the clean song there. Clean removing
+the current song of a parked queue shows the next clean song at 0:00 and Play
+does not seek. A Play started while Clean is still emptying the old queue waits
+for that and keeps its own queue, with no notice from the old one. Shuffle Play
+starts a clean song even when none follows the random start position.
 
 The legacy override helper remains unimported by production code. The scenario
 checks rendered options, persisted legacy settings, queue transitions, and the

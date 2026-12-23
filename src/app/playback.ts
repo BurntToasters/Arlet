@@ -72,7 +72,7 @@ import {
 import { createPlayRequests, createPlayTracks } from "./playback-play.ts";
 import { createQueueInsert } from "./playback-insert.ts";
 import { createQueueContinuation } from "./queue-continuation.ts";
-import { beginQueueSetup } from "./queue-setup.ts";
+import { beginQueueSetup, waitForCleanClear } from "./queue-setup.ts";
 import { isUpdateRequired } from "../platform/min-version.ts";
 
 /**
@@ -91,6 +91,9 @@ export interface PlaybackSession {
   // aborts if another setup claims the provider before its calls land.
   queueSetupGeneration: number;
   queueSetup: Promise<void> | undefined;
+  // Provider calls of a Clean clear still running. A Play waits for them so
+  // its older empty setQueue cannot land after the new Play's queue.
+  cleanClear: Promise<void> | undefined;
   // `pauseCount` when the user last pressed play. A play pressed after the
   // latest pause is the user's last word, so setup may still start audio.
   playPressedAt: number;
@@ -161,6 +164,7 @@ export function createPlayback(context: ControllerContext) {
     pauseListeners: new Set<() => void>(),
     queueSetupGeneration: 0,
     queueSetup: undefined,
+    cleanClear: undefined,
     queueRest: [],
     restGeneration: 0,
     refilling: false,
@@ -178,12 +182,16 @@ export function createPlayback(context: ControllerContext) {
     refillSettled: undefined,
   };
   const shared: PlaybackContext = { ...context, session };
+  const subscriptions: Array<() => void> = [];
+  const watch = (listener: () => void): void => {
+    subscriptions.push(subscribe(listener));
+  };
   // Whether the capabilities last written hid shuffle and repeat for a station.
   let stationModesWritten = false;
 
   // Each queue change re-labels the collection index of every queue position,
   // so a shuffle toggle reads the copy of a duplicate song that is playing.
-  subscribe(() => {
+  watch(() => {
     const { queue, queueIndex } = getState().playback;
     if (queue === session.labeledQueue) return;
     session.labeledQueue = queue;
@@ -199,7 +207,7 @@ export function createPlayback(context: ControllerContext) {
 
   // Account transitions reset the playback scope. A station from the previous
   // scope must not label a handoff's parked queue.
-  subscribe(() => {
+  watch(() => {
     const { auth } = getState();
     if (auth.pending === true || auth.status !== "authorized") {
       session.station = undefined;
@@ -319,7 +327,7 @@ export function createPlayback(context: ControllerContext) {
   // A play that starts or ends a station changes `session.station` without a
   // MusicKit mode event. The next state write re-reads the capabilities and
   // the station flag the UI reads.
-  subscribe(() => {
+  watch(() => {
     const playing = session.station !== undefined;
     if (playing === stationModesWritten) return;
     const music = getMusic();
@@ -753,12 +761,29 @@ export function createPlayback(context: ControllerContext) {
     cleanResumeIntent.pauseCount === session.pauseCount;
   const clearForNoCleanTrack = async (
     instance: MusicKit.MusicKitInstance | null,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
+    const intent = session.playIntent;
+    const isCurrent = (): boolean => session.playIntent === intent;
+    const providerClear = (async (): Promise<void> => {
+      try {
+        await instance?.stop();
+        if (!isCurrent()) return;
+        await instance?.setQueue({ songs: [] });
+      } catch (error) {
+        if (isCurrent()) {
+          log(`Clearing a Clean-filtered queue failed: ${errorMessage(error)}`);
+        }
+      }
+    })();
+    session.cleanClear = providerClear;
     try {
-      await instance?.stop();
-      await instance?.setQueue({ songs: [] });
-    } catch (error) {
-      log(`Clearing a Clean-filtered queue failed: ${errorMessage(error)}`);
+      await providerClear;
+    } finally {
+      if (session.cleanClear === providerClear) session.cleanClear = undefined;
+    }
+    if (!isCurrent()) {
+      cleanQueueRetryPending = true;
+      return false;
     }
     clearContinuation();
     setRest([]);
@@ -773,6 +798,7 @@ export function createPlayback(context: ControllerContext) {
     setCurrentTrack(undefined);
     setPendingRestore(undefined);
     setPlaybackStatus("paused");
+    return true;
   };
 
   const enforceCleanQueue = (): Promise<void> => {
@@ -781,10 +807,11 @@ export function createPlayback(context: ControllerContext) {
       if (getState().settings.explicitContent !== "clean") return;
       const instance = getMusic();
       if (session.station !== undefined) {
-        await clearForNoCleanTrack(instance);
-        reportNotice(
-          "Clean stopped station playback because its songs cannot be verified.",
-        );
+        if (await clearForNoCleanTrack(instance)) {
+          reportNotice(
+            "Clean stopped station playback because its songs cannot be verified.",
+          );
+        }
         return;
       }
       while (session.queueSetup) {
@@ -796,19 +823,21 @@ export function createPlayback(context: ControllerContext) {
         !syncEffectiveAutoplay(instance) &&
         instance?.autoplayEnabled === true
       ) {
-        await clearForNoCleanTrack(instance);
-        reportNotice(
-          "Clean stopped playback because MusicKit autoplay could not be disabled.",
-        );
+        if (await clearForNoCleanTrack(instance)) {
+          reportNotice(
+            "Clean stopped playback because MusicKit autoplay could not be disabled.",
+          );
+        }
         return;
       }
       const before = getState().playback;
       if (before.queue.length === 0) {
         if (before.current && before.current.explicit !== false) {
-          await clearForNoCleanTrack(instance);
-          reportNotice(
-            "Clean stopped playback because the current song has no verified clean rating.",
-          );
+          if (await clearForNoCleanTrack(instance)) {
+            reportNotice(
+              "Clean stopped playback because the current song has no verified clean rating.",
+            );
+          }
         }
         return;
       }
@@ -845,11 +874,12 @@ export function createPlayback(context: ControllerContext) {
       const resumePlayback =
         before.status === "playing" || shouldResumeAfterCleanVerification();
       if (startIndex < 0 || result.tracks.length === 0) {
-        await clearForNoCleanTrack(instance);
-        if (result.skipped.length === 0) {
-          reportNotice(
-            "Clean stopped playback because no remaining song has a verified clean rating.",
-          );
+        if (await clearForNoCleanTrack(instance)) {
+          if (result.skipped.length === 0) {
+            reportNotice(
+              "Clean stopped playback because no remaining song has a verified clean rating.",
+            );
+          }
         }
         return;
       }
@@ -862,6 +892,8 @@ export function createPlayback(context: ControllerContext) {
       if (alreadyVerified) return;
 
       if (before.pendingRestore) {
+        const currentSurvived =
+          result.originalIndices[startIndex] === full.index;
         setQueueSnapshot(result.tracks, startIndex, false);
         session.queueRest = [];
         session.restAnchor = undefined;
@@ -871,6 +903,14 @@ export function createPlayback(context: ControllerContext) {
         session.occurrences = [];
         session.startHistory = [];
         session.historyAnchor = undefined;
+        if (!currentSurvived) {
+          const replacement = result.tracks[startIndex];
+          setPlaybackPosition(0, (replacement?.durationMs ?? 0) / 1000);
+          setPendingRestore({
+            ...before.pendingRestore,
+            positionSeconds: 0,
+          });
+        }
         return;
       }
       const hasUpcomingAutoplay = before.queue.some(
@@ -962,17 +1002,7 @@ export function createPlayback(context: ControllerContext) {
      * Upcoming autoplay songs are left out: MusicKit adds them again.
      */
     fullQueue(): { tracks: Track[]; index: number } {
-      const { queue, queueIndex, pendingRestore } = getState().playback;
-      const upcoming = withoutUpcomingAutoplay(queue, queueIndex);
-      if (pendingRestore) return { tracks: upcoming, index: queueIndex };
-      const history =
-        queue[0] !== undefined && isSameTrack(queue[0], session.historyAnchor)
-          ? session.startHistory
-          : [];
-      return {
-        tracks: [...history, ...upcoming, ...currentRest(queue)],
-        index: history.length + queueIndex,
-      };
+      return fullQueueSnapshot();
     },
 
     /** The station playing now, or undefined when songs are playing. */
@@ -1004,6 +1034,9 @@ export function createPlayback(context: ControllerContext) {
       setPlaybackStatus("loading");
       const releaseQueueSetup = beginQueueSetup(session);
       try {
+        if (session.cleanClear) {
+          if (!(await waitForCleanClear(session, request.current))) return;
+        }
         await instance.setQueue(url ? { url } : { station: id });
         await startAudio(instance, request);
       } catch (error) {
@@ -1061,6 +1094,9 @@ export function createPlayback(context: ControllerContext) {
       // A selection keeps MusicKit's order, so the clicked index still names
       // the clicked song.
       const request = beginPlayRequest(instance, { selection: true });
+      if (session.cleanClear) {
+        if (!(await waitForCleanClear(session, request.current))) return;
+      }
       syncMusicKitQueue(instance);
       const snapshot = getState().playback;
       if (
@@ -1481,13 +1517,19 @@ export function createPlayback(context: ControllerContext) {
     },
 
     seek,
+
+    /** Stops reacting to state changes. */
+    dispose(): void {
+      for (const unsubscribe of subscriptions) unsubscribe();
+      subscriptions.length = 0;
+    },
   };
   let observedQueue = getState().playback.queue;
   let observedQueueIndex = getState().playback.queueIndex;
   let observedCurrentId = getState().playback.current?.id;
   let observedExplicitContent = getState().settings.explicitContent;
   let observedAutoplayPreference = getState().settings.autoplay;
-  subscribe(() => {
+  watch(() => {
     const { settings, playback: current } = getState();
     const policyChanged = settings.explicitContent !== observedExplicitContent;
     const autoplayChanged = settings.autoplay !== observedAutoplayPreference;
