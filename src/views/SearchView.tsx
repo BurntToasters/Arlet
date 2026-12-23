@@ -11,7 +11,13 @@ import { SearchTile } from "../components/SearchCards.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { OfflineState, useOffline } from "./CatalogPage.tsx";
 import { reportActionError } from "../components/action-errors.ts";
-import { parseRoute } from "../routing/router.ts";
+import { parseRoute, type Route } from "../routing/router.ts";
+import {
+  appleDestinationOf,
+  isAppleLinkText,
+  isAppleMusicLink,
+  mayBecomeAppleLink,
+} from "../musickit/apple-link.ts";
 import {
   SEARCH_GROUP_KINDS,
   type PagedSearchGroupKind,
@@ -26,7 +32,9 @@ import {
 import {
   SEARCH_DELAY_MS,
   SUGGESTION_DELAY_MS,
+  arrivedInOneStep,
   displayFor,
+  linkedRoute,
   overviewHref,
   type PopupOption,
 } from "./search-view-model.ts";
@@ -40,6 +48,10 @@ import { SearchSourceTabs } from "./search-view-tabs.tsx";
 
 export { trackContextData } from "./search-view-model.ts";
 export { TrackRow } from "./search-view-rows.tsx";
+
+const CANNOT_OPEN_LINK =
+  "Arlet can't open this link. Try a link to a song, album, artist, playlist, or station.";
+const SONG_NOT_FOUND = "Arlet couldn't find the album for this song link.";
 
 export function SearchView(): JSX.Element {
   const state = useAppSlices("auth", "initialization", "navigation", "search");
@@ -62,6 +74,14 @@ export function SearchView(): JSX.Element {
   // Back, Forward or a link, and replaces the typed text.
   const ownQuery = useRef(routeQuery);
   const routeSeen = useRef(false);
+  // The last search that was not on its way to being a link. It is what Back
+  // returns to after a link has opened.
+  const earlier = useRef(
+    isAppleLinkText(routeQuery) ? getState().search.query : routeQuery,
+  );
+  // Counts link openings, so a lookup that was overtaken does nothing.
+  const linkRequest = useRef(0);
+  const [openingLink, setOpeningLink] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -83,6 +103,7 @@ export function SearchView(): JSX.Element {
     (groups.activities?.length ?? 0);
   const groupError = groups.status === "error";
   const trimmedTerm = term.trim();
+  const linkText = isAppleLinkText(trimmedTerm);
   const suggesting = source === "catalog" && canPlay;
   const groupsContext: SearchGroupsContext = {
     groups,
@@ -91,8 +112,23 @@ export function SearchView(): JSX.Element {
     controller,
   };
 
+  const remember = useCallback((value: string): void => {
+    if (!mayBecomeAppleLink(value)) earlier.current = value;
+  }, []);
+
+  const cancelLink = useCallback((): void => {
+    linkRequest.current += 1;
+    setOpeningLink(false);
+  }, []);
+
   const runSearch = (value: string): void => {
     const trimmed = value.trim();
+    if (isAppleMusicLink(trimmed)) {
+      openLink(trimmed);
+      return;
+    }
+    cancelLink();
+    remember(trimmed);
     lastSearched.current = trimmed;
     setTerm(trimmed);
     setPopupOpen(false);
@@ -131,6 +167,67 @@ export function SearchView(): JSX.Element {
       router.navigate({ kind: "search", query: value }, true);
     },
     [router],
+  );
+
+  /** Opens what an Apple Music link names. The link is never searched. */
+  const openLink = useCallback(
+    (text: string): void => {
+      cancelLink();
+      window.clearTimeout(debounceTimer.current);
+      window.clearTimeout(suggestTimer.current);
+      setPopupOpen(false);
+      setActiveIndex(-1);
+      void controller.suggestSearch("");
+      const destination = appleDestinationOf(text);
+      if (!destination) {
+        reportActionError(CANNOT_OPEN_LINK);
+        return;
+      }
+      // The earlier search goes back under the page the link opens.
+      const open = (route: Route): void => {
+        showInRoute(earlier.current);
+        router.navigate(route);
+      };
+      if (destination.kind === "route") {
+        open(destination.route);
+        return;
+      }
+      if (destination.kind === "station") {
+        // A station has no page, so the box goes back to the earlier search.
+        const previous = earlier.current;
+        lastSearched.current = previous;
+        setTerm(previous);
+        // A term set back within one paste is not rendered again.
+        if (inputRef.current) inputRef.current.value = previous;
+        showInRoute(previous);
+        if (getState().search.query !== previous) {
+          void controller.search(previous);
+        }
+        void Promise.resolve(controller.playStation(destination.station)).catch(
+          reportActionError,
+        );
+        return;
+      }
+      const request = linkRequest.current;
+      const entry = router.getEntry();
+      setOpeningLink(true);
+      void linkedRoute(controller, destination)
+        .catch(() => undefined)
+        .then((route) => {
+          // The text changed, Search was left, or another link was opened.
+          if (request !== linkRequest.current) return;
+          setOpeningLink(false);
+          // Something else was opened within Search.
+          if (router.getEntry() !== entry) return;
+          if (route) open(route);
+          else {
+            reportActionError(
+              destination.kind === "song" ? SONG_NOT_FOUND : CANNOT_OPEN_LINK,
+            );
+          }
+        });
+    },
+    [cancelLink, controller, router, showInRoute],
   );
 
   const playItem = (item: SearchItem): (() => void) | undefined => {
@@ -230,6 +327,7 @@ export function SearchView(): JSX.Element {
     });
   } else if (
     suggesting &&
+    !linkText &&
     (state.search.suggestions.status === "success" ||
       state.search.suggestions.status === "loading")
   ) {
@@ -275,30 +373,42 @@ export function SearchView(): JSX.Element {
     if (external) {
       // A pending search of the old text would overwrite this entry.
       window.clearTimeout(debounceTimer.current);
+      cancelLink();
       ownQuery.current = routeQuery;
       setTerm(routeQuery);
       setPopupOpen(false);
       setActiveIndex(-1);
     }
     if (!routeQuery) return;
+    // The sidebar field or a typed address can put a link in the route.
+    if (isAppleMusicLink(routeQuery)) {
+      showInRoute(earlier.current);
+      openLink(routeQuery);
+      return;
+    }
+    remember(routeQuery);
     lastSearched.current = routeQuery;
     // Results the store still holds are shown without asking again.
     const held = getState().search;
     if (held.query !== routeQuery || held.status === "error") {
       void controller.search(routeQuery);
     }
-  }, [routeQuery, controller]);
+  }, [routeQuery, controller, cancelLink, openLink, remember, showInRoute]);
 
   useEffect(() => {
     const value = term.trim();
     if (!value) {
       lastSearched.current = "";
+      remember("");
       showInRoute("");
       return undefined;
     }
-    if (value === lastSearched.current) return undefined;
+    if (value === lastSearched.current || isAppleLinkText(value)) {
+      return undefined;
+    }
     debounceTimer.current = window.setTimeout(() => {
       lastSearched.current = value;
+      remember(value);
       void controller.search(value);
       showInRoute(value);
     }, SEARCH_DELAY_MS);
@@ -307,7 +417,7 @@ export function SearchView(): JSX.Element {
         window.clearTimeout(debounceTimer.current);
       }
     };
-  }, [term, controller, showInRoute]);
+  }, [term, controller, remember, showInRoute]);
 
   useEffect(() => {
     if (
@@ -331,6 +441,8 @@ export function SearchView(): JSX.Element {
 
   useEffect(
     () => () => {
+      // A lookup still running must not navigate once Search is gone.
+      linkRequest.current += 1;
       if (suggestTimer.current !== undefined) {
         window.clearTimeout(suggestTimer.current);
       }
@@ -338,13 +450,21 @@ export function SearchView(): JSX.Element {
     [],
   );
 
-  const onTermInput = (value: string): void => {
+  const onTermInput = (value: string, atOnce: boolean): void => {
+    cancelLink();
     setTerm(value);
     setActiveIndex(-1);
-    setPopupOpen(true);
     if (suggestTimer.current !== undefined) {
       window.clearTimeout(suggestTimer.current);
     }
+    if (isAppleLinkText(value)) {
+      setPopupOpen(false);
+      void controller.suggestSearch("");
+      // A link typed by hand waits for Enter.
+      if (atOnce && isAppleMusicLink(value)) openLink(value.trim());
+      return;
+    }
+    setPopupOpen(true);
     suggestTimer.current = window.setTimeout(() => {
       void controller.suggestSearch(value.trim());
     }, SUGGESTION_DELAY_MS);
@@ -476,8 +596,10 @@ export function SearchView(): JSX.Element {
           aria-activedescendant={activeOption?.id}
           type="search"
           value={term}
-          placeholder="Artists, albums, songs, and more"
-          onInput={(event) => onTermInput(event.currentTarget.value)}
+          placeholder="Artists, albums, songs, or a link"
+          onInput={(event) =>
+            onTermInput(event.currentTarget.value, arrivedInOneStep(event))
+          }
           onFocus={() => setPopupOpen(true)}
           onKeyDown={onSearchKeyDown}
         />
@@ -487,6 +609,7 @@ export function SearchView(): JSX.Element {
             type="button"
             aria-label="Clear search"
             onClick={() => {
+              cancelLink();
               lastSearched.current = "";
               setTerm("");
               setActiveIndex(-1);
@@ -561,7 +684,11 @@ export function SearchView(): JSX.Element {
             tabIndex={0}
             aria-labelledby={`search-source-tab-${source}`}
           >
-            {groupError && total === 0 ? (
+            {openingLink ? (
+              <div className="search-feedback" role="status">
+                <LoaderCircle className="spin" size={22} /> Opening link…
+              </div>
+            ) : groupError && total === 0 ? (
               <EmptyState
                 icon={AlertCircle}
                 title="Search could not be completed"
@@ -575,7 +702,9 @@ export function SearchView(): JSX.Element {
                     onClick={() => {
                       // The button goes away, so focus moves to the heading.
                       headingRef.current?.focus({ preventScroll: true });
-                      void controller.search(term);
+                      void controller.search(
+                        linkText ? state.search.query : term,
+                      );
                     }}
                   >
                     Try again

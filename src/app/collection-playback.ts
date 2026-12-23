@@ -4,7 +4,13 @@ import { readPlaybackModes } from "../musickit/player.ts";
 import { resolveCleanTracks } from "../musickit/catalog.ts";
 import { LIBRARY_PAGE_LIMIT } from "../musickit/library.ts";
 import type { LibraryLoader } from "./library-loader.ts";
-import { FIRST_BATCH_LENGTH, nearestTrackIndex } from "./queue-window.ts";
+import {
+  FIRST_BATCH_LENGTH,
+  nearestTrackIndex,
+  randomIndex,
+  shuffledCopy,
+  type PlayOptions,
+} from "./queue-window.ts";
 import { stationShuffle } from "./queue-setup.ts";
 
 /** Consecutive all-unverified lookup-failure pages before Clean paging stops. */
@@ -19,10 +25,14 @@ export interface CollectionPlaybackDeps {
     tracks: readonly Track[],
     startIndex?: number,
     timing?: PlayTiming,
+    options?: PlayOptions,
   ): Promise<number | undefined>;
   setShuffleMode(mode: "off" | "songs"): Promise<void>;
-  /** Identifies the queue a Play just set, for `appendContinuation`. */
-  continuationToken(): number;
+  /**
+   * Whether that queue still takes later pages, answered once no Play is being
+   * set up: one that fails brings the queue back.
+   */
+  isCurrentList(token: number): Promise<boolean>;
   /** Adds later-loaded songs to that queue's continuation, if still current. */
   appendContinuation(token: number, tracks: readonly Track[]): void;
   log(message: string): void;
@@ -48,31 +58,6 @@ export interface CollectionPlayOptions {
    * starts from it instead of fetching the pages again.
    */
   shown?: readonly Track[];
-}
-
-/** Uniform random index in [0, length) from the platform CSPRNG. */
-export function randomIndex(length: number): number {
-  // Values past the last whole multiple of `length` are redrawn, so the
-  // modulo below has no bias toward low indexes.
-  const limit = 2 ** 32 - (2 ** 32 % length);
-  const values = new Uint32Array(1);
-  let value = 0;
-  do {
-    crypto.getRandomValues(values);
-    value = values[0] ?? 0;
-  } while (value >= limit);
-  return value % length;
-}
-
-/** Fisher-Yates over a copy, used when the provider cannot shuffle. */
-export function shuffled(tracks: readonly Track[]): Track[] {
-  const result = [...tracks];
-  for (let i = result.length - 1; i > 0; i -= 1) {
-    const j = randomIndex(i + 1);
-    // Both indexes are in range, so the reads cannot be undefined.
-    [result[i], result[j]] = [result[j] as Track, result[i] as Track];
-  }
-  return result;
 }
 
 /** Reads a playlist or album one page at a time, refusing a repeated cursor. */
@@ -180,7 +165,7 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
         index: tracks.length ? randomIndex(tracks.length) : 0,
       };
     }
-    return { queue: shuffled(tracks), index: 0 };
+    return { queue: shuffledCopy(tracks), index: 0 };
   };
 
   /** Plays already-loaded tracks in shuffled order. */
@@ -208,7 +193,7 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
       while (!pager.done) {
         const items = await pager.next();
         if (
-          deps.continuationToken() !== token ||
+          !(await deps.isCurrentList(token)) ||
           instance !== deps.getMusic()
         ) {
           return;
@@ -344,10 +329,13 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
       }
       // The token comes from this Play: a newer Play that started meanwhile
       // must not receive this collection's later pages.
-      const token = await deps.playTracks(queue, index, timing);
-      if (token !== undefined && pager && !pager.done) {
-        void loadRest(pager, token, instance);
-      }
+      const loadLater = (token: number): void => {
+        if (pager && !pager.done) void loadRest(pager, token, instance);
+      };
+      const token = await deps.playTracks(queue, index, timing, {
+        onListKept: loadLater,
+      });
+      if (token !== undefined) loadLater(token);
     } catch (error) {
       // A request the user already replaced must not surface its failure.
       if (mine !== generation) return;

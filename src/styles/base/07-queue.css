@@ -71,6 +71,8 @@
   min-height: 0;
   flex: 1;
   overflow-y: auto;
+  /* The drawer keeps its place itself when History grows. */
+  overflow-anchor: none;
 }
 .queue-list {
   padding: 7px;
@@ -131,7 +133,8 @@
   color: var(--text-faint);
   opacity: 0.55;
 }
-.queue-row {
+.queue-row,
+.queue-history-row {
   display: grid;
   width: 100%;
   min-height: 57px;
@@ -146,7 +149,8 @@
   font: inherit;
   text-align: left;
 }
-.queue-row-shell {
+.queue-row-shell,
+.queue-history-shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: stretch;
@@ -155,7 +159,8 @@
 .queue-row-shell.is-active {
   background: var(--surface-active);
 }
-.queue-row:hover {
+.queue-row:hover,
+.queue-history-row:hover {
   background: var(--surface-hover);
 }
 /* The active shell carries the single highlight, so the row stays clear. */
@@ -176,7 +181,8 @@
   color: var(--accent-text);
   font-size: 15px;
 }
-.queue-row .artwork-sm {
+.queue-row .artwork-sm,
+.queue-history-row .artwork-sm {
   width: 34px;
   height: 34px;
 }
@@ -194,7 +200,8 @@
   font-weight: 700;
 }
 
-.queue-row-more {
+.queue-row-more,
+.queue-history-more {
   align-self: center;
   margin-right: 4px;
 }
@@ -261,4 +268,52 @@
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+/* Songs from earlier queues, above the current one. */
+.queue-history {
+  padding: 6px 7px;
+  border-bottom: 1px solid var(--border);
+}
+.queue-history h3 {
+  display: flex;
+  min-height: 32px;
+  align-items: center;
+  margin: 0;
+  padding: 0 0 0 9px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 620;
+}
+.queue-history-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* Matches .queue-row-more, including its states in forced colours. */
+.queue-history-more {
+  display: inline-flex;
+  width: 30px;
+  height: 30px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+}
+.queue-history-more:hover:not(:disabled),
+.queue-history-more:focus-visible:not(:disabled) {
+  background: var(--surface-active);
+  color: var(--accent-text);
+}
+@media (forced-colors: active) {
+  .queue-history-more {
+    color: ButtonText;
+  }
+  .queue-history-more:hover:not(:disabled),
+  .queue-history-more:focus-visible:not(:disabled) {
+    background: Highlight;
+    color: HighlightText;
+  }
 }

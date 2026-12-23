@@ -35,6 +35,7 @@ import { exitMiniPlayer, toggleMiniPlayer } from "./mini-player.ts";
 import { openSearch } from "./open-search.ts";
 import { UpdateReadyModal } from "../components/UpdateReadyModal.tsx";
 import { UpdateRequiredDialog } from "../components/UpdateRequiredDialog.tsx";
+import { QueueChoiceDialog } from "../components/QueueChoiceDialog.tsx";
 import { ContextMenu } from "../components/ContextMenu.tsx";
 import { PlaylistDialogs } from "../components/PlaylistDialogs.tsx";
 import { ShortcutOverlay } from "../components/ShortcutOverlay.tsx";
@@ -425,6 +426,7 @@ function UpdateModals(): JSX.Element | null {
   if (state.ui.miniPlayer) return null;
   return (
     <>
+      <QueueChoiceDialog />
       <UpdateReadyModal />
       <UpdateRequiredDialog />
     </>

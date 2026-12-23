@@ -43,6 +43,7 @@ import {
   safeErrorMessage,
   type ControllerContext,
 } from "./controller-support.ts";
+import { STALE_AFTER_MS } from "./library-loader-helpers.ts";
 
 export interface DiscoveryDependencies {
   searchCatalogSongs?: typeof searchCatalogSongs;
@@ -202,6 +203,11 @@ function appendShelfPage(
   }
 }
 
+/** Loaded long enough ago that the next visit reads it again. */
+function isStale(loadedAt: number | undefined): boolean {
+  return Date.now() - (loadedAt ?? 0) >= STALE_AFTER_MS;
+}
+
 /** Browse charts, radio shelves, and catalog/library search. */
 export function createDiscovery(
   context: ControllerContext,
@@ -243,7 +249,13 @@ export function createDiscovery(
     // "" is the All genres choice, so only an absent option keeps the genre.
     const genreId = options.genreId ?? current.genreId;
     const genreChanged = genreId !== current.genreId;
-    if (!options.refresh && !genreChanged && current.status === "success") {
+    // An old Browse is read again under the shelves already shown.
+    if (
+      !options.refresh &&
+      !genreChanged &&
+      current.status === "success" &&
+      !isStale(current.lastUpdatedAt)
+    ) {
       return;
     }
     const requestId = ++browseRequestId;
@@ -313,14 +325,17 @@ export function createDiscovery(
     options: { refresh?: boolean } = {},
   ): Promise<void> => {
     const current = getState().radio;
-    if (!options.refresh && current.status === "success") return;
+    const loaded = current.status === "success";
+    if (!options.refresh && loaded && !isStale(current.lastUpdatedAt)) return;
+    // Reopening an old Radio refreshes it under the shelves already shown.
+    const quiet = !options.refresh && loaded;
     const requestId = ++radioRequestId;
     const hadData =
       current.personal.items.length > 0 ||
       current.live.items.length > 0 ||
       current.recent.items.length > 0;
     setRadioState({
-      status: hadData ? "refreshing" : "loading",
+      status: hadData || quiet ? "refreshing" : "loading",
       personal: { ...current.personal, status: "loading", error: undefined },
       live: { ...current.live, status: "loading", error: undefined },
       recent: { ...current.recent, status: "loading", error: undefined },
@@ -375,7 +390,9 @@ export function createDiscovery(
     setRadioState({
       ...next,
       genres: genres ?? current.genres,
-      status: successCount > 0 ? "success" : "error",
+      // With no saved stations, a failed quiet reload keeps the page rather
+      // than replacing it with the error page.
+      status: successCount > 0 || (quiet && !hadData) ? "success" : "error",
       error: errors.length ? errors.join("; ") : undefined,
       lastUpdatedAt: successCount > 0 ? now() : current.lastUpdatedAt,
     });
@@ -383,14 +400,18 @@ export function createDiscovery(
       throw new Error(errors.join("; ") || "Radio unavailable.");
     // A refresh also refreshes the station genre that is open.
     const openGenre = getState().radio.genreId;
-    if (openGenre) void loadRadioGenre(openGenre);
+    if (openGenre) void loadRadioGenre(openGenre, quiet);
   };
 
   /**
    * Stations of one station genre for the open Radio shelf. An empty id closes
-   * it. Failures show inside the shelf, so this does not throw.
+   * it. Failures show inside the shelf, so this does not throw. `keep` leaves
+   * the stations shown in place while they are read again, and if that fails.
    */
-  const loadRadioGenre = async (genreId: string): Promise<void> => {
+  const loadRadioGenre = async (
+    genreId: string,
+    keep = false,
+  ): Promise<void> => {
     const requestId = ++radioGenreRequestId;
     const id = genreId.trim();
     if (!id) {
@@ -400,9 +421,11 @@ export function createDiscovery(
       });
       return;
     }
+    const shown = getState().radio;
+    const kept = keep && shown.genreId === id ? shown.genreStations.items : [];
     setRadioState({
       genreId: id,
-      genreStations: { status: "loading", items: [] },
+      genreStations: { status: "loading", items: kept },
     });
     try {
       const items = await loadStationGenreStations(requireMusic(), id);
@@ -412,7 +435,7 @@ export function createDiscovery(
       if (requestId !== radioGenreRequestId) return;
       const message = safeErrorMessage(error);
       setRadioState({
-        genreStations: { status: "error", items: [], error: message },
+        genreStations: { status: "error", items: kept, error: message },
       });
       log(`Radio genre load failed: ${message}`);
     }

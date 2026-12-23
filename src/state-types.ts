@@ -325,6 +325,16 @@ export interface UiState {
   miniPlayer?: boolean;
   /** Collection whose pages load before playback starts. */
   pendingCollection?: PendingCollectionPlay;
+  /** Open question about the songs a Play would drop. */
+  queueQuestion?: QueueQuestion;
+}
+
+export interface QueueQuestion {
+  /** New for each question, so a replaced dialog mounts again. */
+  id: number;
+  kind: "play" | "station";
+  /** Added songs that have not played yet. */
+  count: number;
 }
 
 export interface WindowEffectState {
@@ -376,6 +386,8 @@ export interface AppState {
   diagnostics?: DiagnosticsState;
   /** Ratings keyed by `ratingKey(type, id)`. */
   ratings?: Record<string, RatingValue>;
+  /** Songs heard in earlier queues, oldest first. */
+  playHistory?: readonly Track[];
 }
 
 export interface RuntimeAppState extends AppState {
@@ -401,4 +413,5 @@ export interface RuntimeAppState extends AppState {
   songInfo: SongInfoState;
   account: AccountSummary;
   ratings: Record<string, RatingValue>;
+  playHistory: readonly Track[];
 }

@@ -357,6 +357,12 @@
           "markdownDescription": "Enables the save_pins command without any pre-configured scope."
         },
         {
+          "description": "Enables the save_playback_position command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-playback-position",
+          "markdownDescription": "Enables the save_playback_position command without any pre-configured scope."
+        },
+        {
           "description": "Enables the save_playback_session command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-playback-session",
@@ -589,6 +595,12 @@
           "type": "string",
           "const": "deny-save-pins",
           "markdownDescription": "Denies the save_pins command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_playback_position command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-playback-position",
+          "markdownDescription": "Denies the save_playback_position command without any pre-configured scope."
         },
         {
           "description": "Denies the save_playback_session command without any pre-configured scope.",

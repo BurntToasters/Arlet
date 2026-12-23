@@ -79,10 +79,11 @@ export function createQueueInsert(
   deps: {
     playTracks: (tracks: readonly Track[]) => Promise<unknown>;
     playLast: (tracks: readonly Track[]) => boolean;
+    waitLast: (tracks: readonly Track[], inserted: readonly Track[]) => void;
   },
 ) {
   const { requireMusic, log } = context;
-  const { playTracks, playLast } = deps;
+  const { playTracks, playLast, waitLast } = deps;
 
   /**
    * Play Next / Play Later. The local snapshot is captured before crossing
@@ -90,12 +91,26 @@ export function createQueueInsert(
    * call is awaiting, so a post-await read would lose the insertion index
    * when MusicKit does not expose its queue yet. Resolves to the songs
    * actually inserted; `quiet` logs skipped songs instead of showing a toast.
+   * `superseded` is called when a newer Play or queue setup ends the insert,
+   * with the songs MusicKit had already taken. `added` gets every song that is
+   * now in the queue or waiting for it. `duringSetup` is the Play's own
+   * insert, which must not wait for that Play to finish.
    */
   const insertTracks = async (
     method: QueueInsertMethod,
     tracks: readonly Track[] | readonly string[],
-    options: { quiet?: boolean; isCurrent?: () => boolean } = {},
+    options: {
+      quiet?: boolean;
+      isCurrent?: () => boolean;
+      superseded?: (taken: readonly Track[]) => void;
+      added?: (songs: readonly Track[]) => void;
+      duringSetup?: boolean;
+    } = {},
   ): Promise<Track[]> => {
+    const superseded = (taken: readonly Track[] = []): Track[] => {
+      options.superseded?.(taken);
+      return [];
+    };
     const playIntent = context.session.playIntent;
     // Refills belong to the queue generation they extend. Manual insertions
     // belong to the play intent that was current when the user started them.
@@ -103,27 +118,20 @@ export function createQueueInsert(
       options.isCurrent ?? (() => context.session.playIntent === playIntent);
     const ids = trackIds(tracks);
     if (ids.length === 0) throw new Error("At least one song is required.");
-    if (!isCurrent()) return [];
+    if (!isCurrent()) return superseded();
     // A station's MusicKit queue refuses inserts, so none is sent. Background
     // refills stop quietly; a user's request gets the toast.
     if (context.session.station !== undefined) {
       if (!options.quiet) reportActionError(new Error(STATION_INSERT_MESSAGE));
       return [];
     }
-    const allTracks = materializeTracks(tracks);
-    // Same request limit as playTracks; the first songs are kept in order.
-    let requestedTracks = allTracks.slice(0, MAX_QUEUE_LENGTH);
-    if (requestedTracks.length < allTracks.length) {
-      log(
-        `Added the first ${requestedTracks.length} of ${allTracks.length} songs to stay within Apple's request limits.`,
-      );
-    }
+    let requestedTracks = materializeTracks(tracks);
     if (getState().settings.explicitContent === "clean") {
       const clean = await resolveCleanTracks(
         context.getMusic(),
         requestedTracks,
       );
-      if (!isCurrent()) return [];
+      if (!isCurrent()) return superseded();
       requestedTracks = clean.tracks;
       if (clean.lookupFailures > 0) {
         log(
@@ -141,9 +149,9 @@ export function createQueueInsert(
     // A Play may still be replacing the provider queue. Wait for that setup so
     // the snapshot below is the queue the user will actually hear. The settled
     // generation then gates every write: a newer setup aborts this insert.
-    while (context.session.queueSetup) {
+    while (context.session.queueSetup && !options.duringSetup) {
       await context.session.queueSetup;
-      if (!isCurrent()) return [];
+      if (!isCurrent()) return superseded();
     }
     const setupGeneration = context.session.queueSetupGeneration;
     const setupCurrent = (): boolean =>
@@ -152,7 +160,10 @@ export function createQueueInsert(
     const currentQueue = getState().playback.queue;
     const currentIndex = getState().playback.queueIndex;
     if (currentQueue.length === 0) {
+      // The Play's own insert must not start another Play.
+      if (options.duringSetup) return [];
       await playTracks(requestedTracks);
+      options.added?.(requestedTracks);
       return requestedTracks;
     }
     const beforeQueue = [...currentQueue];
@@ -172,7 +183,18 @@ export function createQueueInsert(
       typeof tracks[0] !== "string" &&
       playLast(requestedTracks)
     ) {
+      options.added?.(requestedTracks);
       return requestedTracks;
+    }
+    // One insert into MusicKit's queue is limited; a parked queue is not in it.
+    // Play Later songs past the limit wait in the rest instead.
+    const total = requestedTracks.length;
+    const over = restoring ? [] : requestedTracks.slice(MAX_QUEUE_LENGTH);
+    if (over.length > 0) {
+      requestedTracks = requestedTracks.slice(0, MAX_QUEUE_LENGTH);
+      log(
+        `Adding ${requestedTracks.length} of ${total} songs to stay within Apple's request limits.`,
+      );
     }
     const instance = restoring
       ? undefined
@@ -244,7 +266,7 @@ export function createQueueInsert(
         current,
       );
     } catch (error) {
-      if (!current()) return [];
+      if (!current()) return superseded();
       // The station state can be stale: MusicKit may be on a station this
       // module has not recorded. Its refusal gets the same message.
       if (musicKitReasonOf(error) === "UNSUPPORTED_ERROR") {
@@ -254,9 +276,9 @@ export function createQueueInsert(
       }
       throw error;
     }
-    if (!current()) return [];
     const { entries, skipped } = resolved;
     const normalizedTracks = entries.map((entry) => entry.track);
+    if (!current()) return superseded(instance ? normalizedTracks : []);
     if (
       getState().settings.explicitContent === "clean" &&
       normalizedTracks.some((track) => track.explicit !== false)
@@ -301,6 +323,7 @@ export function createQueueInsert(
     }
     if (!instance) {
       setQueue(expectedQueue, expectedIndex);
+      options.added?.(kept);
       return kept;
     }
     // A replaced queue or a moved selection happened during the await. It is
@@ -309,23 +332,31 @@ export function createQueueInsert(
     // new queue must not be replaced by this insert's snapshot either.
     const latest = getState().playback;
     if (
-      !current() ||
-      !sameTrackIds(latest.queue, beforeQueue) ||
-      latest.queueIndex !== currentIndex
+      current() &&
+      sameTrackIds(latest.queue, beforeQueue) &&
+      latest.queueIndex === currentIndex
     ) {
-      return kept;
+      const synced = syncMusicKitQueue(
+        instance as unknown as MusicKit.MusicKitInstance,
+      );
+      // MusicKit can acknowledge the operation before publishing its updated
+      // queue. Keep the provider snapshot when it contains the requested
+      // mutation; otherwise use the captured local snapshot deterministically
+      // until queueItemsDidChange reports the authoritative queue.
+      if (!synced || !sameTrackIds(getState().playback.queue, expectedQueue)) {
+        setQueueSnapshot(expectedQueue, expectedIndex);
+      }
     }
-    const synced = syncMusicKitQueue(
-      instance as unknown as MusicKit.MusicKitInstance,
-    );
-    // MusicKit can acknowledge the operation before publishing its updated
-    // queue. Keep the provider snapshot when it contains the requested
-    // mutation; otherwise use the captured local snapshot deterministically
-    // until queueItemsDidChange reports the authoritative queue.
-    if (synced && sameTrackIds(getState().playback.queue, expectedQueue)) {
-      return kept;
+    options.added?.(method === "playLater" ? [...kept, ...over] : kept);
+    if (over.length > 0) {
+      if (method === "playLater") {
+        waitLast(over, kept);
+      } else if (!options.quiet && kept.length > 0) {
+        reportNotice(
+          `Added the first ${MAX_QUEUE_LENGTH.toLocaleString()} of ${total.toLocaleString()} songs.`,
+        );
+      }
     }
-    setQueueSnapshot(expectedQueue, expectedIndex);
     return kept;
   };
 

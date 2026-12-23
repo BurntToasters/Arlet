@@ -80,7 +80,15 @@ import {
   restoreBeforePlay,
 } from "./playback-play.ts";
 import { createQueueInsert } from "./playback-insert.ts";
+import { createPlayHistory } from "./play-history.ts";
 import { createQueueContinuation } from "./queue-continuation.ts";
+import {
+  forgetAdded,
+  pruneAdded,
+  rememberAdded,
+  waitingSongs,
+  watchAddedSongs,
+} from "./queue-memory.ts";
 import {
   beginQueueSetup,
   stationShuffle,
@@ -135,6 +143,12 @@ export interface PlaybackSession {
   repeatPass: { from: number; anchor: Track; count: number } | undefined;
   // The station the latest play started, so a handoff can restart it.
   station: Station | undefined;
+  // Songs added with Play next or Play later that have not played yet.
+  handAdded: Track[];
+  // Added songs a Play answered with Keep is still putting back.
+  keptPending: Track[];
+  // Whether the next Play that replaces the queue takes them along.
+  keepWaiting: boolean;
   // The whole ordered list the latest Play started. It holds only while the
   // queue still has it as the user heard it: an edit clears `collectionIntact`.
   // `occurrences` gives each queue position's collection index (-1 if none).
@@ -189,6 +203,9 @@ export function createPlayback(context: ControllerContext) {
     repeatCycle: undefined,
     repeatPass: undefined,
     station: undefined,
+    handAdded: [],
+    keptPending: [],
+    keepWaiting: false,
     collection: [],
     collectionIntact: false,
     occurrences: [],
@@ -200,6 +217,9 @@ export function createPlayback(context: ControllerContext) {
   const watch = (listener: () => void): void => {
     subscriptions.push(subscribe(listener));
   };
+  subscriptions.push(watchAddedSongs(session));
+  const history = createPlayHistory(session);
+  subscriptions.push(history.dispose);
   // Whether the capabilities last written hid shuffle and repeat for a station.
   let stationModesWritten = false;
 
@@ -430,11 +450,77 @@ export function createPlayback(context: ControllerContext) {
   });
   const { clearContinuation, maybeRefillQueue, appendContinuation, setRest } =
     continuation;
+  /**
+   * A new queue or station took over: the old one's songs join History, and
+   * the songs added to it are put back after the first song, or forgotten.
+   */
+  const listReplaced = async (
+    before: BeforePlay,
+    station = false,
+  ): Promise<void> => {
+    history.replaced();
+    session.handAdded = [];
+    const songs = session.keepWaiting && !station ? before.waiting : [];
+    if (songs.length === 0) return;
+    // Holds the songs not yet put back, for a Play that starts meanwhile.
+    let pending = songs;
+    session.keptPending = pending;
+    // A newer Play takes those over.
+    const intent = session.playIntent;
+    const isCurrent = (): boolean => session.playIntent === intent;
+    try {
+      breakCollection();
+      // One insert is limited. Each lands after the current song, so the last
+      // part goes in first.
+      for (
+        let end = songs.length;
+        end > 0 && isCurrent();
+        end -= MAX_QUEUE_LENGTH
+      ) {
+        const start = Math.max(0, end - MAX_QUEUE_LENGTH);
+        const settle = (): void => {
+          if (session.keptPending !== pending) return;
+          pending = songs.slice(0, start);
+          session.keptPending = pending;
+        };
+        await insertTracks("playNext", songs.slice(start, end), {
+          duringSetup: true,
+          isCurrent,
+          added: (kept) => {
+            settle();
+            rememberAdded(session, kept);
+          },
+        });
+        // A part Clean left nothing of is not waiting either.
+        if (isCurrent()) settle();
+      }
+    } catch (error) {
+      // The new choice keeps playing.
+      log(`Adding the queued songs again failed: ${errorMessage(error)}`);
+      reportActionError(new Error("Your queued songs couldn't be added."));
+    } finally {
+      if (session.keptPending === pending) session.keptPending = [];
+    }
+  };
+
   const { playTracks: startTracks } = createPlayTracks(
     shared,
     continuation,
     requests,
-    { syncModes: syncPlaybackModes },
+    {
+      syncModes: syncPlaybackModes,
+      listReplaced,
+      // The queue watch is held during setup, so a parked queue that started
+      // on another song forgets it here.
+      resumedAt: (before) => {
+        const { queue, queueIndex } = getState().playback;
+        const song = queue[queueIndex];
+        if (song && !isSameTrack(song, before.queue[before.queueIndex])) {
+          forgetAdded(session, song);
+        }
+      },
+      setupDone: history.record,
+    },
   );
   // This is the shared entry point for collection, restore, retry, and queue
   // navigation plays, so one gate covers every path into MusicKit setQueue.
@@ -443,6 +529,7 @@ export function createPlayback(context: ControllerContext) {
   const insert = createQueueInsert(shared, {
     playTracks,
     playLast: continuation.playLast,
+    waitLast: continuation.waitLast,
   });
   const { insertTracks } = insert;
 
@@ -1099,8 +1186,8 @@ export function createPlayback(context: ControllerContext) {
     maybeRefillQueue,
     clearContinuation,
     appendContinuation,
-    /** Identifies the current queue for `appendContinuation`. */
-    continuationToken: continuation.continuationToken,
+    /** Whether a queue still takes later pages (`appendContinuation`). */
+    isCurrentList: continuation.isCurrentList,
 
     /**
      * The whole queue as the user sees it: every song before the one a Play
@@ -1131,6 +1218,8 @@ export function createPlayback(context: ControllerContext) {
         stationShuffle.get(instance) ??
         readPlaybackModes(instance).shuffleMode === "songs";
       const before = rememberBeforePlay(session);
+      // Resuming a parked station replaces nothing.
+      const resumes = before.pendingRestore?.station?.id === station.id;
       const request = beginPlayRequest(instance);
       if (!request.shuffleReady) {
         const error = new Error(
@@ -1140,7 +1229,8 @@ export function createPlayback(context: ControllerContext) {
         throw error;
       }
       stationShuffle.set(instance, userShuffle);
-      clearContinuation();
+      const cleared = continuation.setAside();
+      before.cleared ??= cleared;
       breakCollection();
       session.station = station;
       clearPlaybackError();
@@ -1162,11 +1252,21 @@ export function createPlayback(context: ControllerContext) {
         );
         taken = true;
         await startAudio(instance, request);
-        if (request.current()) session.beforePlay = undefined;
+        if (request.current()) {
+          before.cleared?.discard();
+          session.beforePlay = undefined;
+          if (!resumes) await listReplaced(before, true);
+        }
       } catch (error) {
         // A superseded or signed-out station play reports nothing.
         if (!request.current()) return;
-        const status = restoreBeforePlay(session, instance, before, taken);
+        const { status, newListStays } = restoreBeforePlay(
+          session,
+          instance,
+          before,
+          taken,
+          clearContinuation,
+        );
         reportPlayFailure("Station play failed", error);
         session.beforePlay = undefined;
         syncPlaybackModes(instance);
@@ -1174,9 +1274,13 @@ export function createPlayback(context: ControllerContext) {
           setPlaybackStatus(status);
           maybeRefillQueue();
         }
+        if (newListStays && taken && !resumes) {
+          await listReplaced(before, true);
+        }
         throw error;
       } finally {
         releaseQueueSetup();
+        history.record();
       }
     },
 
@@ -1184,14 +1288,62 @@ export function createPlayback(context: ControllerContext) {
       tracks: readonly Track[] | readonly string[],
     ): Promise<void> => {
       breakCollection();
-      await insertTracks("playNext", tracks);
+      await insertTracks("playNext", tracks, {
+        added: (kept) => rememberAdded(session, kept),
+      });
     },
 
     playLaterTracks: async (
       tracks: readonly Track[] | readonly string[],
     ): Promise<void> => {
       breakCollection();
-      await insertTracks("playLater", tracks);
+      await insertTracks("playLater", tracks, {
+        added: (kept) => rememberAdded(session, kept),
+      });
+    },
+
+    /**
+     * A History row: the song goes in after the current one and plays, so the
+     * queue is kept. A station has no queue, so it plays alone there.
+     */
+    async playFromHistory(track: Track): Promise<void> {
+      if (pauseIfUpdateRequired()) return;
+      if (
+        session.station !== undefined ||
+        getState().playback.queue.length === 0
+      ) {
+        await playTracks([track]);
+        return;
+      }
+      const [added] = await insertTracks("playNext", [track]);
+      if (!added) return;
+      breakCollection();
+      const { queue, queueIndex } = getState().playback;
+      const index = queue.findIndex(
+        (item, at) => at > queueIndex && isSameTrack(item, added),
+      );
+      if (index >= 0) await playback.playQueueItem(index);
+    },
+
+    /** The added songs a new Play would drop. */
+    waitingSongs: (): readonly Track[] =>
+      session.queueSetup && session.beforePlay
+        ? session.beforePlay.waiting
+        : waitingSongs(session),
+
+    setKeepWaiting(keep: boolean): void {
+      session.keepWaiting = keep;
+    },
+
+    /** Call after a removal, a clear or a jump to a queue row. */
+    pruneAdded: (): void => pruneAdded(session),
+
+    /** Sign-out and account changes forget the added songs and History. */
+    forgetQueueMemory(): void {
+      session.handAdded = [];
+      session.keptPending = [];
+      session.keepWaiting = false;
+      history.reset();
     },
 
     async playQueueItem(row: number): Promise<void> {

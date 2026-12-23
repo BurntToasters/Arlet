@@ -3,6 +3,7 @@ import type { Station, Track } from "../domain/music.ts";
 import {
   deletePlaybackSessionPayload,
   loadPlaybackSessionPayload,
+  savePlaybackPositionPayload,
   savePlaybackSessionPayload,
   type InvokeFunction,
 } from "../platform/playback-session.ts";
@@ -23,11 +24,13 @@ import {
 import { safeErrorMessage } from "./controller-support.ts";
 import type { PlayOptions } from "./queue-window.ts";
 
-export const MAX_SESSION_ITEMS = 500;
-/** Must match MAX_SESSION_BYTES in src-tauri/src/playback_session.rs. */
-export const MAX_SESSION_BYTES = 256 * 1024;
+/** Both limits must match src-tauri/src/playback_session.rs. */
+export const MAX_SESSION_ITEMS = 5_000;
+export const MAX_SESSION_BYTES = 4 * 1024 * 1024;
 export const SESSION_SAVE_DEBOUNCE_MS = 2_000;
 export const SESSION_SAVE_INTERVAL_MS = 30_000;
+/** A cut window moves on when fewer saved songs than this remain ahead. */
+const SESSION_WINDOW_MARGIN = 500;
 
 const utf8Encoder = new TextEncoder();
 
@@ -150,13 +153,16 @@ export function parsePlaybackSession(
   };
 }
 
-/** Writes a bounded UTF-8 snapshot window that always contains the current track. */
+/**
+ * Writes a bounded UTF-8 snapshot window that always contains the current
+ * track. `start` and `count` locate the window in `snapshot.tracks`.
+ */
 export function serializePlaybackSession(snapshot: {
   tracks: readonly Track[];
   index: number;
   positionSeconds: number;
   savedAt: number;
-}): string {
+}): { json: string; start: number; count: number } {
   const currentIndex = snapshot.tracks.length
     ? Math.max(
         0,
@@ -272,7 +278,39 @@ export function serializePlaybackSession(snapshot: {
   if (utf8Encoder.encode(json).byteLength > MAX_SESSION_BYTES) {
     throw new RangeError("Playback session exceeds the serialized size limit.");
   }
-  return json;
+  return { json, start: windowStart + start, count: end - start };
+}
+
+/** The song list last written, which position saves refer to. */
+interface SavedList {
+  /** Every song of the queue it was cut from, in order. */
+  ids: readonly string[];
+  start: number;
+  count: number;
+  /** Saved songs after the current one at the time of writing. */
+  ahead: number;
+  savedAt: number;
+}
+
+function needsListWrite(
+  saved: SavedList,
+  ids: readonly string[],
+  index: number,
+): boolean {
+  if (
+    ids.length !== saved.ids.length ||
+    ids.some((id, position) => id !== saved.ids[position])
+  ) {
+    return true;
+  }
+  const end = saved.start + saved.count;
+  if (index < saved.start || index >= end) return true;
+  // `saved.ahead` stops a window that byte limits keep short from being
+  // rewritten when nothing moved.
+  return (
+    end < ids.length &&
+    end - 1 - index < Math.min(SESSION_WINDOW_MARGIN, saved.ahead)
+  );
 }
 
 export interface PlaybackSessionDependencies {
@@ -373,6 +411,11 @@ export function createPlaybackSession(
   let chain: Promise<void> = Promise.resolve();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let lastSaveAt = Number.NEGATIVE_INFINITY;
+  // Unset until this run has written the list, and again once the file is
+  // deleted or a write fails; the next save then writes the whole list.
+  let savedList: SavedList | undefined;
+  // `savedAt` names a list, so it only ever increases, even if the clock moved.
+  let listStamp = 0;
   let resuming: Promise<boolean> | undefined;
   let observed = {
     queue: getState().playback.queue,
@@ -411,32 +454,64 @@ export function createPlaybackSession(
     // A resume's provisional batch must not overwrite the parked queue.
     if (restoreSaveHolds > 0 || !canSave()) return;
     const { playback } = getState();
-    const savedAt = now();
+    const time = now();
     const full = dependencies.fullQueue?.() ?? {
       tracks: playback.queue,
       index: playback.queueIndex,
     };
-    let json: string;
-    try {
-      json = serializePlaybackSession({
-        tracks: full.tracks,
-        index: full.index,
-        positionSeconds: playback.positionSeconds,
-        savedAt,
+    const { positionSeconds } = playback;
+    const ids = full.tracks.map((track) => track.id);
+    const index = Math.max(0, Math.min(Math.trunc(full.index), ids.length - 1));
+    let record = savedList;
+    let write: () => Promise<void>;
+    if (!record || needsListWrite(record, ids, index)) {
+      const savedAt = Math.max(time, listStamp + 1);
+      let list: ReturnType<typeof serializePlaybackSession>;
+      try {
+        list = serializePlaybackSession({
+          tracks: full.tracks,
+          index,
+          positionSeconds,
+          savedAt,
+        });
+      } catch (error) {
+        // Runs inside timers, pagehide, and position subscribers; a throw
+        // here would stop the remaining subscribers.
+        dependencies.log(
+          `Playback session not saved: ${safeErrorMessage(error)}`,
+        );
+        return;
+      }
+      listStamp = savedAt;
+      const { json, start, count } = list;
+      const ahead = start + count - 1 - index;
+      record = savedList = { ids, start, count, ahead, savedAt };
+      write = () => savePlaybackSessionPayload(json, invokeFn);
+    } else {
+      const json = JSON.stringify({
+        schemaVersion: 1,
+        savedAt: record.savedAt,
+        index: index - record.start,
+        positionSeconds,
       });
-    } catch (error) {
-      // Runs inside timers, pagehide, and position subscribers; a throw here
-      // would stop the remaining subscribers.
-      dependencies.log(
-        `Playback session not saved: ${safeErrorMessage(error)}`,
-      );
-      return;
+      const listed = record;
+      // A list that failed or was replaced makes this place meaningless.
+      write = async () => {
+        if (savedList === listed) {
+          await savePlaybackPositionPayload(json, invokeFn);
+        }
+      };
     }
-    lastSaveAt = savedAt;
+    lastSaveAt = time;
     const saveGeneration = fileGeneration;
     void enqueue(async () => {
       if (saveGeneration !== fileGeneration) return;
-      await savePlaybackSessionPayload(json, invokeFn);
+      try {
+        await write();
+      } catch (error) {
+        if (savedList === record) savedList = undefined;
+        throw error;
+      }
     }).catch((error: unknown) => {
       dependencies.log(
         `Playback session save failed: ${safeErrorMessage(error)}`,
@@ -542,7 +617,9 @@ export function createPlaybackSession(
           restoreGeneration === fileGeneration &&
           !isAccountDataBlocked("queue")
         ) {
-          applySnapshot(parsePlaybackSession(raw));
+          const snapshot = parsePlaybackSession(raw);
+          listStamp = Math.max(listStamp, snapshot?.savedAt ?? 0);
+          applySnapshot(snapshot);
         }
       })
       .catch((error: unknown) => {
@@ -721,6 +798,7 @@ export function createPlaybackSession(
       generation += 1;
       fileGeneration += 1;
       prefetched = undefined;
+      savedList = undefined;
       cancelSaveTimer();
       if (getState().playback.pendingRestore) setPendingRestore(undefined);
       try {
@@ -736,6 +814,7 @@ export function createPlaybackSession(
     async discardSavedSession(): Promise<void> {
       fileGeneration += 1;
       prefetched = undefined;
+      savedList = undefined;
       cancelSaveTimer();
       try {
         await enqueue(() => deletePlaybackSessionPayload(invokeFn));

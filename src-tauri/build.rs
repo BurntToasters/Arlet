@@ -24,6 +24,7 @@ fn main() {
         "delete_pins",
         "load_playback_session",
         "save_playback_session",
+        "save_playback_position",
         "delete_playback_session",
         "append_local_log",
         "get_log_dir",

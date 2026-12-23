@@ -5,9 +5,10 @@ import type {
   Playlist,
   Track,
 } from "../domain/music.ts";
+import type { AppController } from "../app/controller.ts";
 import type { SearchSuggestionOption } from "../components/SearchSuggestions.tsx";
 import type { SearchGroupKind, SearchItem } from "../musickit/search.ts";
-import { serializeRoute } from "../routing/router.ts";
+import { serializeRoute, type Route } from "../routing/router.ts";
 
 export function trackContextData(track: Track): Record<string, string> {
   return {
@@ -72,6 +73,47 @@ export const SEARCH_DELAY_MS = 250;
 
 export interface PopupOption extends SearchSuggestionOption {
   run(): void;
+}
+
+/** True for a paste, a drop, or Arlet's own Paste; typing adds one character. */
+export function arrivedInOneStep(event: Event): boolean {
+  const { inputType, data } = event as InputEvent;
+  // Arlet's Paste can send a bare input event, with no type.
+  if (!inputType) return true;
+  return (
+    inputType === "insertFromPaste" ||
+    inputType === "insertFromDrop" ||
+    inputType === "insertReplacementText" ||
+    (inputType === "insertText" && (data?.length ?? 0) > 1)
+  );
+}
+
+/** The page of a link that needs a lookup; undefined when there is none. */
+export async function linkedRoute(
+  controller: Pick<AppController, "resolveTrackNavigation" | "loadCurator">,
+  destination: { kind: "song" | "curator"; id: string },
+): Promise<Route | undefined> {
+  const { id } = destination;
+  if (destination.kind === "song") {
+    const { album } = await controller.resolveTrackNavigation({
+      id,
+      title: "",
+      artistName: "",
+    });
+    return album
+      ? { kind: "album", id: album.id, source: "catalog" }
+      : undefined;
+  }
+  // A curator link does not say which kind it is, so both are tried. The page
+  // loaded here is kept for the curator view.
+  for (const curatorKind of ["apple", "curator"] as const) {
+    const found = await controller.loadCurator(id, curatorKind).then(
+      () => true,
+      () => false,
+    );
+    if (found) return { kind: "curator", id, curatorKind };
+  }
+  return undefined;
 }
 
 export function routeContextData(

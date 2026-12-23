@@ -16,7 +16,13 @@
 import { readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { openQueueDrawer, fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import {
+  answerQueueQuestion,
+  openQueueDrawer,
+  fixtureCall,
+  sleep,
+  waitFor,
+} from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const PLAYLIST_ID = "playlist-1";
@@ -340,7 +346,7 @@ async function setShuffleTo(page, on) {
 }
 
 /** Plays the playlist row at `index`; true once MusicKit has queued and is playing. */
-async function openPlaylistRow(page, index) {
+async function openPlaylistRow(page, index, { waiting = false } = {}) {
   await page.evaluate(
     `location.hash = ${q(`#/playlist/${PLAYLIST_ID}`)}; return true;`,
   );
@@ -353,6 +359,8 @@ async function openPlaylistRow(page, index) {
   await page.evaluate(
     `document.querySelectorAll(".library-track-row")[${index}]?.click(); return true;`,
   );
+  // Songs added by hand are still ahead, so this Play asks first.
+  if (waiting) await answerQueueQuestion(page);
   const queued = await typeSince(page, at, "setQueue");
   const playing = await waitFor(page, `${PLAY_LABEL} === "Pause"`);
   return queued && playing;
@@ -1086,7 +1094,7 @@ async function repeatOffOnInstance(page) {
   return cycleRepeatTo(page, "Repeat off");
 }
 
-async function startAutoplayPlaylist(page) {
+async function startAutoplayPlaylist(page, options) {
   const repeatBefore = await readPage(page, REPEAT_LABEL);
   const cycled = await repeatOffOnInstance(page);
   const repeatAfter = await readPage(page, REPEAT_LABEL);
@@ -1094,7 +1102,7 @@ async function startAutoplayPlaylist(page) {
   await fixtureCall(page, "configure", [{ autoplayStation: "ok" }]);
   const mark = (await snapshot(page)).requests.length;
   const at = await transitionCount(page);
-  const started = await openPlaylistRow(page, 0);
+  const started = await openPlaylistRow(page, 0, options);
   const after = await snapshot(page);
   lastAutoplayStart = {
     repeatBefore,
@@ -1356,7 +1364,8 @@ async function checkPlayLaterOrder(page, check) {
 
 /** Clear drops the upcoming user songs and leaves the autoplay songs queued. */
 async function checkClearKeepsAutoplay(page, check) {
-  const started = await startAutoplayPlaylist(page);
+  // The Play later check before this one left its song waiting.
+  const started = await startAutoplayPlaylist(page, { waiting: true });
   const drawer = await openDrawer(page);
   const before = await snapshot(page);
   const at = await transitionCount(page);

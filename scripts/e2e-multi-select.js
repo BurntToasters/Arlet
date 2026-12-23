@@ -37,17 +37,22 @@
 // 10. A plain click no longer plays a single song after the selection work.
 //     Checked by "plain click on an unselected row plays that song".
 
-// 12. Bulk Favorite sends every request at once, reports each song, or sends
-//     songs already favorited again. Checked by "bulk Favorite sends a few
-//     requests at a time and reports once" and "bulk Favorite skips songs
-//     already favorited".
+// 12. Bulk Favorite sends one request per song or more than 100 ids in one,
+//     reports each song, or sends songs already favorited again. Checked by
+//     "bulk Favorite sends one favorites request per 100 songs and reports
+//     once" and "bulk Favorite skips songs already favorited".
 
 // 11. Cleanup leaves a pin, the library view flag or the selection behind for
 //     the next scenario. Cleanup runs in finally and writes the results file.
 
 import fs from "node:fs";
 import path from "node:path";
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import {
+  answerQueueQuestion,
+  fixtureCall,
+  sleep,
+  waitFor,
+} from "./e2e-helpers.js";
 
 const STORAGE_KEY = "arlet.library.view.v1";
 const LIBRARY_CACHE_SCOPE = "current-account";
@@ -63,7 +68,9 @@ const LIST_ORDER = [2, 5, 9].map(songId);
 const RANGE = [10, 11, 12, 13, 14].map(songId);
 const UNSELECTED = songId(30);
 const PLAIN_CLICK = songId(70);
-const BULK = Array.from({ length: 12 }, (_, index) => songId(40 + index));
+const ALL_SONGS = Array.from({ length: SONG_COUNT }, (_, index) =>
+  songId(index),
+);
 // "Bravo Hits" is the editable library playlist the picker lists.
 const PLAYLIST_ID = "lv-pl-06";
 const PLAYLIST_NAME = "Bravo Hits";
@@ -212,78 +219,80 @@ const dismissToasts = (page) =>
     return true;
   `);
 
-const ratingPuts = (requests) =>
+/** Favorite and rating writes; a bulk Favorite should send only favorites. */
+const favoriteWrites = (requests) =>
   requests.filter(
     (request) =>
-      request.method === "PUT" && request.path.startsWith("/v1/me/ratings/"),
+      request.method !== "GET" &&
+      (request.path === "/v1/me/favorites" ||
+        request.path.startsWith("/v1/me/ratings/")),
   );
 
-/** The most requests that were waiting on Apple at the same moment. */
-const mostAtOnce = (requests) =>
-  Math.max(
-    0,
-    ...requests.map(
-      (request) =>
-        requests.filter(
-          (other) =>
-            other.startedAt <= request.startedAt &&
-            (other.completedAt ?? Infinity) > request.startedAt,
-        ).length,
-    ),
-  );
+const favoriteIdsOf = (request) =>
+  Object.entries(request.query ?? {})
+    .filter(([key]) => key.startsWith("ids["))
+    .flatMap(([, value]) => String(value).split(","));
 
 async function bulkFavorite(page, record) {
-  await clickRow(page, BULK[0], { ctrlKey: true });
-  await clickRow(page, BULK.at(-1), { shiftKey: true });
+  const rows = ".library-track-list .song-row-shell";
+  const rendered = await page.evaluate(
+    `return document.querySelector(${q(rows)})?.getAttribute("data-context-id") ?? null;`,
+  );
+  await focusRow(page, rendered);
+  await pressKey(page, "a", { ctrlKey: true });
   const selected = await waitFor(
     page,
-    `document.querySelector(".selection-count")?.textContent === ${q(`${BULK.length} selected`)}`,
+    `document.querySelector(".selection-count")?.textContent === ${q(`${SONG_COUNT} selected`)}`,
   );
   await dismissToasts(page);
   await fixtureCall(page, "configure", [
-    { delayPaths: ["/v1/me/ratings/"], delayMs: 300 },
+    { delayPaths: ["/v1/me/favorites"], delayMs: 300 },
   ]);
   try {
     let mark = (await snapshot(page)).requests.length;
     await page.evaluate(
       `document.querySelector('[data-selection-action="favorite"]').click(); return true;`,
     );
-    const added = `Added ${BULK.length} items to Favorites.`;
+    const added = `Added ${SONG_COUNT} items to Favorites.`;
     await waitFor(
       page,
       `document.querySelector(".action-toasts")?.textContent.includes(${q(added)})`,
       15_000,
     );
-    const puts = ratingPuts((await snapshot(page)).requests.slice(mark));
-    const sentIds = puts.map((request) =>
-      decodeURIComponent(request.path.split("/").at(-1)),
-    );
-    const atOnce = mostAtOnce(puts);
+    const writes = favoriteWrites((await snapshot(page)).requests.slice(mark));
+    const sizes = writes
+      .map((request) => favoriteIdsOf(request).length)
+      .sort((left, right) => left - right);
+    // The fixture's songs carry a catalog ID equal to their own.
+    const sentIds = writes.flatMap(favoriteIdsOf).sort();
     const toasts = await toastTexts(page);
     record(
-      "bulk Favorite sends a few requests at a time and reports once",
+      "bulk Favorite sends one favorites request per 100 songs and reports once",
       selected &&
-        sameIds([...sentIds].sort(), BULK) &&
-        atOnce > 1 &&
-        atOnce <= 4 &&
+        writes.every(
+          (request) =>
+            request.method === "POST" && request.path === "/v1/me/favorites",
+        ) &&
+        sameIds(sizes, [SONG_COUNT - 100, 100]) &&
+        sameIds(sentIds, ALL_SONGS) &&
         sameIds(toasts, [added]),
-      { selected, sent: sentIds.length, atOnce, toasts },
+      { selected, sizes, methods: writes.map((r) => r.method), toasts },
     );
 
     await dismissToasts(page);
     mark = (await snapshot(page)).requests.length;
-    await rightClickRow(page, BULK[3]);
+    await rightClickRow(page, rendered);
     const item = `document.querySelector('.context-menu [data-menu-item="favorite"]')`;
     const offered = await waitFor(
       page,
-      `${item}?.textContent.includes(${q(`Favorite ${BULK.length} songs`)})`,
+      `${item}?.textContent.includes(${q(`Favorite ${SONG_COUNT} songs`)})`,
     );
     if (offered) await page.evaluate(`${item}.click(); return true;`);
     const unchanged = await waitFor(
       page,
       `document.querySelector(".action-toasts")?.textContent.includes("Nothing to change.")`,
     );
-    const again = ratingPuts((await snapshot(page)).requests.slice(mark));
+    const again = favoriteWrites((await snapshot(page)).requests.slice(mark));
     record(
       "bulk Favorite skips songs already favorited",
       offered && unchanged && again.length === 0,
@@ -293,7 +302,7 @@ async function bulkFavorite(page, record) {
     await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
     await dismissToasts(page);
   }
-  await focusRow(page, BULK[0]);
+  await focusRow(page, rendered);
   await pressKey(page, "Escape");
 }
 
@@ -662,6 +671,8 @@ export async function runMultiSelect({ page, check, artifactDir }) {
     await pressKey(page, "Escape");
     const plainSince = (await snapshot(page)).transitions.length;
     await clickRow(page, PLAIN_CLICK);
+    // The songs added with Play next are still waiting.
+    await answerQueueQuestion(page);
     const playing = await waitFor(
       page,
       `window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === ${q(PLAIN_CLICK)}`,

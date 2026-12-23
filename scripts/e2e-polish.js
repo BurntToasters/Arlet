@@ -20,11 +20,11 @@ const ALBUM = {
   id: "album-polish",
   title: "Polish Fixture Album",
   url: "https://music.apple.com/us/album/polish-fixture-album/album-polish",
-  ratingPath: "/v1/me/ratings/albums/album-polish",
   tracks: ["polish-d1-t1", "polish-d1-t2", "polish-d2-t1", "polish-d2-t2"],
   // 703 s; formatRuntime rounds to whole minutes, so this reads 12 min.
   meta: ["2019", "4 songs", "12 min", "Alternative"],
 };
+const FAVORITES_PATH = "/v1/me/favorites";
 const DOT = " · ";
 const ELLIPSIS = "…";
 // Apple's bgColor for the album-polish artwork in the fixture, with '#'.
@@ -418,7 +418,7 @@ async function favorite(page, check) {
   const pressedStart = await page.evaluate(
     `return (${HERO_FAVORITE})?.getAttribute("aria-pressed") ?? null;`,
   );
-  const writesStart = writesTo(await snapshot(page), ALBUM.ratingPath).length;
+  const writesStart = writesTo(await snapshot(page), FAVORITES_PATH).length;
   await page.evaluate(`(${HERO_FAVORITE})?.click(); return true;`);
   const pressedOn = await waitFor(
     page,
@@ -433,23 +433,23 @@ async function favorite(page, check) {
     4000,
   );
   await sleep(300);
-  const writes = writesTo(await snapshot(page), ALBUM.ratingPath).slice(
+  const writes = writesTo(await snapshot(page), FAVORITES_PATH).slice(
     writesStart,
   );
   const methods = writes.map((request) => request.method);
   check(
-    "header Favorite toggles once per click, sending one PUT then one DELETE",
+    "header Favorite toggles once per click, sending one POST then one DELETE",
     ready &&
       pressedStart === "false" &&
       pressedOn &&
       pressedOff &&
-      JSON.stringify(methods) === JSON.stringify(["PUT", "DELETE"]) &&
-      writes[0]?.body?.attributes?.value === 1,
+      JSON.stringify(methods) === JSON.stringify(["POST", "DELETE"]) &&
+      writes.every((request) => request.query?.["ids[albums]"] === ALBUM.id),
     {
       pressedStart,
       methods,
-      firstBody: writes[0]?.body,
-      path: ALBUM.ratingPath,
+      queries: writes.map((request) => request.query),
+      path: FAVORITES_PATH,
     },
   );
 }
@@ -2278,7 +2278,7 @@ async function queueDrawer(page, check) {
 }
 
 async function errorToast(page, check) {
-  await fixtureCall(page, "configure", [{ rejectPaths: [ALBUM.ratingPath] }]);
+  await fixtureCall(page, "configure", [{ rejectPaths: [FAVORITES_PATH] }]);
   try {
     await openRoute(
       page,

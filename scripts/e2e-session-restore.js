@@ -3,15 +3,28 @@
 // in the app data folder, reloads, and checks that a corrupt file starts with
 // an empty queue, a valid one restores paused without provider calls, Play
 // resumes at the saved index and position, Next and seeking work before Play,
-// and sign-out deletes the file.
+// a 1,200-song queue comes back whole, place changes go only to
+// playback-position.json, and sign-out deletes both files.
 // Runs last: it signs out at the end.
 
 import fs from "node:fs";
 import path from "node:path";
-import { openQueueDrawer, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  leaveNoParkedQueue,
+  openQueueDrawer,
+  sleep,
+  waitFor as pollFor,
+} from "./e2e-helpers.js";
 
 const SESSION_FILE = "playback-session.json";
 const BACKUP_FILE = "playback-session.json.bak";
+const POSITION_FILE = "playback-position.json";
+// Every file that can hold the saved queue or its place.
+const ALL_FILES = [SESSION_FILE, POSITION_FILE].flatMap((name) => [
+  name,
+  `${name}.bak`,
+  `${name}.tmp`,
+]);
 const NOW_PLAYING = ".player-bar .player-track-copy strong";
 const EXPLICIT_CONTENT_SELECT = 'select[aria-label="Explicit content"]';
 const SAVED_IDS = ["song-a", "song-c", "song-e"];
@@ -50,6 +63,23 @@ const SAVED_ITEMS = [
   },
 ];
 
+// The fixture's playlist-big songs.
+const BIG_ITEMS = Array.from({ length: 1200 }, (_, index) => ({
+  id: `big-${String(index).padStart(4, "0")}`,
+  title: `Big Track ${index}`,
+  artistName: "Fixture Artist",
+  albumTitle: "Big Album",
+  resourceType: "library-songs",
+  durationMs: 180_000,
+}));
+const BIG_INDEX = 600;
+// More than 500 places after BIG_INDEX.
+const FAR_INDEX = 1150;
+const POSITION_TEXT =
+  'document.querySelector(".player-progress span")?.textContent';
+const QUEUE_SIZE =
+  'document.querySelector(".queue-list > li[aria-setsize]")?.getAttribute("aria-setsize")';
+
 const waitFor = (page, expression, timeoutMs = 10_000) =>
   pollFor(page, expression, timeoutMs, 100);
 
@@ -60,6 +90,36 @@ async function waitForFile(file, present, timeoutMs = 6_000) {
     await sleep(100);
   }
   return fs.existsSync(file) === present;
+}
+
+const leftovers = (dataDir) =>
+  ALL_FILES.filter((name) => fs.existsSync(path.join(dataDir, name)));
+
+async function waitForNoFiles(dataDir, timeoutMs = 6_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (leftovers(dataDir).length > 0 && Date.now() < deadline) {
+    await sleep(100);
+  }
+  return leftovers(dataDir).length === 0;
+}
+
+/** Adds the backup and temp files a delete must also remove. */
+function litterSessionFiles(dataDir) {
+  for (const name of ALL_FILES) {
+    const file = path.join(dataDir, name);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, "{}");
+  }
+}
+
+/** The parsed file once it satisfies `ready`, else whatever it last held. */
+async function waitForJson(file, ready, timeoutMs = 8_000) {
+  const deadline = Date.now() + timeoutMs;
+  let value = readJson(file);
+  while (!(value && ready(value)) && Date.now() < deadline) {
+    await sleep(100);
+    value = readJson(file);
+  }
+  return value;
 }
 
 async function reloadApp(page) {
@@ -104,17 +164,19 @@ function pressKey(page, key, modifiers) {
     return true;`);
 }
 
-function seedSession(sessionFile, items = SAVED_ITEMS) {
+function seedSession(sessionFile, items = SAVED_ITEMS, index = SAVED_INDEX) {
+  const savedAt = Date.now() - 60_000;
   fs.writeFileSync(
     sessionFile,
     JSON.stringify({
       schemaVersion: 1,
       items,
-      index: SAVED_INDEX,
+      index,
       positionSeconds: SAVED_POSITION,
-      savedAt: Date.now() - 60_000,
+      savedAt,
     }),
   );
+  return savedAt;
 }
 
 function setResumeToggle(page, checked) {
@@ -274,6 +336,214 @@ async function modeChangesBeforePlay(page, check, sessionFile) {
       setQueue?.ids?.[0] === SAVED_IDS[SAVED_INDEX],
     { restored, toggles, queued, title, played, setQueue },
   );
+}
+
+const waitForShown = (page, title, position) =>
+  waitFor(
+    page,
+    `document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent === ${JSON.stringify(title)} &&
+      ${POSITION_TEXT} === ${JSON.stringify(position)}`,
+    15_000,
+  );
+
+const shownNow = (page) =>
+  page.evaluate(`
+    return {
+      title: document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent ?? null,
+      position: ${POSITION_TEXT} ?? null,
+      queueSize: ${QUEUE_SIZE} ?? null,
+    };`);
+
+/** Empties the app's queue so no save lands on files seeded next. */
+async function clearForSeeding(page, dataDir) {
+  await leaveNoParkedQueue(page);
+  await sleep(2500);
+  for (const name of ALL_FILES) {
+    fs.rmSync(path.join(dataDir, name), { force: true });
+  }
+}
+
+/**
+ * A queue far longer than one window of MusicKit's. Failure modes: songs are
+ * cut on restart; the list file is rewritten for a song change or a seek; the
+ * new place is lost on reload.
+ */
+async function longQueueChecks(page, check, dataDir) {
+  const sessionFile = path.join(dataDir, SESSION_FILE);
+  const positionFile = path.join(dataDir, POSITION_FILE);
+  await clearForSeeding(page, dataDir);
+  const seededAt = seedSession(sessionFile, BIG_ITEMS, BIG_INDEX);
+  await reloadApp(page);
+  const restored = await waitForShown(page, `Big Track ${BIG_INDEX}`, "0:42");
+  await openQueueDrawer(page);
+  const whole = await waitFor(page, `${QUEUE_SIZE} === "${BIG_ITEMS.length}"`);
+  // The first save after a start writes the list again.
+  const list = await waitForJson(
+    sessionFile,
+    (value) => value.savedAt !== seededAt,
+  );
+  check(
+    "a saved queue of 1,200 songs restores whole and is saved whole",
+    restored &&
+      whole &&
+      list?.savedAt !== seededAt &&
+      list?.items?.length === BIG_ITEMS.length &&
+      list?.index === BIG_INDEX,
+    {
+      ...(await shownNow(page)),
+      savedCount: list?.items?.length,
+      savedIndex: list?.index,
+    },
+  );
+  const listWrittenAt = fs.statSync(sessionFile).mtimeMs;
+
+  const mark = await page.evaluate(
+    "return window.__ARLET_E2E_MUSIC__.snapshot().transitions.length;",
+  );
+  await page.evaluate(
+    `document.querySelector(".play-button")?.click(); return true;`,
+  );
+  const resumed = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark}).some((item) => item.type === "seekToTime")`,
+    15_000,
+  );
+  const firstQueued = await page.evaluate(
+    `return window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark}).find((item) => item.type === "setQueue")?.ids?.[0] ?? null;`,
+  );
+  check(
+    "Play on a restored long queue starts at the saved song",
+    resumed && firstQueued === BIG_ITEMS[BIG_INDEX].id,
+    { resumed, firstQueued },
+  );
+
+  await sleep(500);
+  await pressKey(page, "ArrowRight", { ctrlKey: true });
+  const nextShown = await waitForShown(
+    page,
+    `Big Track ${BIG_INDEX + 1}`,
+    "0:00",
+  );
+  await pressKey(page, "ArrowRight", { shiftKey: true });
+  const moved = await waitFor(page, `${POSITION_TEXT} !== "0:00"`);
+  await page.evaluate(
+    `document.querySelector(".play-button")?.click(); return true;`,
+  );
+  const paused = await waitFor(
+    page,
+    `document.querySelector(".play-button")?.getAttribute("aria-label") === "Play"`,
+  );
+  const place = await waitForJson(
+    positionFile,
+    (value) =>
+      value.index === BIG_INDEX + 1 && value.positionSeconds >= SEEK_STEP,
+  );
+  // Longer than the save delay, so a late list write would show.
+  await sleep(2600);
+  const shown = await shownNow(page);
+  const listAfter = readJson(sessionFile);
+  check(
+    "a song change and a seek rewrite the position file, not the song list",
+    nextShown &&
+      moved &&
+      paused &&
+      place?.schemaVersion === 1 &&
+      place?.savedAt === list?.savedAt &&
+      place?.index === BIG_INDEX + 1 &&
+      place?.positionSeconds >= SEEK_STEP &&
+      listAfter?.savedAt === list?.savedAt &&
+      fs.statSync(sessionFile).mtimeMs === listWrittenAt,
+    {
+      nextShown,
+      moved,
+      paused,
+      place,
+      listSavedAt: list?.savedAt,
+      listSavedAtAfter: listAfter?.savedAt,
+    },
+  );
+
+  await reloadApp(page);
+  const movedRestored = await waitForShown(
+    page,
+    `Big Track ${BIG_INDEX + 1}`,
+    shown.position,
+  );
+  await openQueueDrawer(page);
+  const stillWhole = await waitFor(
+    page,
+    `${QUEUE_SIZE} === "${BIG_ITEMS.length}"`,
+  );
+  check(
+    "a reload shows the new song and position with the whole queue",
+    movedRestored && stillWhole,
+    { expected: shown, ...(await shownNow(page)) },
+  );
+
+  // The drawer renders only rows near the viewport, so scroll to the row.
+  await page.evaluate(`
+    const scroller = document.querySelector(".queue-scroll");
+    const row = document.querySelector(".queue-list > li[aria-posinset]");
+    if (scroller && row) {
+      scroller.scrollTop +=
+        (${FAR_INDEX + 1} - Number(row.getAttribute("aria-posinset"))) *
+        row.offsetHeight;
+    }
+    return true;`);
+  const farRow = `document.querySelector('.queue-row-shell[data-context-title="Big Track ${FAR_INDEX}"] .queue-row')`;
+  const reached = await waitFor(page, farRow);
+  await page.evaluate(`${farRow}?.click(); return true;`);
+  const farPlayed = await waitFor(
+    page,
+    `document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent === "Big Track ${FAR_INDEX}"`,
+    15_000,
+  );
+  check(
+    "a song more than 500 places later in a restored queue can be played",
+    reached && farPlayed,
+    { reached, ...(await shownNow(page)) },
+  );
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Close Playing Next"]')?.click(); return true;`,
+  );
+}
+
+/**
+ * Failure modes: a position file left from another list moves the queue; a
+ * damaged one blocks the restore; a matching one is never read.
+ */
+async function positionFileChecks(page, check, dataDir) {
+  const sessionFile = path.join(dataDir, SESSION_FILE);
+  const positionFile = path.join(dataDir, POSITION_FILE);
+  const place = (savedAt) =>
+    JSON.stringify({
+      schemaVersion: 1,
+      savedAt,
+      index: NEXT_INDEX,
+      positionSeconds: 100,
+    });
+  const cases = [
+    ["a position file of the saved list is applied", place, "Track E", "1:40"],
+    [
+      "a position file of another list is ignored",
+      (savedAt) => place(savedAt - 1),
+      "Track C",
+      "0:42",
+    ],
+    [
+      "a damaged position file is ignored",
+      () => '{"schemaVersion":1,',
+      "Track C",
+      "0:42",
+    ],
+  ];
+  for (const [name, content, title, position] of cases) {
+    await clearForSeeding(page, dataDir);
+    fs.writeFileSync(positionFile, content(seedSession(sessionFile)));
+    await reloadApp(page);
+    const shown = await waitForShown(page, title, position);
+    check(name, shown, await shownNow(page));
+  }
 }
 
 /** Session restore: corrupt, valid, play, toggle, and sign-out cases. */
@@ -447,13 +717,14 @@ export async function runSessionRestore({ page, check, dataDir }) {
     },
   );
 
-  // 4. Turning Resume off deletes the file; turning it back on saves again.
+  // 4. Turning Resume off deletes the files; turning it back on saves again.
   await page.evaluate('location.hash = "#/settings"; return true;');
   await waitFor(page, 'document.querySelector("#playback-heading")');
+  litterSessionFiles(dataDir);
   await setResumeToggle(page, false);
-  const deletedByToggle = await waitForFile(sessionFile, false);
+  const deletedByToggle = await waitForNoFiles(dataDir);
   check("turning Resume off deletes the saved queue", deletedByToggle, {
-    stillExists: fs.existsSync(sessionFile),
+    stillExists: leftovers(dataDir),
   });
   await setResumeToggle(page, true);
   await page.evaluate(`
@@ -461,6 +732,9 @@ export async function runSessionRestore({ page, check, dataDir }) {
     return true;`);
   const savedAgain = await waitForFile(sessionFile, true, 8_000);
   const saved = readJson(sessionFile);
+  const savedPlace = readJson(path.join(dataDir, POSITION_FILE));
+  const savedIndex =
+    savedPlace?.savedAt === saved?.savedAt ? savedPlace?.index : saved?.index;
   const playingTitle = await page.evaluate(
     `return document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent ?? null;`,
   );
@@ -471,12 +745,12 @@ export async function runSessionRestore({ page, check, dataDir }) {
       // played (kept by Arlet for Previous) and that song, selected.
       JSON.stringify(saved?.items?.map((item) => item.id)) ===
         JSON.stringify(SAVED_IDS) &&
-      saved?.index === NEXT_INDEX &&
+      savedIndex === NEXT_INDEX &&
       // Restored with its rating, and saved again with it.
       saved?.items?.[1]?.explicit === true,
     {
       savedAgain,
-      index: saved?.index,
+      index: savedIndex,
       ids: saved?.items?.map((item) => item.id),
       playingTitle,
       provider: await page.evaluate(
@@ -536,7 +810,7 @@ export async function runSessionRestore({ page, check, dataDir }) {
     "turning Resume off while a restored queue is parked keeps it playable from its position",
     parkedRestored &&
       parkedFileGone &&
-      !fs.existsSync(sessionFile) &&
+      leftovers(dataDir).length === 0 &&
       parkedStillShown.title === "Track C" &&
       parkedStillShown.position === "0:42" &&
       parkedStillShown.button === "Play" &&
@@ -545,8 +819,7 @@ export async function runSessionRestore({ page, check, dataDir }) {
         JSON.stringify(SAVED_IDS.slice(SAVED_INDEX)) &&
       parkedSetQueue?.options?.startWith === 0 &&
       parkedSeek !== undefined &&
-      Math.abs((parkedSeek?.seconds ?? -1) - SAVED_POSITION) < 0.001 &&
-      !fs.existsSync(sessionFile),
+      Math.abs((parkedSeek?.seconds ?? -1) - SAVED_POSITION) < 0.001,
     {
       parkedRestored,
       parkedFileGone,
@@ -555,31 +828,33 @@ export async function runSessionRestore({ page, check, dataDir }) {
       parkedSetQueue,
       parkedSeek,
       order: parkedTransitions.map((item) => item.type),
-      fileAfterPlay: fs.existsSync(sessionFile),
+      filesAfterPlay: leftovers(dataDir),
     },
   );
   await setResumeToggle(page, true);
 
-  // 5. Sign-out deletes the file, and no save follows it.
+  await longQueueChecks(page, check, dataDir);
+  await positionFileChecks(page, check, dataDir);
+
+  // 5. Sign-out deletes the files, and no save follows it.
+  await leaveNoParkedQueue(page, { reset: false });
   await page.evaluate('location.hash = "#/settings"; return true;');
+  litterSessionFiles(dataDir);
   await clickByText(page, "button", "Sign out");
   const signedOut = await waitFor(
     page,
     '[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign in")',
     15_000,
   );
-  const removed = await waitForFile(sessionFile, false);
+  const removed = await waitForNoFiles(dataDir);
   await sleep(3000);
   check(
     "sign-out deletes the saved queue and nothing is written afterwards",
-    signedOut &&
-      removed &&
-      !fs.existsSync(sessionFile) &&
-      !fs.existsSync(backupFile),
+    signedOut && removed && leftovers(dataDir).length === 0,
     {
       signedOut,
       removed,
-      stillExists: fs.existsSync(sessionFile),
+      stillExists: leftovers(dataDir),
       nowPlayingAfterSignOut: await page.evaluate(
         `return document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent ?? null;`,
       ),

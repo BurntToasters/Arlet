@@ -2,6 +2,7 @@ import {
   AudioLines,
   ChevronDown,
   ChevronUp,
+  History as HistoryIcon,
   Infinity as InfinityIcon,
   ListMusic,
   ListPlus,
@@ -54,7 +55,7 @@ function escapeClosesQueue(drawer: HTMLElement | null): boolean {
   const ui = getState().ui;
   if (ui.nowPlayingOpen || ui.diagnosticsOpen || ui.sidebarOpen) return false;
   return !document.querySelector(
-    '[role="dialog"], [role="menu"], dialog[open]',
+    '[role="dialog"], [role="alertdialog"], [role="menu"], dialog[open]',
   );
 }
 
@@ -110,11 +111,14 @@ function trackContextAttributes(track: Track): Record<string, string> {
   };
 }
 
-/** The More actions button, shared by user and autoplay rows. */
-function moreAction(track: Track): JSX.Element {
+/**
+ * The More actions button, shared by user, autoplay and History rows. History
+ * passes its own class, so the current queue's rows stay apart.
+ */
+function moreAction(track: Track, className = "queue-row-more"): JSX.Element {
   return (
     <button
-      className="queue-row-more"
+      className={className}
       type="button"
       aria-label={`More actions for ${track.title} by ${track.artistName}`}
       title="More actions"
@@ -132,7 +136,7 @@ function moreAction(track: Track): JSX.Element {
 }
 
 export function QueueDrawer(): JSX.Element | null {
-  const state = useAppSlices("playback", "settings");
+  const state = useAppSlices("playback", "settings", "playHistory");
   const controller = useAppController();
   const queueOpen = useAppSelector((store) => store.ui.queueOpen);
   // Index of the upcoming row being dragged; only same-drawer drags count.
@@ -149,6 +153,14 @@ export function QueueDrawer(): JSX.Element | null {
   const moveFocus = useRef<PendingMoveFocus | undefined>(undefined);
   // Bumped when a move settles, so the focus effect runs after the queue renders.
   const [, setMoveSettledTick] = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const historyRef = useRef<HTMLElement>(null);
+  // History's height in the scroller it was last measured in.
+  const historySize = useRef<
+    { scroller: HTMLElement; height: number } | undefined
+  >(undefined);
+  // A History row pressed with focus on it, which leaves the list once it plays.
+  const historyPressed = useRef<string | undefined>(undefined);
 
   // Focus and Escape use layout effects: a passive one can run late enough to
   // take focus back from wherever it has moved since.
@@ -191,6 +203,38 @@ export function QueueDrawer(): JSX.Element | null {
         ? sameAction
         : control(pending.action === "up" ? "down" : "up");
     if (target && !target.disabled) target.focus();
+  });
+
+  // History grows above the queue; the queue being read must stay put. The
+  // VirtualList's reveal has already run when this first measures a scroller.
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) {
+      historySize.current = undefined;
+      return;
+    }
+    const height = historyRef.current?.offsetHeight ?? 0;
+    const seen = historySize.current;
+    // A pixel of slack: scroll offsets are fractional, heights are not.
+    if (seen?.scroller === scroller && scroller.scrollTop >= seen.height - 1) {
+      scroller.scrollTop += height - seen.height;
+    }
+    historySize.current = { scroller, height };
+  });
+
+  useLayoutEffect(() => {
+    const id = historyPressed.current;
+    if (id === undefined) return;
+    const rows = historyRef.current?.querySelectorAll<HTMLElement>(
+      ".queue-history-shell",
+    );
+    if (Array.from(rows ?? []).some((row) => row.dataset.contextId === id)) {
+      return;
+    }
+    historyPressed.current = undefined;
+    if (document.activeElement === document.body) {
+      headingRef.current?.focus({ preventScroll: true });
+    }
   });
 
   useLayoutEffect(() => {
@@ -445,6 +489,64 @@ export function QueueDrawer(): JSX.Element | null {
     );
   };
 
+  const history = state.playHistory;
+  // History rows play on click. Their classes differ from the queue's rows.
+  const renderHistoryRow = (track: Track): JSX.Element => (
+    <li key={track.id}>
+      <div className="queue-history-shell" {...trackContextAttributes(track)}>
+        <button
+          className="queue-history-row"
+          type="button"
+          aria-label={`Play ${track.title} by ${track.artistName}`}
+          onClick={(event) => {
+            historyPressed.current =
+              event.currentTarget === document.activeElement
+                ? track.id
+                : undefined;
+            void controller.playFromHistory(track).catch(reportActionError);
+          }}
+        >
+          <span className="queue-index" aria-hidden="true">
+            <HistoryIcon aria-hidden="true" size={13} />
+          </span>
+          <Artwork track={track} size="sm" alt="" />
+          <span className="queue-copy">
+            <strong title={track.title}>{track.title}</strong>
+            <small title={track.artistName}>{track.artistName}</small>
+          </span>
+        </button>
+        <div className="queue-row-tools">
+          {moreAction(track, "queue-history-more")}
+        </div>
+      </div>
+    </li>
+  );
+  const historySection =
+    history.length > 0 ? (
+      <section
+        ref={historyRef}
+        className="queue-history"
+        aria-labelledby="queue-history-heading"
+      >
+        <h3 id="queue-history-heading">History</h3>
+        <ol className="queue-history-list" aria-label="Songs played earlier">
+          {history.map(renderHistoryRow)}
+        </ol>
+      </section>
+    ) : null;
+  const emptyQueue = (
+    <div className="queue-empty empty-state compact">
+      <span className="empty-icon">
+        <ListMusic aria-hidden="true" size={22} strokeWidth={1.8} />
+      </span>
+      <strong>Playing Next is empty</strong>
+      <p>
+        Play anything — a song, playlist, or album — and the rest of the queue
+        will appear here.
+      </p>
+    </div>
+  );
+
   // Autoplay rows play on click; they have no edit controls and no drag.
   const renderAutoplayRow = ({ track, index }: QueueEntry): JSX.Element => (
     <li key={`${track.id}-${index}`}>
@@ -490,16 +592,14 @@ export function QueueDrawer(): JSX.Element | null {
         />
       </div>
       {queue.length === 0 ? (
-        <div className="queue-empty empty-state compact">
-          <span className="empty-icon">
-            <ListMusic aria-hidden="true" size={22} strokeWidth={1.8} />
-          </span>
-          <strong>Playing Next is empty</strong>
-          <p>
-            Play anything — a song, playlist, or album — and the rest of the
-            queue will appear here.
-          </p>
-        </div>
+        historySection ? (
+          <div key="empty" ref={scrollRef} className="queue-scroll">
+            {historySection}
+            {emptyQueue}
+          </div>
+        ) : (
+          emptyQueue
+        )
       ) : (
         <>
           <div className="queue-toolbar">
@@ -529,7 +629,8 @@ export function QueueDrawer(): JSX.Element | null {
               </button>
             )}
           </div>
-          <div className="queue-scroll">
+          <div key="queue" ref={scrollRef} className="queue-scroll">
+            {historySection}
             <VirtualList
               items={listEntries}
               getKey={({ track, index }) => `${track.id}-${index}`}

@@ -21,6 +21,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   failNextLibraryPage: null,
   failNextPlaylistAdd: null,
   failPaths: [],
+  favorites: {},
   genreStationPageSize: 0,
   hangAuthorize: false,
   hideQueueSplice: false,
@@ -32,6 +33,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   libraryView: false,
   longLabelDescription: false,
   nativeQueueEdit: false,
+  omitInFavorites: false,
   otherAccount: false,
   pinArtListExpired: false,
   playlistPrepended: false,
@@ -356,6 +358,19 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   configure({ tenThousandPlaylist: true }) serves detail-only playlist
  *   playlist-10000 with 10,000 songs paged 100 at a time; off by default so
  *   no other scenario's lists or counts include it. reset() clears both.
+ *
+ * Favorites (scripts/e2e-library-actions.js): POST and DELETE
+ *   /v1/me/favorites read ids[<type>] from the query. A library song and its
+ *   catalog twin (playParams.catalogId) are one favorite. GET
+ *   /v1/me/library/{songs,albums,playlists}?ids= and
+ *   /v1/catalog/us/{songs,albums,playlists}?ids= with extend=inFavorites answer
+ *   one resource per id. inFavorites is true for a favorite and false once
+ *   removed. An item the favorites store never held has no inFavorites when
+ *   the ratings map rates it, so a configured rating decides, and false when it
+ *   does not. configure({ favorites: { "library-songs:<id>": true } }) replaces
+ *   the store (false means removed); configure({ omitInFavorites: true }) leaves
+ *   the attribute off every answer. reset() clears both. Favorite reads never
+ *   consume failNextLibraryPage.
  *
  * Pinned playlist artwork (scripts/e2e-pin-artwork.js; docs/TESTING.md
  *   "Pinned playlist artwork"): playlist-pin-art has an uploaded cover signed
@@ -855,6 +870,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     seekReleases: [],
     // Keyed `${type}:${id}`, e.g. `library-songs:song-a`; values are 1 or -1.
     ratings: {},
+    // Favorites, and the ones removed since; keyed by favoriteKey().
+    favorites: {},
+    unfavorited: [],
+    omitInFavorites: false,
     libraryAdds: [],
     // The playlist changed on another device; see its tracks route.
     playlistPrepended: false,
@@ -3467,6 +3486,69 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     return undefined;
   };
 
+  // A library song and its catalog twin are one favorite, as on Apple.
+  const favoriteKey = (type, id) => {
+    const catalogId =
+      type === "library-songs"
+        ? resource(id).attributes?.playParams?.catalogId
+        : undefined;
+    return catalogId ? `songs:${catalogId}` : `${type}:${id}`;
+  };
+  const setFavorite = (key, on) => {
+    state.unfavorited = state.unfavorited.filter((entry) => entry !== key);
+    if (on) {
+      state.favorites[key] = true;
+    } else {
+      delete state.favorites[key];
+      state.unfavorited.push(key);
+    }
+  };
+  // The favorites service: POST and DELETE read `ids[<type>]` from the query.
+  const favoritesResponse = (pathname, call) => {
+    if (pathname !== "/v1/me/favorites") return undefined;
+    if (call.method !== "POST" && call.method !== "DELETE") return undefined;
+    for (const [name, value] of Object.entries(call.query ?? {})) {
+      const type = name.match(/^ids\[([\w-]+)\]$/u)?.[1];
+      if (!type) continue;
+      for (const id of String(value).split(",").filter(Boolean)) {
+        setFavorite(favoriteKey(type, id), call.method === "POST");
+      }
+    }
+    return {};
+  };
+  const favoriteFlag = (type, id) => {
+    if (state.omitInFavorites) return undefined;
+    const key = favoriteKey(type, id);
+    if (state.favorites[key] === true) return true;
+    if (state.unfavorited.includes(key)) return false;
+    return state.ratings[`${type}:${id}`] === undefined ? false : undefined;
+  };
+  // Multi-ID reads that ask for the inFavorites attribute, for every type.
+  const favoriteFlagsResponse = (pathname, path, call) => {
+    const match = pathname.match(
+      /^\/v1\/(me\/library|catalog\/us)\/(songs|albums|playlists)$/u,
+    );
+    if (!match || (call.method ?? "GET") !== "GET") return undefined;
+    const params = requestParams(path, call);
+    if (
+      params.ids === undefined ||
+      !listParam(params.extend).includes("inFavorites")
+    ) {
+      return undefined;
+    }
+    const type = match[1] === "me/library" ? `library-${match[2]}` : match[2];
+    return {
+      data: listParam(params.ids).map((id) => {
+        const flag = favoriteFlag(type, id);
+        return {
+          id,
+          type,
+          attributes: flag === undefined ? {} : { inFavorites: flag },
+        };
+      }),
+    };
+  };
+
   const libraryResponse = (pathname, call) => {
     if (pathname !== "/v1/me/library" || call.method !== "POST")
       return undefined;
@@ -3823,8 +3905,11 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     const mutation =
       ratingResponse(pathname, call) ??
       libraryResponse(pathname, call) ??
+      favoritesResponse(pathname, call) ??
       playlistMutationResponse(pathname, call);
     if (mutation) return mutation;
+    const flags = favoriteFlagsResponse(pathname, path, call);
+    if (flags !== undefined) return flags;
     const pinArt = pinArtResponse(pathname, path, call);
     if (pinArt !== undefined) return pinArt;
     const artwork = artworkGridResponse(pathname, path, call);
@@ -4257,6 +4342,8 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     if (
       failingPage &&
       request.method === "GET" &&
+      // A favorites read is a lookup, not a library page.
+      params.extend !== "inFavorites" &&
       pathText.includes(failingPage.path)
     ) {
       if (failingPage.once) state.failNextLibraryPage = null;
@@ -5209,6 +5296,18 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           ]),
         );
       }
+      if (Object.prototype.hasOwnProperty.call(options, "favorites")) {
+        // Replaces the store; keys are `${type}:${id}`, false means removed.
+        state.favorites = {};
+        state.unfavorited = [];
+        for (const [key, on] of Object.entries(options.favorites ?? {})) {
+          const [type, ...id] = String(key).split(":");
+          setFavorite(favoriteKey(type, id.join(":")), on === true);
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "omitInFavorites")) {
+        state.omitInFavorites = options.omitInFavorites === true;
+      }
       if (Object.prototype.hasOwnProperty.call(options, "artworkTemplate")) {
         state.artworkTemplate = String(options.artworkTemplate ?? "");
       }
@@ -5398,6 +5497,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       state.holdSeek = false;
       releaseHeldSeeks();
       state.ratings = {};
+      state.favorites = {};
+      state.unfavorited = [];
+      state.omitInFavorites = false;
       state.libraryAdds = [];
       state.librarySize = 0;
       state.libraryView = false;
@@ -5788,6 +5890,8 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           nativeQueueEdit: state.nativeQueueEdit,
           playlistPrepended: state.playlistPrepended,
           ratings: clone(state.ratings),
+          favorites: clone(state.favorites),
+          omitInFavorites: state.omitInFavorites,
           rejectPlayLater: state.rejectPlayLater,
           setQueueDelayMs: state.setQueueDelayMs,
           unplayableIds: clone(state.unplayableIds),

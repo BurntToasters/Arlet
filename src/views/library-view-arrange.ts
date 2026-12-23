@@ -13,7 +13,11 @@ export function ratingTargetOf(
   resource: ResourceLike,
   section: LibrarySection,
 ): RatingTarget {
-  return { type: resource.type ?? `library-${section}`, id: resource.id };
+  return {
+    type: resource.type ?? `library-${section}`,
+    id: resource.id,
+    ...(resource.catalogId ? { catalogId: resource.catalogId } : {}),
+  };
 }
 
 export function ratingKeyFor(

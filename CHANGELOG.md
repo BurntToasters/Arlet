@@ -26,14 +26,21 @@ Arlet! An Apple Music client for Windows built on Tauri V2!
 ## Changes in `v0.5.1-beta.1:`
 
 - **NEW - Single-key shortcuts switch:** Settings can now turn off the M and ? shortcuts.
+- **NEW - Apple Music links:** Paste a link to a song, album, artist, playlist, station, or curator into Search to open it. A song link opens its album, a station plays, and a link you type opens when you press Enter. These links are not searched or kept in recent searches, and other Apple Music links show a short message.
+- **NEW - Keep your queued songs:** When songs added with Play next or Play later have not played yet, starting something else now asks whether to keep them, clear them, or cancel. Keep puts them right after the first song of your new choice. For a station you can only clear them or cancel.
+- **NEW - History in Playing Next:** Up to 50 songs from earlier queues are listed above the queue. Select one to play it and keep your queue. History is emptied when you quit Arlet or sign out.
+- **Fix:** Favorite now adds to your Apple Music favorites, so a favorite reaches Favorite Songs in Apple Music. An item that an older Arlet only rated, and that is not in your favorites, shows no star until you favorite it again. Undoing a favorite uses a request Apple has not documented; if it stops working, Arlet tells you to remove the favorite in Apple Music.
 - **Fix:** Saved library lists are no longer cut to their first 100 items, so your whole library is there offline. Playlists with 10,000 songs or more are no longer cut off at 9,999, and saving large libraries is faster.
 - **Fix:** An album, artist, or playlist that fails to load now says so and offers Try again, and an empty playlist reads as empty.
 - **Fix:** Choosing a song far down a long queue no longer cuts off the rest of the playlist, and a network error no longer drops songs that are still waiting before Arlet has tried them again. Playing a song that appears more than once starts the copy you picked.
 - **Fix:** Clear Playing Next now works, including on a restored queue, instead of showing an error.
-- **Fix:** Starting something else while music is still loading now plays your latest choice, Next, Remove, and row clicks made meanwhile act on the new queue, and a Play that fails shows what is really playing.
+- **Fix:** Starting something else while music is still loading now plays your latest choice, Next, Remove, and row clicks made meanwhile act on the new queue, and a Play that fails shows what is really playing. A Play or station that fails brings your old queue back with the songs still waiting to be added. If Apple Music takes the new list but does not start it, the whole list stays for your next Play.
 - **Fix:** A restored queue is no longer emptied by changing Shuffle, Autoplay, or Explicit content before pressing Play, and Shuffle and Previous behave correctly after a long pause. Turning off Resume where I left off keeps the queue on screen playable.
 - **Fix:** Shuffle on an album or playlist now works while a station is playing.
-- **Fix:** Play later adds songs at the very end of a long playlist that is still loading, Move down no longer puts a song behind the Autoplay songs, and uploaded songs added to the queue can be saved to a playlist.
+- **Fix:** Play later adds songs at the very end of a long playlist that is still loading, Move down no longer puts a song behind the Autoplay songs, and uploaded songs added to the queue can be saved to a playlist. Play later adds every song of a very large album or playlist, and Play next adds the first 500 and says so.
+- **Fix:** With Repeat All on, starting the last song of a list of more than 100 songs now repeats the whole list, not just its first 100 songs.
+- **Fix:** The saved queue now holds up to 5,000 songs instead of 500.
+- **Fix:** Browse and Radio load again when you open them after 15 minutes. What is on screen stays while they load, also if loading fails.
 - **Fix:** With Explicit content set to Clean, long playlists keep looking for a clean song past the first 100 songs, Shuffle finds a clean song wherever it is in the list, a restored queue no longer starts the next clean song partway through, and pressing Play while the queue is being filtered keeps the new queue. Turning Clean on no longer restarts the current song, later songs are no longer lost, and checking songs is faster.
 - **Fix:** Saving a long queue or adding many songs to a playlist stops if the Apple Music account changes partway, and tells you how many songs were saved. The remaining songs are no longer sent with the new account. A save that fails after you close its window is still reported.
 - **Fix:** Cancelling Sign in again and retrying no longer clears your cached library, pinned playlists, and saved queue at the next start when every attempt fails. Quitting while the Apple sign-in window is open no longer clears them either.
@@ -62,7 +69,7 @@ Arlet! An Apple Music client for Windows built on Tauri V2!
 - **Security:** Signing out erases your account data from the cache file, pasting works only while Arlet is in front, and an update installs only when its signed version matches the version offered.
 - **Codebase:** The beta update feed changes only after GitHub confirms the beta release is public, so beta users are no longer offered an update that cannot be downloaded yet.
 - **Codebase:** Publishing now requires proof that every registered E2E scenario ran, finished, and left the app ready for the next one. A new weekly check watches the update feed and dependency advisories.
-- **Testing:** Extended the E2E scenarios for account changes during saves, overlapping sign-ins, duplicate songs, Clean playback, long queues, restored queues, library paging and caching, errors from Apple Music, Windows behavior, and accessibility. E2E runs no longer record or replace your clipboard.
+- **Testing:** Extended the E2E scenarios for account changes during saves, overlapping sign-ins, duplicate songs, Clean playback, long queues, restored queues, library paging and caching, errors from Apple Music, Windows behavior, accessibility, favorites, Apple Music links, queued songs, History, and reopening Browse and Radio. E2E runs no longer record or replace your clipboard.
 - **PKG:** Updated to Tauri 2.13.1 and other packages.
 
 ## Changes in `v0.5.0:`

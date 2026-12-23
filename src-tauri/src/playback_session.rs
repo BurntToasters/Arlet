@@ -1,11 +1,13 @@
-//! Local-only playback queue snapshot, restored paused after restart.
+//! Local-only playback queue snapshot, restored paused after restart. The song
+//! list is one file; the place in it, saved far more often, is a second one.
 
 use serde_json::Value;
 
 static SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-const MAX_SESSION_BYTES: usize = 256 * 1024;
-const MAX_SESSION_ITEMS: usize = 500;
+const MAX_SESSION_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SESSION_ITEMS: usize = 5_000;
+const MAX_POSITION_BYTES: usize = 1024;
 pub const PLAYBACK_SESSION_SCHEMA_VERSION: u64 = 1;
 
 fn lock_session() -> Result<std::sync::MutexGuard<'static, ()>, String> {
@@ -17,6 +19,10 @@ fn lock_session() -> Result<std::sync::MutexGuard<'static, ()>, String> {
 fn session_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let dir = crate::app_paths::data_dir(app)?;
     Ok(dir.join("playback-session.json"))
+}
+
+fn position_path(session: &std::path::Path) -> std::path::PathBuf {
+    session.with_file_name("playback-position.json")
 }
 
 fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -52,6 +58,61 @@ fn validate_session_json(json: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The place in one saved list, named by that list's `savedAt`.
+struct Position {
+    saved_at: u64,
+    index: u64,
+    seconds: f64,
+}
+
+fn parse_position(json: &str) -> Result<Position, String> {
+    if json.len() > MAX_POSITION_BYTES {
+        return Err(format!(
+            "Playback position too large ({} bytes, max {MAX_POSITION_BYTES})",
+            json.len()
+        ));
+    }
+    let value: Value =
+        serde_json::from_str(json).map_err(|e| format!("Invalid playback position JSON: {e}"))?;
+    if value.get("schemaVersion").and_then(Value::as_u64) != Some(PLAYBACK_SESSION_SCHEMA_VERSION) {
+        return Err("Invalid playback position JSON: unsupported schemaVersion".to_string());
+    }
+    let saved_at = value.get("savedAt").and_then(Value::as_u64);
+    let index = value
+        .get("index")
+        .and_then(Value::as_u64)
+        .filter(|index| *index < MAX_SESSION_ITEMS as u64);
+    let seconds = value
+        .get("positionSeconds")
+        .and_then(Value::as_f64)
+        .filter(|seconds| *seconds >= 0.0);
+    match (saved_at, index, seconds) {
+        (Some(saved_at), Some(index), Some(seconds)) => Ok(Position {
+            saved_at,
+            index,
+            seconds,
+        }),
+        _ => Err("Invalid playback position JSON: missing or invalid field".to_string()),
+    }
+}
+
+/// The list with the newer place, or unchanged when the position file is
+/// missing, damaged or belongs to another list.
+fn apply_position(session: String, position: Option<&str>) -> String {
+    let Some(position) = position.and_then(|text| parse_position(text).ok()) else {
+        return session;
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(&session) else {
+        return session;
+    };
+    if value.get("savedAt").and_then(Value::as_u64) != Some(position.saved_at) {
+        return session;
+    }
+    value["index"] = position.index.into();
+    value["positionSeconds"] = position.seconds.into();
+    value.to_string()
+}
+
 /// Returns the first copy that validates: the main file, then the backup.
 fn select_session(main: Option<&str>, backup: Option<&str>) -> Option<String> {
     [main, backup]
@@ -62,39 +123,49 @@ fn select_session(main: Option<&str>, backup: Option<&str>) -> Option<String> {
 }
 
 /// Oversized or unreadable files count as missing, so a bad file never blocks startup.
-fn read_capped(path: &std::path::Path) -> Option<String> {
+fn read_capped(path: &std::path::Path, max_bytes: usize) -> Option<String> {
     let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > MAX_SESSION_BYTES as u64 {
+    if metadata.len() > max_bytes as u64 {
         return None;
     }
     std::fs::read_to_string(path).ok()
 }
 
 fn read_session_text(path: &std::path::Path) -> Option<String> {
-    let main = read_capped(path);
-    let backup = read_capped(&backup_path(path));
-    select_session(main.as_deref(), backup.as_deref())
+    let main = read_capped(path, MAX_SESSION_BYTES);
+    let backup = read_capped(&backup_path(path), MAX_SESSION_BYTES);
+    let session = select_session(main.as_deref(), backup.as_deref())?;
+    let position = read_capped(&position_path(path), MAX_POSITION_BYTES);
+    Some(apply_position(session, position.as_deref()))
 }
 
 fn write_session_text(path: &std::path::Path, json: &str) -> Result<(), String> {
     validate_session_json(json)?;
     // Only a valid current file may replace the backup, so a corrupt save
     // never erases the last good copy.
-    if read_capped(path).is_some_and(|content| validate_session_json(&content).is_ok()) {
+    if read_capped(path, MAX_SESSION_BYTES)
+        .is_some_and(|content| validate_session_json(&content).is_ok())
+    {
         let _ = std::fs::copy(path, backup_path(path));
     }
     crate::settings::atomic_write_text(path, json)
 }
 
+fn write_position_text(path: &std::path::Path, json: &str) -> Result<(), String> {
+    parse_position(json)?;
+    crate::settings::atomic_write_text(path, json)
+}
+
 fn remove_session_files(path: &std::path::Path) -> Result<(), String> {
-    let backup = backup_path(path);
-    // An interrupted save leaves its temp file, which holds account data too.
-    let temporary = path.with_extension("json.tmp");
     let mut failures = Vec::new();
-    for file in [path, backup.as_path(), temporary.as_path()] {
-        if let Err(error) = std::fs::remove_file(file) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                failures.push(error.to_string());
+    for saved in [path.to_path_buf(), position_path(path)] {
+        // An interrupted save leaves its temp file, which holds account data too.
+        let temporary = saved.with_extension("json.tmp");
+        for file in [backup_path(&saved), temporary, saved] {
+            if let Err(error) = std::fs::remove_file(file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    failures.push(error.to_string());
+                }
             }
         }
     }
@@ -115,6 +186,12 @@ pub fn load_playback_session(app: tauri::AppHandle) -> Result<Option<String>, St
 pub fn save_playback_session(app: tauri::AppHandle, json: String) -> Result<(), String> {
     let _guard = lock_session()?;
     write_session_text(&session_path(&app)?, &json)
+}
+
+#[tauri::command(async)]
+pub fn save_playback_position(app: tauri::AppHandle, json: String) -> Result<(), String> {
+    let _guard = lock_session()?;
+    write_position_text(&position_path(&session_path(&app)?), &json)
 }
 
 #[tauri::command(async)]

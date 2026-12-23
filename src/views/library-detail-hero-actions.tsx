@@ -15,8 +15,16 @@ import type { ResourceLike } from "./LibraryView.tsx";
 import { act, run } from "./library-detail-helpers.ts";
 
 /** The rating target the context menu builds for a page of this kind. */
-function ratingTargetFor(kind: "album" | "playlist", id: string): RatingTarget {
-  return { type: kind === "album" ? "albums" : "playlists", id };
+function ratingTargetFor(
+  kind: "album" | "playlist",
+  id: string,
+  catalogId?: string,
+): RatingTarget {
+  return {
+    type: kind === "album" ? "albums" : "playlists",
+    id,
+    ...(catalogId ? { catalogId } : {}),
+  };
 }
 
 /** Favorite, Add to library and Pin for an album or playlist header. */
@@ -34,7 +42,7 @@ export function DetailHeroActions({
   /** Writes to Apple Music need an authorized session that is not offline. */
   online: boolean;
 }): JSX.Element {
-  const ratingTarget = ratingTargetFor(kind, id);
+  const ratingTarget = ratingTargetFor(kind, id, resource.catalogId);
   const key = ratingKeyOf(ratingTarget);
   const favorite = useAppSelector(
     (state) => key !== undefined && state.ratings[key] === 1,

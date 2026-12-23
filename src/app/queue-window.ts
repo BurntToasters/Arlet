@@ -1,5 +1,4 @@
 import type { Track } from "../domain/music.ts";
-import { randomIndex } from "./collection-playback.ts";
 
 /**
  * MusicKit fetches every queued song from Apple, 16 per request, before Play
@@ -52,6 +51,20 @@ export function nearestTrackIndex(
   return nearest;
 }
 
+/** Uniform random index in [0, length) from the platform CSPRNG. */
+export function randomIndex(length: number): number {
+  // Values past the last whole multiple of `length` are redrawn, so the
+  // modulo below has no bias toward low indexes.
+  const limit = 2 ** 32 - (2 ** 32 % length);
+  const values = new Uint32Array(1);
+  let value = 0;
+  do {
+    crypto.getRandomValues(values);
+    value = values[0] ?? 0;
+  } while (value >= limit);
+  return value % length;
+}
+
 /** Fisher-Yates over a copy. */
 export function shuffledCopy<T>(items: readonly T[]): T[] {
   const result = [...items];
@@ -78,6 +91,11 @@ export interface PlayOptions {
   keepCollection?: boolean;
   /** Position to continue the chosen song from. */
   resumeSeconds?: number;
+  /**
+   * Called when the Play fails but its list stays on screen, with the token
+   * its later pages join by.
+   */
+  onListKept?: (token: number) => void;
 }
 
 /**

@@ -73,8 +73,10 @@ export interface ControllerAccountDependencies {
   discovery: Pick<ReturnType<typeof createDiscovery>, "resetAccount">;
   playback: Pick<
     ReturnType<typeof createPlayback>,
-    "cancelPendingPlayback" | "clearContinuation"
+    "cancelPendingPlayback" | "clearContinuation" | "forgetQueueMemory"
   >;
+  /** Closes the queued songs question and drops its answer. */
+  queueGate: { reset(): void };
   collections: Pick<ReturnType<typeof createCollectionPlayback>, "invalidate">;
   sleepTimer: Pick<ReturnType<typeof createSleepTimer>, "cancel">;
   streamRelease: Pick<
@@ -150,6 +152,7 @@ export function createControllerAccount(
     sleepTimer,
     streamRelease,
     trackNavigation,
+    queueGate,
   } = deps;
 
   /** Bumped on sign-in and sign-out; work started earlier must not land. */
@@ -178,6 +181,7 @@ export function createControllerAccount(
    */
   const resetAccountScope = (): void => {
     accountGeneration += 1;
+    queueGate.reset();
     collections.invalidate();
     ratings.reset();
     discovery.resetAccount();
@@ -186,6 +190,7 @@ export function createControllerAccount(
     sleepTimer.cancel();
     streamRelease.cancel();
     playback.clearContinuation();
+    playback.forgetQueueMemory();
     // Library artist mappings belong to the previous account.
     deps.resetStations();
     trackNavigation.clear();

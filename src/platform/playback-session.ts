@@ -31,6 +31,17 @@ export async function savePlaybackSessionPayload(
   });
 }
 
+export async function savePlaybackPositionPayload(
+  json: string,
+  invokeFn: InvokeFunction = invoke as InvokeFunction,
+): Promise<void> {
+  await writeQueue(async () => {
+    assertAccountDataAvailable("queue");
+    await invokeFn("save_playback_position", { json });
+    assertAccountDataAvailable("queue");
+  });
+}
+
 export async function deletePlaybackSessionPayload(
   invokeFn: InvokeFunction = invoke as InvokeFunction,
 ): Promise<void> {

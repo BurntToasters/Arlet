@@ -2,13 +2,20 @@ import {
   reportActionError,
   reportNotice,
 } from "../components/action-errors.ts";
-import { resolveMusicKitMusicRequest } from "../musickit/catalog.ts";
 import {
+  resolveMusicKitMusicRequest,
+  resolveStorefront,
+} from "../musickit/catalog.ts";
+import {
+  addFavorites,
   addToLibrary as addToLibraryRequest,
   clearRating,
+  getFavoriteFlags,
   getRatings,
+  removeFavorites,
   setRating as putRating,
   type AddToLibraryIds,
+  type FavoriteRef,
   type MusicRequest,
   type RatingResourceType,
 } from "../musickit/library.ts";
@@ -34,6 +41,8 @@ import {
 export interface RatingTarget {
   type: string;
   id: string;
+  /** The catalog twin's ID, when the source knows it. Favorites are sent with it. */
+  catalogId?: string;
 }
 
 export type RatableKind = "songs" | "albums" | "playlists";
@@ -97,6 +106,64 @@ function trimCache(
 const RATING_BATCH_IDS = 100;
 // A whole library asks for a hundred batches, and Apple answers a burst with 429.
 const RATING_CONCURRENCY = 4;
+const FAVORITE_BATCH_IDS = 100;
+// Apple takes fewer ids in one catalog playlists request.
+const CATALOG_PLAYLIST_IDS = 25;
+// Apple answers 202 before a change is done; reads may lag for this long.
+const FRESH_WRITE_MS = 60_000;
+const CANNOT_REMOVE_FAVORITE =
+  "Arlet couldn't remove this favorite. Remove it in Apple Music.";
+
+/** Runs one request of a write or lookup, at once or behind a limiter. */
+type Slot = <T>(task: () => Promise<T>) => Promise<T>;
+const direct: Slot = (task) => task();
+
+/** One key's change, claimed in click order. */
+interface Claim {
+  key: string;
+  type: RatingResourceType;
+  id: string;
+  /** What the favorites service is sent for this item. */
+  favorite: FavoriteRef;
+  generation: number;
+  /** The value shown when the change was made; undefined when unknown. */
+  from: RatingValue | undefined;
+}
+
+interface Failure {
+  claim: Claim;
+  error: unknown;
+}
+
+function chunksOf<T>(list: readonly T[], size: number): T[][] {
+  return Array.from({ length: Math.ceil(list.length / size) }, (_, index) =>
+    list.slice(index * size, (index + 1) * size),
+  );
+}
+
+/** The catalog item when its ID is known, otherwise the library item. */
+function favoriteRef(
+  target: RatingTarget,
+  type: RatingResourceType,
+): FavoriteRef {
+  const catalogId = target.catalogId?.trim();
+  return catalogId && !/^[ilp]\./u.test(catalogId)
+    ? {
+        type: type.replace(/^library-/u, "") as RatingResourceType,
+        id: catalogId,
+      }
+    : { type, id: target.id };
+}
+
+/** A favorite wins over a rating; without the flag the rating decides. */
+function mergedValue(
+  rating: RatingValue,
+  favorite: boolean | undefined,
+): RatingValue {
+  if (favorite === true) return 1;
+  if (rating === -1) return -1;
+  return favorite === false ? 0 : rating;
+}
 
 /** Runs at most `limit` tasks at once, the rest in call order. */
 function createLimiter(
@@ -144,6 +211,7 @@ export function trackRatingTarget(track: Track): RatingTarget {
   return {
     type: resourceTypeForId(track.id, track.resourceType),
     id: track.id,
+    ...(track.catalogId ? { catalogId: track.catalogId } : {}),
   };
 }
 
@@ -167,6 +235,11 @@ export function createRatings(
   const generations = new Map<string, number>();
   // Last server-confirmed value per key, the rollback target.
   const settled = new Map<string, RatingValue>();
+  // The rating alone, as last read or written. An old Arlet favorite is 1.
+  const rated = new Map<string, RatingValue>();
+  // Writes Apple may not show in reads yet.
+  const fresh = new Map<string, { value: RatingValue; until: number }>();
+  let favoritesLogged = false;
   // Lookups in flight per key, so repeated opens share one GET. Ratings are
   // never reused from earlier lookups: another device may have changed them.
   // Cleared by reset(), which runs on sign-in and sign-out.
@@ -226,6 +299,51 @@ export function createRatings(
     return lookup;
   };
 
+  const contradictsWrite = (key: string, value: RatingValue): boolean => {
+    const write = fresh.get(key);
+    return (
+      write !== undefined && Date.now() < write.until && write.value !== value
+    );
+  };
+
+  /** The `inFavorites` flags Apple gives. A failed read gives none. */
+  const readFavorites = async (
+    type: RatingResourceType,
+    ids: readonly string[],
+    accountAtStart: number,
+    slot: Slot,
+  ): Promise<Map<string, boolean>> => {
+    const flags = new Map<string, boolean>();
+    const size = type === "playlists" ? CATALOG_PLAYLIST_IDS : RATING_BATCH_IDS;
+    await Promise.all(
+      chunksOf(ids, size).map((chunk) =>
+        slot(async () => {
+          if (accountGeneration !== accountAtStart) return;
+          try {
+            const storefront = type.startsWith("library-")
+              ? ""
+              : await resolveStorefront(context.requireMusic());
+            const answer = await getFavoriteFlags(
+              request(),
+              type,
+              chunk,
+              storefront,
+            );
+            if (accountGeneration !== accountAtStart) return;
+            for (const [id, flag] of answer) flags.set(id, flag);
+          } catch (error) {
+            // Apple answers 404 when it knows none of the ids.
+            if (httpStatusOf(error) === 404) return;
+            if (accountGeneration !== accountAtStart || favoritesLogged) return;
+            favoritesLogged = true;
+            context.log(`Favorites lookup failed: ${safeErrorMessage(error)}`);
+          }
+        }),
+      ),
+    );
+    return flags;
+  };
+
   const fetchRatingNow = async (
     target: RatingTarget,
     type: RatingResourceType,
@@ -233,34 +351,38 @@ export function createRatings(
     accountAtStart: number,
   ): Promise<void> => {
     const ratingGeneration = generations.get(key) ?? 0;
-    const isCurrent = (): boolean =>
-      accountGeneration === accountAtStart &&
-      (loadKey === key || playingKey === key);
-    // Shows a value only if no newer change, and no unsettled write, owns the
-    // key. Returns whether it was shown.
-    const apply = (value: RatingValue): boolean => {
+    const isCurrent = (): boolean => loadKey === key || playingKey === key;
+    // Shows a value only if no newer change, and no unsettled or fresh write,
+    // owns the key.
+    const apply = (rating: RatingValue, favorite?: boolean): void => {
       if (
-        !isCurrent() ||
+        accountGeneration !== accountAtStart ||
         inFlight.has(key) ||
         (generations.get(key) ?? 0) !== ratingGeneration
       ) {
-        return false;
-      }
-      remember(settled, key, value);
-      setRating(key, value);
-      return true;
-    };
-    try {
-      const values = await getRatings(request(), type, [target.id]);
-      failed.delete(key);
-      apply(values.get(target.id) ?? 0);
-    } catch (error) {
-      // Apple answers 404 when the item has no rating.
-      if (httpStatusOf(error) === 404) {
-        failed.delete(key);
-        apply(0);
         return;
       }
+      remember(rated, key, rating);
+      const value = mergedValue(rating, favorite);
+      if (!isCurrent() || contradictsWrite(key, value)) return;
+      remember(settled, key, value);
+      setRating(key, value);
+    };
+    try {
+      const [rating, favorites] = await Promise.all([
+        getRatings(request(), type, [target.id]).then(
+          (values) => values.get(target.id) ?? 0,
+          (error: unknown) => {
+            // Apple answers 404 when the item has no rating.
+            if (httpStatusOf(error) === 404) return 0 as const;
+            throw error;
+          },
+        ),
+        readFavorites(type, [target.id], accountAtStart, direct),
+      ]);
+      failed.delete(key);
+      apply(rating, favorites.get(target.id));
+    } catch (error) {
       markFailed(key);
       context.log(`Rating lookup failed: ${safeErrorMessage(error)}`);
     }
@@ -289,19 +411,21 @@ export function createRatings(
    * Claims a key for a new write, before the new value is shown. The caller
    * trims the caches once after its claims.
    */
-  const claim = (key: string): number => {
+  const claim = (target: RatingTarget, type: RatingResourceType): Claim => {
+    const key = ratingKey(type, target.id);
+    const from = getState().ratings[key];
     const generation = (generations.get(key) ?? 0) + 1;
     generations.delete(key);
     generations.set(key, generation);
     // With no write in flight, the displayed value is the server's value.
     // No displayed value means unknown, not "no rating".
     if (!inFlight.has(key)) {
-      const shown = getState().ratings[key];
       settled.delete(key);
-      if (shown !== undefined) settled.set(key, shown);
+      if (from !== undefined) settled.set(key, from);
     }
     inFlight.set(key, (inFlight.get(key) ?? 0) + 1);
-    return generation;
+    const favorite = favoriteRef(target, type);
+    return { key, type, id: target.id, favorite, generation, from };
   };
 
   const trimClaimed = (keep: string): void => {
@@ -310,58 +434,199 @@ export function createRatings(
   };
 
   /**
-   * Sends a claimed write after the earlier ones for the key, and rolls the
-   * shown value back if it fails. Resolves with the failure, if any.
+   * Runs `send` after the earlier writes for every claimed key. A failed key
+   * shows what the server last had, unless a newer change owns it.
    */
   const queueWrite = async (
-    target: RatingTarget,
-    type: RatingResourceType,
-    value: RatingValue,
-    generation: number,
-    slot: <T>(task: () => Promise<T>) => Promise<T> = (task) => task(),
-  ): Promise<{ error: unknown } | undefined> => {
+    claims: readonly Claim[],
+    send: () => Promise<readonly Failure[]>,
+  ): Promise<readonly Failure[]> => {
     const accountAtStart = accountGeneration;
-    const key = ratingKey(type, target.id);
-    let failure: { error: unknown } | undefined;
-    const write = (tails.get(key) ?? Promise.resolve()).then(async () => {
+    let failures: readonly Failure[] = [];
+    const earlier = claims.map(({ key }) => tails.get(key));
+    const write = Promise.all(earlier).then(async () => {
       if (accountGeneration !== accountAtStart) return;
-      try {
-        await slot(async () => {
-          if (accountGeneration !== accountAtStart) return;
-          if (value === 0) {
-            await clearRating(request(), type, target.id);
-          } else {
-            await putRating(request(), type, target.id, value);
-          }
-        });
-        if (accountGeneration === accountAtStart) settled.set(key, value);
-      } catch (error) {
-        if (accountGeneration !== accountAtStart) return;
-        if (generations.get(key) === generation) {
-          setRatings([[key, settled.get(key)]]);
-        }
+      const result = await send();
+      if (accountGeneration !== accountAtStart) return;
+      failures = result;
+      setRatings(
+        result
+          .filter(
+            ({ claim }) => generations.get(claim.key) === claim.generation,
+          )
+          .map(({ claim }) => [claim.key, settled.get(claim.key)]),
+      );
+      for (const error of new Set(result.map((failure) => failure.error))) {
         context.log(`Rating update failed: ${safeErrorMessage(error)}`);
-        failure = { error };
-      } finally {
-        if (accountGeneration === accountAtStart) {
-          const remaining = (inFlight.get(key) ?? 1) - 1;
-          if (remaining > 0) inFlight.set(key, remaining);
-          else {
-            inFlight.delete(key);
-            // The rollback target only matters while a write is in flight.
-            // `generations` stays: it still fences older lookups.
-            settled.delete(key);
-          }
+      }
+      for (const { key } of claims) {
+        const remaining = (inFlight.get(key) ?? 1) - 1;
+        if (remaining > 0) inFlight.set(key, remaining);
+        else {
+          inFlight.delete(key);
+          // The rollback target only matters while a write is in flight.
+          // `generations` stays: it still fences older lookups.
+          settled.delete(key);
         }
       }
     });
-    tails.set(key, write);
+    for (const { key } of claims) tails.set(key, write);
     // Settled chains are not kept for the rest of the session.
     void write.then(() => {
-      if (tails.get(key) === write) tails.delete(key);
+      for (const { key } of claims) {
+        if (tails.get(key) === write) tails.delete(key);
+      }
     });
     await write;
-    return failure;
+    return failures;
+  };
+
+  /** One request of a write; never sent for a replaced account. */
+  const sendWrite = (
+    slot: Slot,
+    accountAtStart: number,
+    send: (music: MusicRequest) => Promise<void>,
+  ): Promise<void> =>
+    slot(async () => {
+      if (accountGeneration !== accountAtStart) {
+        throw new Error("The account changed.");
+      }
+      await send(request());
+    });
+
+  /** Records what the server has after an accepted write. */
+  const confirm = (
+    key: string,
+    value: RatingValue,
+    accountAtStart: number,
+  ): void => {
+    if (accountGeneration !== accountAtStart) return;
+    settled.set(key, value);
+    remember(fresh, key, { value, until: Date.now() + FRESH_WRITE_MS });
+  };
+
+  const dropRating = async (
+    claimed: Claim,
+    slot: Slot,
+    accountAtStart: number,
+  ): Promise<void> => {
+    await sendWrite(slot, accountAtStart, (music) =>
+      clearRating(music, claimed.type, claimed.id),
+    );
+    if (accountGeneration !== accountAtStart) return;
+    remember(rated, claimed.key, 0);
+    confirm(claimed.key, 0, accountAtStart);
+  };
+
+  const dropFavorite = async (
+    claimed: Claim,
+    slot: Slot,
+    accountAtStart: number,
+  ): Promise<void> => {
+    try {
+      await sendWrite(slot, accountAtStart, (music) =>
+        removeFavorites(music, [claimed.favorite]),
+      );
+    } catch (error) {
+      const status = httpStatusOf(error);
+      if (status !== 404 && status !== 405) throw error;
+      throw new Error(CANNOT_REMOVE_FAVORITE);
+    }
+    confirm(claimed.key, 0, accountAtStart);
+  };
+
+  /** Dislike, remove dislike, or undo favorite for one item. */
+  const change = async (
+    claimed: Claim,
+    value: 0 | -1,
+    slot: Slot,
+    accountAtStart: number,
+  ): Promise<void> => {
+    const had = settled.get(claimed.key);
+    if (value === -1) {
+      if (had === 1) await dropFavorite(claimed, slot, accountAtStart);
+      await sendWrite(slot, accountAtStart, (music) =>
+        putRating(music, claimed.type, claimed.id, -1),
+      );
+      if (accountGeneration !== accountAtStart) return;
+      remember(rated, claimed.key, -1);
+      confirm(claimed.key, -1, accountAtStart);
+      return;
+    }
+    if ((had ?? claimed.from) !== 1) {
+      await dropRating(claimed, slot, accountAtStart);
+      return;
+    }
+    await dropFavorite(claimed, slot, accountAtStart);
+    // A rating of 1 from an older Arlet would keep the star.
+    const rating = rated.get(claimed.key);
+    if (rating !== undefined && rating !== 1) return;
+    try {
+      await dropRating(claimed, slot, accountAtStart);
+    } catch (error) {
+      if (httpStatusOf(error) !== 404) throw error;
+    }
+  };
+
+  /** One favorites request for the claims, after clearing their dislikes. */
+  const addFavorite = async (
+    claims: readonly Claim[],
+    slot: Slot,
+    accountAtStart: number,
+  ): Promise<readonly Failure[]> => {
+    const failures: Failure[] = [];
+    const ready: Claim[] = [];
+    await Promise.all(
+      claims.map(async (claimed) => {
+        try {
+          if (settled.get(claimed.key) === -1) {
+            await dropRating(claimed, slot, accountAtStart);
+          }
+          ready.push(claimed);
+        } catch (error) {
+          failures.push({ claim: claimed, error });
+        }
+      }),
+    );
+    if (ready.length === 0) return failures;
+    try {
+      await sendWrite(slot, accountAtStart, (music) =>
+        addFavorites(
+          music,
+          ready.map(({ favorite }) => favorite),
+        ),
+      );
+      for (const { key } of ready) confirm(key, 1, accountAtStart);
+    } catch (error) {
+      for (const claimed of ready) failures.push({ claim: claimed, error });
+    }
+    return failures;
+  };
+
+  /** Queues the requests that give every claimed key `value`. */
+  const write = async (
+    claims: readonly Claim[],
+    value: RatingValue,
+    slot: Slot,
+  ): Promise<readonly Failure[]> => {
+    const accountAtStart = accountGeneration;
+    if (value === 1) {
+      const batches = chunksOf(claims, FAVORITE_BATCH_IDS).map((batch) =>
+        queueWrite(batch, () => addFavorite(batch, slot, accountAtStart)),
+      );
+      return (await Promise.all(batches)).flat();
+    }
+    const single = claims.map((claimed) =>
+      queueWrite([claimed], async () => {
+        try {
+          await change(claimed, value, slot, accountAtStart);
+          return [];
+        } catch (error) {
+          return [{ claim: claimed, error }];
+        }
+      }),
+    );
+    return (await Promise.all(single)).flat();
   };
 
   const rate = async (
@@ -373,11 +638,10 @@ export function createRatings(
       reportActionError(new Error("This item cannot be rated."));
       return;
     }
-    const key = ratingKey(type, target.id);
-    const generation = claim(key);
-    trimClaimed(key);
-    setRating(key, value);
-    const failure = await queueWrite(target, type, value, generation);
+    const claimed = claim(target, type);
+    trimClaimed(claimed.key);
+    setRating(claimed.key, value);
+    const [failure] = await write([claimed], value, direct);
     if (failure) reportActionError(failure.error);
   };
 
@@ -406,20 +670,14 @@ export function createRatings(
       );
       return;
     }
-    const claimed = [...wanted].map(([key, item]) => ({
-      ...item,
-      key,
-      generation: claim(key),
-    }));
+    const claimed = [...wanted.values()].map(({ target, type }) =>
+      claim(target, type),
+    );
     trimClaimed("");
     setRatings(claimed.map(({ key }) => [key, value]));
-    const results = await Promise.all(
-      claimed.map(({ target, type, generation }) =>
-        queueWrite(target, type, value, generation, bulkSlot),
-      ),
-    );
+    const failures = await write(claimed, value, bulkSlot);
     if (accountGeneration !== accountAtStart) return;
-    const failed = results.filter((result) => result !== undefined).length;
+    const failed = failures.length;
     const total = claimed.length;
     const items = total === 1 ? "item" : "items";
     if (failed > 0) {
@@ -474,42 +732,56 @@ export function createRatings(
     }
   };
 
-  // One request per batch of ids for one endpoint. Only ids with no stored
-  // value and no lookup in flight are requested. Returns what to store, with
-  // each key's generation from when the request went out.
+  // The ratings and favorites reads for one batch of ids of one type. Only ids
+  // with no stored value and no lookup in flight are requested. Returns what to
+  // store, with each key's generation from when the request went out.
   const fetchBatch = async (
     type: RatingResourceType,
     batch: readonly RatingTarget[],
     accountAtStart: number,
-  ): Promise<[key: string, start: number, value: RatingValue][]> => {
-    // The account may have changed while this batch waited for its turn.
-    if (accountGeneration !== accountAtStart) return [];
-    const starts = batch.map((target) => {
-      const key = ratingKey(type, target.id);
-      return { id: target.id, key, start: generations.get(key) ?? 0 };
-    });
-    let values: Map<string, RatingValue>;
-    try {
-      values = await getRatings(
-        request(),
-        type,
-        batch.map((target) => target.id),
-      );
-    } catch (error) {
-      if (httpStatusOf(error) !== 404) {
-        for (const { key } of starts) markFailed(key);
-        context.log(`Rating lookup failed: ${safeErrorMessage(error)}`);
-        return [];
-      }
-      // Apple answers 404 when the items have no rating.
-      values = new Map();
-    }
-    for (const { key } of starts) failed.delete(key);
-    return starts.map(({ id, key, start }) => [
-      key,
-      start,
-      values.get(id) ?? 0,
+  ): Promise<
+    {
+      key: string;
+      start: number;
+      rating: RatingValue;
+      value: RatingValue;
+    }[]
+  > => {
+    const ids = batch.map((target) => target.id);
+    let starts: { id: string; key: string; start: number }[] = [];
+    const [values, favorites] = await Promise.all([
+      lookupSlot(async () => {
+        // The account may have changed while this batch waited for its turn.
+        if (accountGeneration !== accountAtStart) return undefined;
+        starts = ids.map((id) => {
+          const key = ratingKey(type, id);
+          return { id, key, start: generations.get(key) ?? 0 };
+        });
+        try {
+          return await getRatings(request(), type, ids);
+        } catch (error) {
+          // Apple answers 404 when the items have no rating.
+          if (httpStatusOf(error) === 404) {
+            return new Map<string, RatingValue>();
+          }
+          for (const { key } of starts) markFailed(key);
+          context.log(`Rating lookup failed: ${safeErrorMessage(error)}`);
+          return undefined;
+        }
+      }),
+      readFavorites(type, ids, accountAtStart, lookupSlot),
     ]);
+    if (!values) return [];
+    for (const { key } of starts) failed.delete(key);
+    return starts.map(({ id, key, start }) => {
+      const rating = values.get(id) ?? 0;
+      return {
+        key,
+        start,
+        rating,
+        value: mergedValue(rating, favorites.get(id)),
+      };
+    });
   };
 
   /** Runs a few batches and stores their answers in one update. */
@@ -521,15 +793,15 @@ export function createRatings(
     accountAtStart: number,
   ): Promise<void> => {
     const results = await Promise.all(
-      group.map(({ type, batch }) =>
-        lookupSlot(() => fetchBatch(type, batch, accountAtStart)),
-      ),
+      group.map(({ type, batch }) => fetchBatch(type, batch, accountAtStart)),
     );
     if (accountGeneration !== accountAtStart) return;
     const entries: [string, RatingValue][] = [];
-    for (const [key, start, value] of results.flat()) {
+    for (const { key, start, rating, value } of results.flat()) {
       // Same guards as a single lookup: no newer change and no unsettled write.
       if (inFlight.has(key) || (generations.get(key) ?? 0) !== start) continue;
+      remember(rated, key, rating);
+      if (contradictsWrite(key, value)) continue;
       remember(settled, key, value);
       entries.push([key, value]);
     }
@@ -563,16 +835,7 @@ export function createRatings(
       byType.set(type, list);
     }
     const batches = [...byType].flatMap(([type, list]) =>
-      Array.from(
-        { length: Math.ceil(list.length / RATING_BATCH_IDS) },
-        (_, index) => ({
-          type,
-          batch: list.slice(
-            index * RATING_BATCH_IDS,
-            (index + 1) * RATING_BATCH_IDS,
-          ),
-        }),
-      ),
+      chunksOf(list, RATING_BATCH_IDS).map((batch) => ({ type, batch })),
     );
     const pending: Promise<void>[] = [];
     for (let start = 0; start < batches.length; start += RATING_CONCURRENCY) {
@@ -602,6 +865,9 @@ export function createRatings(
     accountGeneration += 1;
     generations.clear();
     settled.clear();
+    rated.clear();
+    fresh.clear();
+    favoritesLogged = false;
     lookups.clear();
     failed.clear();
     tails.clear();

@@ -59,8 +59,15 @@ export type {
 export { normalizeRecommendationGroups } from "./library-home.ts";
 export type { AddToLibraryIds } from "./library-mutations.ts";
 export { addToLibrary } from "./library-mutations.ts";
-export type { RatingResourceType } from "./library-ratings.ts";
-export { clearRating, getRatings, setRating } from "./library-ratings.ts";
+export type { FavoriteRef, RatingResourceType } from "./library-ratings.ts";
+export {
+  addFavorites,
+  clearRating,
+  getFavoriteFlags,
+  getRatings,
+  removeFavorites,
+  setRating,
+} from "./library-ratings.ts";
 
 export interface AppleMusicLibraryClient {
   getSongs(cursor?: string | LibraryPageOptions): Promise<Page<Track>>;

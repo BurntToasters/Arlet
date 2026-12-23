@@ -51,12 +51,27 @@ because a reload cannot clear an update gate.
 All calls go through MusicKit's `api.music` to `api.music.apple.com`. Mutations
 (PUT, POST, DELETE) are sent once per user action and are never retried.
 
-| Method | Path                            | Purpose                                             |
-| ------ | ------------------------------- | --------------------------------------------------- |
-| GET    | `/v1/me/ratings/{type}?ids=a,b` | Load Favorite/Dislike for song, album, playlist IDs |
-| PUT    | `/v1/me/ratings/{type}/{id}`    | Set Favorite (`value: 1`) or Dislike (`-1`)         |
-| DELETE | `/v1/me/ratings/{type}/{id}`    | Clear a rating                                      |
-| POST   | `/v1/me/library?ids[songs]=…`   | Add a catalog song, album, or playlist              |
+| Method | Path                                                 | Purpose                                                          |
+| ------ | ---------------------------------------------------- | ---------------------------------------------------------------- |
+| GET    | `/v1/me/ratings/{type}?ids=a,b`                      | Load ratings for song, album, playlist IDs                       |
+| GET    | `/v1/me/library/{kind}?ids=a,b&extend=inFavorites`   | `inFavorites` for library songs, albums, playlists               |
+| GET    | `/v1/catalog/{sf}/{kind}?ids=a,b&extend=inFavorites` | The same for catalog items (100 IDs a request, 25 for playlists) |
+| PUT    | `/v1/me/ratings/{type}/{id}`                         | Set Dislike (`value: -1`)                                        |
+| DELETE | `/v1/me/ratings/{type}/{id}`                         | Clear a rating                                                   |
+| POST   | `/v1/me/favorites?ids[<type>]=…`                     | Favorite, up to 100 IDs a request                                |
+| DELETE | `/v1/me/favorites?ids[<type>]=…`                     | Undo favorite (undocumented by Apple)                            |
+| POST   | `/v1/me/library?ids[songs]=…`                        | Add a catalog song, album, or playlist                           |
+
+A favorite is sent with the catalog type and ID when the catalog ID is known,
+otherwise with the library type and ID. Apple
+[documents the `POST`](https://developer.apple.com/documentation/applemusicapi/add-resource-to-favorites)
+but not the `DELETE`; Apple's own web player uses it. It is undocumented and
+can stop working. When Apple then answers 404 or 405, Arlet keeps the star and
+says "Arlet couldn't remove this favorite. Remove it in Apple Music."
+Favoriting a disliked item clears the rating first, and disliking a favorite
+removes the favorite first. Undoing a favorite also clears a rating of 1 that
+an older Arlet may have left. The star follows `inFavorites`, and the rating
+when Apple leaves the attribute out or the read fails.
 
 ### Radio and Artist Endpoints
 

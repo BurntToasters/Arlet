@@ -22,6 +22,7 @@ export const ACTIVITY_COMMANDS = [
   "playNextTracks",
   "playLaterTracks",
   "playQueueItem",
+  "playFromHistory",
   "removeQueueItem",
   "moveQueueItem",
   "clearUpNext",

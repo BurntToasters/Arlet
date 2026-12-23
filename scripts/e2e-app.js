@@ -4206,11 +4206,20 @@ async function run() {
       },
     );
     const sessionFile = path.join(dataDirs().data, "playback-session.json");
+    const positionFile = path.join(dataDirs().data, "playback-position.json");
+    // Read as load_playback_session does: the position file counts only when
+    // it names the saved list.
     const savedPosition = () => {
       try {
-        return Number(
-          JSON.parse(fs.readFileSync(sessionFile, "utf8")).positionSeconds,
-        );
+        const list = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+        let place = null;
+        try {
+          place = JSON.parse(fs.readFileSync(positionFile, "utf8"));
+        } catch {
+          // Missing or damaged, so the list's own position counts.
+        }
+        const current = place?.savedAt === list.savedAt ? place : list;
+        return Number(current.positionSeconds);
       } catch {
         return null;
       }
@@ -4304,13 +4313,13 @@ async function run() {
     } catch {
       // Left null so the check fails with the detail below.
     }
+    const positionAtQuit = savedPosition();
     check(
       "quitting saves the queue's latest position before Arlet exits",
-      playingBeforeQuit &&
-        Math.abs(Number(quitSession?.positionSeconds) - 123) < 1,
+      playingBeforeQuit && Math.abs(positionAtQuit - 123) < 1,
       {
         playingBeforeQuit,
-        positionSeconds: quitSession?.positionSeconds ?? null,
+        positionSeconds: positionAtQuit,
         firstId: quitSession?.items?.[0]?.id ?? null,
       },
     );

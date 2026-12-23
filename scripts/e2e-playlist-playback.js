@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 
-import { openQueueDrawer, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  answerQueueQuestion,
+  openQueueDrawer,
+  sleep,
+  waitFor as pollFor,
+} from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const PLAYLIST_ID = "playlist-1";
@@ -126,6 +131,53 @@ async function playBigPlaylist(page) {
   );
 }
 
+const bigId = (number) => `big-${String(number).padStart(4, "0")}`;
+
+/** playlist-big in order, as MusicKit holds it: big-0001 cannot stream. */
+const inBigOrder = (queued) =>
+  sameIds(
+    queued,
+    Array.from({ length: queued.length + 1 }, (_, number) =>
+      bigId(number),
+    ).filter((id) => id !== bigId(1)),
+  );
+
+/** Jumps near the end of the loaded songs, for a refill each time, to `id`. */
+async function playUpTo(page, id) {
+  for (let round = 0; round < 12; round += 1) {
+    const { at, length } = await page.evaluate(`
+      const instance = window.MusicKit.getInstance();
+      const ids = instance.queueItems.map((item) => item.id);
+      const at = ids.indexOf("${id}");
+      await instance.changeToMediaAtIndex(at < 0 ? Math.max(0, ids.length - 20) : at);
+      return { at, length: ids.length };
+    `);
+    if (at >= 0) {
+      return waitFor(page, `${FIXTURE}.snapshot().queue.activeId === "${id}"`);
+    }
+    if (!(await waitFor(page, `${QUEUED} > ${length}`, 5_000))) return false;
+  }
+  return false;
+}
+
+/** Picks an item from a song's or collection's right-click menu. */
+async function pickFromMenu(page, target, item) {
+  await page.evaluate(`
+    await ${FIXTURE}.selectContext(${JSON.stringify(target)});
+    return true;
+  `);
+  const button = `document.querySelector('.context-menu [data-menu-item="${item}"]:not(:disabled)')`;
+  const ready = await waitFor(page, button);
+  await page.evaluate(`${button}?.click(); return true;`);
+  return ready;
+}
+
+const BIG_PLAYLIST_TARGET = {
+  id: "playlist-big",
+  kind: "playlist",
+  source: "library",
+};
+
 /**
  * Failure mode: clicking a queue row makes the queue refill while the selection
  * is still in flight, and the older queue is then written over the refill, which
@@ -151,7 +203,12 @@ async function checkRowClickDuringRefill(page, check) {
       }
       const scroller = document.querySelector(".queue-drawer .queue-scroll");
       const height = document.querySelector(".queue-drawer .queue-list > li:not([aria-hidden])")?.getBoundingClientRect().height;
-      if (scroller && height) scroller.scrollTop = 76 * height;
+      const list = document.querySelector(".queue-drawer .queue-list");
+      // History sits above the list in the same scroller.
+      if (scroller && list && height) {
+        scroller.scrollTop +=
+          list.getBoundingClientRect().top - scroller.getBoundingClientRect().top + 76 * height;
+      }
       return false;
     })()`,
   );
@@ -368,12 +425,240 @@ async function checkFailedPlayKeepsQueue(page, check) {
         sameIds(afterQueue, beforeQueue),
       { started, filled, failed, before, after, queued: afterQueue.length },
     );
+    await page.evaluate(
+      `${FIXTURE}.configure({ rejectSetQueue: false }); return true;`,
+    );
+    const reached = await playUpTo(page, bigId(350));
+    const queued = ids(await snapshotOf(page));
+    check(
+      "after a rejected Play the old playlist plays on past its loaded songs",
+      failed && reached && inBigOrder(queued),
+      { failed, reached, queued: queued.length },
+    );
   } finally {
     await page.evaluate(
       `${FIXTURE}.configure({ rejectSetQueue: false }); return true;`,
     );
     await dismissToasts(page);
   }
+}
+
+/**
+ * Failure mode: a later page that arrives while a Play that then fails is being
+ * set up is dropped, with every page after it.
+ */
+async function checkPagesDuringFailedPlay(page, check) {
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    ${FIXTURE}.configure({ delayPaths: ["playlist-big/tracks?offset="], delayMs: 3000 });
+    location.hash = "#/home";
+    return true;
+  `);
+  await dismissToasts(page);
+  try {
+    const mark = (await snapshotOf(page)).requests.length;
+    await pickFromMenu(page, BIG_PLAYLIST_TARGET, "play-now");
+    await openQueueDrawer(page);
+    const filled = await waitFor(
+      page,
+      `${QUEUED} === 115 && ${REST_NOTE}.includes("184 more songs")`,
+      15_000,
+    );
+    await page.evaluate(
+      `${FIXTURE}.configure({ holdSetQueue: true, rejectSetQueue: true }); return true;`,
+    );
+    await pickFromMenu(page, "song-e", "play-now");
+    const arrived = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().queueEdit.setQueueHeld === 1 &&
+        ${FIXTURE}.snapshot().requests.slice(${mark}).some((request) =>
+          String(request.path).includes("playlist-big/tracks?offset=300") && request.completedAt)`,
+    );
+    await sleep(500);
+    await page.evaluate(`
+      ${FIXTURE}.configure({ holdSetQueue: false });
+      ${FIXTURE}.releaseSetQueue();
+      return true;
+    `);
+    const failed = await waitFor(
+      page,
+      `${TOASTS}.some((text) => text.includes("Fixture queue setup failed"))`,
+    );
+    await page.evaluate(
+      `${FIXTURE}.configure({ rejectSetQueue: false }); return true;`,
+    );
+    const counted = await waitFor(
+      page,
+      `${REST_NOTE}.includes("1,084 more songs")`,
+      20_000,
+    );
+    const reached = await playUpTo(page, bigId(350));
+    const queued = ids(await snapshotOf(page));
+    check(
+      "pages that arrive during a rejected Play stay with the old playlist, in order",
+      filled && arrived && failed && counted && reached && inBigOrder(queued),
+      { filled, arrived, failed, counted, reached, queued: queued.length },
+    );
+  } finally {
+    await page.evaluate(`
+      ${FIXTURE}.configure({ delayPaths: [], delayMs: 800, holdSetQueue: false, rejectSetQueue: false });
+      ${FIXTURE}.releaseSetQueue();
+      return true;
+    `);
+    await dismissToasts(page);
+  }
+}
+
+/**
+ * Failure mode: a station MusicKit rejects leaves the old playlist's count on
+ * screen with none of its songs behind it.
+ */
+async function checkFailedStationKeepsQueue(page, check) {
+  await page.evaluate(`${FIXTURE}.reset(); return true;`);
+  const started = await playBigPlaylist(page);
+  const filled = await waitFor(
+    page,
+    `${QUEUED} === 115 && ${REST_NOTE}.includes("1,084 more songs")`,
+    20_000,
+  );
+  await dismissToasts(page);
+  try {
+    await page.evaluate(
+      `${FIXTURE}.configure({ rejectSetQueue: true }); return true;`,
+    );
+    await pickFromMenu(page, "nav-multi", "start-station");
+    const failed = await waitFor(
+      page,
+      `${TOASTS}.some((text) => text.includes("Fixture queue setup failed"))`,
+    );
+    await sleep(500);
+    const note = await page.evaluate(`return ${REST_NOTE};`);
+    await page.evaluate(
+      `${FIXTURE}.configure({ rejectSetQueue: false }); return true;`,
+    );
+    const reached = await playUpTo(page, bigId(350));
+    const queued = ids(await snapshotOf(page));
+    check(
+      "a rejected station keeps the songs still to be added",
+      started &&
+        filled &&
+        failed &&
+        note.includes("1,084 more songs") &&
+        reached &&
+        inBigOrder(queued),
+      { started, filled, failed, note, reached, queued: queued.length },
+    );
+  } finally {
+    await page.evaluate(
+      `${FIXTURE}.configure({ rejectSetQueue: false }); return true;`,
+    );
+    await dismissToasts(page);
+  }
+}
+
+/**
+ * Failure mode: MusicKit takes a new queue but cannot start it, and only its
+ * first songs stay: the rest and the later pages are never added.
+ */
+async function checkRefusedStartKeepsPlaylist(page, check) {
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    ${FIXTURE}.configure({ rejectPlay: true });
+    location.hash = "#/home";
+    return true;
+  `);
+  await dismissToasts(page);
+  try {
+    await pickFromMenu(page, BIG_PLAYLIST_TARGET, "play-now");
+    await openQueueDrawer(page);
+    const failed = await waitFor(
+      page,
+      `${TOASTS}.some((text) => text.includes("Fixture play rejected"))`,
+      15_000,
+    );
+    const kept = await waitFor(
+      page,
+      `${QUEUED} === 115 && ${REST_NOTE}.includes("1,084 more songs")`,
+      20_000,
+    );
+    await page.evaluate(`
+      ${FIXTURE}.configure({ rejectPlay: false });
+      document.querySelector('.play-button[aria-label="Play"]')?.click();
+      return true;
+    `);
+    const played = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().transitions.some((item) => item.type === "play")`,
+    );
+    const reached = await playUpTo(page, bigId(350));
+    const queued = ids(await snapshotOf(page));
+    check(
+      "a playlist MusicKit could not start keeps all its songs for the next Play",
+      failed && kept && played && reached && inBigOrder(queued),
+      { failed, kept, played, reached, queued: queued.length },
+    );
+  } finally {
+    await page.evaluate(
+      `${FIXTURE}.configure({ rejectPlay: false }); return true;`,
+    );
+    await dismissToasts(page);
+  }
+}
+
+/** Plays one song, then adds all of playlist-big from its menu. */
+async function addBigPlaylist(page, item) {
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    location.hash = "#/home";
+    return true;
+  `);
+  await dismissToasts(page);
+  await pickFromMenu(page, "song-e", "play-now");
+  const playing = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().transitions.some((entry) => entry.type === "play") && ${QUEUED} === 1`,
+  );
+  await openQueueDrawer(page);
+  await pickFromMenu(page, BIG_PLAYLIST_TARGET, item);
+  // The first 500 songs of the list, less the one that cannot stream.
+  const added = await waitFor(page, `${QUEUED} === 500`, 30_000);
+  return playing && added;
+}
+
+/**
+ * Failure modes: adding more songs than one insert takes loses the others
+ * without a word.
+ */
+async function checkLargeCollectionInsert(page, check) {
+  const later = await addBigPlaylist(page, "play-later-collection");
+  const counted = await waitFor(
+    page,
+    `${REST_NOTE}.includes("700 more songs")`,
+  );
+  const reached = await playUpTo(page, bigId(750));
+  const queued = ids(await snapshotOf(page));
+  check(
+    "Play later adds every song of a very large playlist, in order",
+    later &&
+      counted &&
+      reached &&
+      queued[0] === "song-e" &&
+      inBigOrder(queued.slice(1)),
+    { later, counted, reached, queued: queued.length },
+  );
+
+  const next = await addBigPlaylist(page, "play-next-collection");
+  const noticed = await waitFor(
+    page,
+    `${TOASTS}.includes("Added the first 500 of 1,200 songs.")`,
+  );
+  const note = await page.evaluate(`return ${REST_NOTE};`);
+  check(
+    "Play next says how much of a very large playlist it added",
+    next && noticed && note === "",
+    { next, noticed, note, toasts: await page.evaluate(`return ${TOASTS};`) },
+  );
+  await dismissToasts(page);
 }
 
 /**
@@ -721,6 +1006,8 @@ export async function runPlaylistPlayback({ page, check }) {
   `);
   await dismissToasts(page);
   await playFromPlaylistMenu(page);
+  // The songs added above are still waiting, so these Plays ask first.
+  await answerQueueQuestion(page);
   await waitForPlaylistLoadSettled(page, workingQueue.requests.length);
   const repeatedToast = await waitFor(
     page,
@@ -759,6 +1046,7 @@ export async function runPlaylistPlayback({ page, check }) {
   `);
   await dismissToasts(page);
   await playFromPlaylistMenu(page);
+  await answerQueueQuestion(page);
   await waitForPlaylistLoadSettled(page, requestsBeforeFailure);
   const failureToast = await waitFor(page, `${TOASTS}.length > 0`);
   const afterPageFailure = await page.evaluate(
@@ -799,6 +1087,7 @@ export async function runPlaylistPlayback({ page, check }) {
     document.querySelectorAll(".library-track-row")[1]?.click();
     return true;
   `);
+  await answerQueueQuestion(page);
   const albumStarted = await waitFor(
     page,
     `document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Album Track B"`,
@@ -1438,6 +1727,10 @@ export async function runPlaylistPlayback({ page, check }) {
   await checkStuckRefill(page, check);
   await checkShuffleBeforeLaterPages(page, check);
   await checkFailedPlayKeepsQueue(page, check);
+  await checkPagesDuringFailedPlay(page, check);
+  await checkFailedStationKeepsQueue(page, check);
+  await checkRefusedStartKeepsPlaylist(page, check);
+  await checkLargeCollectionInsert(page, check);
   await checkDroppedAnchor(page, check);
 
   // An open drawer would cover controls the next scenario clicks.

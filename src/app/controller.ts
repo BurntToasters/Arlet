@@ -83,6 +83,7 @@ import {
   type CollectionPlayOptions,
 } from "./collection-playback.ts";
 import { createPlayback } from "./playback.ts";
+import { createQueueGate, type QueueChoice } from "./queue-memory.ts";
 import type { QueueEditTier } from "../musickit/queue-edit.ts";
 import { createRatings, type RatingTarget } from "./ratings.ts";
 import {
@@ -221,6 +222,10 @@ export interface AppController {
   playNextTracks(tracks: readonly Track[] | readonly string[]): Promise<void>;
   playLaterTracks(tracks: readonly Track[] | readonly string[]): Promise<void>;
   playQueueItem(index: number): Promise<void>;
+  /** Plays a History song next, keeping the queue. Never asks. */
+  playFromHistory(track: Track): Promise<void>;
+  /** Answers the question about the added songs a Play would drop. */
+  answerQueueQuestion(choice: QueueChoice): void;
   /** `trackId` guards against the queue shifting before the remove runs. */
   removeQueueItem(index: number, trackId?: string): Promise<QueueEditTier>;
   /** `trackId` guards against the queue shifting before the move runs. */
@@ -404,6 +409,8 @@ export function createAppController(
       requirementActive = false;
       return;
     }
+    // Nothing may be answered into a Play while an update is required.
+    queueGate.reset();
     if (!requirementActive) {
       requirementActive = true;
       // The gate is not rendered in the mini player, so leave it first.
@@ -448,13 +455,31 @@ export function createAppController(
     requireLibrary,
     playTracks: playSongs,
     setShuffleMode: playback.setShuffleModeForPlay,
-    continuationToken: playback.continuationToken,
+    isCurrentList: playback.isCurrentList,
     appendContinuation: playback.appendContinuation,
     log,
   });
   // A pause, including toggling a playing queue to pause, stops any playlist
   // or station still loading so it cannot start after the pause.
   const stopPauseListener = playback.onPause(() => collections.invalidate());
+  const queueGate = createQueueGate({
+    waiting: playback.waitingSongs,
+    setKeep: playback.setKeepWaiting,
+    generation: collections.generation,
+    isPlaySetupPending: playback.isPlaySetupPending,
+  });
+  /** False when a Play would only report why it cannot run. */
+  const mayPlay = (): boolean =>
+    !isUpdateRequired() &&
+    !isSessionExpired() &&
+    music !== null &&
+    getState().auth.status === "authorized";
+  const mayPlayTracks = (tracks: readonly Track[], start = 0): boolean =>
+    mayPlay() &&
+    Number.isInteger(start) &&
+    start >= 0 &&
+    start < tracks.length &&
+    tracks.some((track) => track.playable !== false);
   const playTracks = (
     tracks: readonly Track[],
     startIndex = 0,
@@ -465,7 +490,29 @@ export function createAppController(
       () => undefined,
     );
   };
-  const playCollection = collections.play;
+  // The public commands that replace the queue ask about added songs first.
+  const playCollection: typeof collections.play = (...args) =>
+    queueGate.start("play", mayPlay(), () => collections.play(...args));
+  const playTracksAsked = (
+    tracks: readonly Track[],
+    startIndex = 0,
+    options?: PlayOptions,
+  ): Promise<void> => {
+    // The list as it was asked for, whatever the page does meanwhile.
+    const list = [...tracks];
+    return queueGate.start("play", mayPlayTracks(list, startIndex), () =>
+      playTracks(list, startIndex, options),
+    );
+  };
+  const askForStation = (
+    allowed: boolean,
+    play: () => Promise<void>,
+  ): Promise<void> =>
+    queueGate.start(
+      "station",
+      allowed && mayPlay() && getState().settings.explicitContent !== "clean",
+      play,
+    );
   let stationResolver:
     | {
         instance: MusicKit.MusicKitInstance;
@@ -558,6 +605,7 @@ export function createAppController(
     sleepTimer,
     streamRelease,
     trackNavigation,
+    queueGate,
     resetStations: () => {
       // Library artist mappings belong to the previous account.
       stationResolver = undefined;
@@ -710,8 +758,11 @@ export function createAppController(
     loadSongInfo: catalog.loadSongInfo,
 
     playStation(station: Station): Promise<void> {
-      collections.invalidate();
-      return playStationAndCheck(station);
+      const playable = [station.url, station.id].some((value) => value?.trim());
+      return askForStation(playable, () => {
+        collections.invalidate();
+        return playStationAndCheck(station);
+      });
     },
 
     loadAlbum(
@@ -791,12 +842,22 @@ export function createAppController(
 
     playQueueItem(index: number): Promise<void> {
       collections.invalidate();
-      return playback.playQueueItem(index);
+      return playback.playQueueItem(index).then(playback.pruneAdded);
     },
+
+    playFromHistory(track: Track): Promise<void> {
+      collections.invalidate();
+      return playback.playFromHistory(track);
+    },
+
+    answerQueueQuestion: queueGate.answer,
 
     removeQueueItem(index: number, trackId?: string): Promise<QueueEditTier> {
       collections.invalidate();
-      return playback.removeQueueItem(index, trackId);
+      return playback.removeQueueItem(index, trackId).then((tier) => {
+        playback.pruneAdded();
+        return tier;
+      });
     },
 
     moveQueueItem(
@@ -810,7 +871,10 @@ export function createAppController(
 
     clearUpNext(): Promise<QueueEditTier> {
       collections.invalidate();
-      return playback.clearUpNext();
+      return playback.clearUpNext().then((tier) => {
+        playback.pruneAdded();
+        return tier;
+      });
     },
 
     async refreshCurrentData(): Promise<void> {
@@ -826,31 +890,38 @@ export function createAppController(
     loadMoreSearch: discovery.loadMoreSearch,
 
     async playFromSearch(index: number): Promise<void> {
-      await playTracks(discovery.searchTracks().slice(Math.max(0, index)));
+      await playTracksAsked(discovery.searchTracks().slice(Math.max(0, index)));
     },
 
-    playTracks,
-    playTracksShuffled: collections.playShuffled,
-    async startStation(target: StationTarget): Promise<void> {
-      collections.invalidate();
-      const mine = collections.generation();
-      const instance = requireMusic();
-      const superseded = (): boolean =>
-        collections.generation() !== mine || instance !== music;
-      let station: Station | undefined;
-      try {
-        station = await stations().stationFor(target);
-      } catch (error) {
-        // A lookup the user already replaced must not surface its failure.
+    playTracks: playTracksAsked,
+    playTracksShuffled(tracks: readonly Track[]): Promise<void> {
+      const list = [...tracks];
+      return queueGate.start("play", mayPlay() && list.length > 0, () =>
+        collections.playShuffled(list),
+      );
+    },
+    startStation(target: StationTarget): Promise<void> {
+      return askForStation(true, async () => {
+        collections.invalidate();
+        const mine = collections.generation();
+        const instance = requireMusic();
+        const superseded = (): boolean =>
+          collections.generation() !== mine || instance !== music;
+        let station: Station | undefined;
+        try {
+          station = await stations().stationFor(target);
+        } catch (error) {
+          // A lookup the user already replaced must not surface its failure.
+          if (superseded()) return;
+          throw error;
+        }
+        // Other playback may have started while the lookup was pending.
         if (superseded()) return;
-        throw error;
-      }
-      // Other playback may have started while the lookup was pending.
-      if (superseded()) return;
-      if (!station) {
-        throw new Error(`No station is available for this ${target.kind}.`);
-      }
-      await playStationAndCheck(station);
+        if (!station) {
+          throw new Error(`No station is available for this ${target.kind}.`);
+        }
+        await playStationAndCheck(station);
+      });
     },
     async queueCollection(kind, id, source, where): Promise<void> {
       const instance = requireMusic();
@@ -1063,6 +1134,7 @@ export function createAppController(
     dispose(): void {
       // Stop reacting to state changes before cleanup changes state.
       playback.dispose();
+      queueGate.dispose();
       idle.dispose();
       stopMinimumVersionChecks?.();
       stopMinimumVersionChecks = undefined;

@@ -35,6 +35,7 @@
     "allow-delete-pins",
     "allow-load-playback-session",
     "allow-save-playback-session",
+    "allow-save-playback-position",
     "allow-delete-playback-session",
     "allow-append-local-log",
     "allow-get-log-dir",

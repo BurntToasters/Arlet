@@ -157,6 +157,11 @@ export function RadioView(): JSX.Element {
     );
   }
   const failed = radio.status === "error" && !hasStations;
+  // A reload of a page with no stations keeps its genres on screen.
+  const skeleton =
+    waiting &&
+    !hasStations &&
+    !(radio.status === "refreshing" && radio.genres.length);
   const refresh = (): void => {
     void Promise.resolve(controller.loadRadio({ refresh: true })).catch(
       () => undefined,
@@ -165,8 +170,9 @@ export function RadioView(): JSX.Element {
   // A shelf with nothing to show says so itself; the note covers the others.
   const staleErrors = [
     ...new Set(
-      [radio.personal, radio.live, radio.recent].flatMap((section) =>
-        section.error && section.items.length ? [section.error] : [],
+      [radio.personal, radio.live, radio.recent, radio.genreStations].flatMap(
+        (section) =>
+          section.error && section.items.length ? [section.error] : [],
       ),
     ),
   ].join("; ");
@@ -241,7 +247,7 @@ export function RadioView(): JSX.Element {
             </button>
           }
         />
-      ) : waiting && !hasStations ? (
+      ) : skeleton ? (
         <SkeletonStatus label="Loading Radio…">
           <SkeletonCardGrid count={4} />
         </SkeletonStatus>

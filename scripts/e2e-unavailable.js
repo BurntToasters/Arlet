@@ -568,12 +568,15 @@ export async function runUnavailable({ page, check, dataDir }) {
         count: session?.items?.length ?? 0,
         current: session?.items?.[session.index]?.id ?? null,
         hasRest: Boolean(session?.items?.some((item) => item.id === "big-0400")),
+        last: session?.items?.at(-1)?.id ?? null,
       };`);
     check(
       "the saved session includes the rest of a long playlist",
-      savedSession.count === 500 &&
+      // All 1,200 but big-0001, which cannot stream.
+      savedSession.count === 1199 &&
         savedSession.current === "big-0071" &&
-        savedSession.hasRest,
+        savedSession.hasRest &&
+        savedSession.last === "big-1199",
       savedSession,
     );
 

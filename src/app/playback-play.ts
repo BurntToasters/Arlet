@@ -47,12 +47,12 @@ import {
   setPlaybackStatus,
   setPendingRestore,
   setQueue,
-  setQueueRest,
   setQueueSnapshot,
   subscribe,
 } from "../state.ts";
 import { errorMessage, safeErrorMessage } from "./controller-support.ts";
 import { holdPlaybackSessionSave } from "./playback-session.ts";
+import { waitingSongs } from "./queue-memory.ts";
 import type { PlaybackContext, PlaybackSession } from "./playback.ts";
 import {
   beginQueueSetup,
@@ -67,6 +67,7 @@ import { isUpdateRequired } from "../platform/min-version.ts";
 import {
   heldByProvider,
   type QueueContinuation,
+  type SetAsideList,
 } from "./queue-continuation.ts";
 
 /** A Play that is not audible by then is not timed. */
@@ -99,21 +100,22 @@ function captureSession(session: PlaybackSession) {
     queueIndex: playback.queueIndex,
     positionSeconds: playback.positionSeconds,
     durationSeconds: playback.durationSeconds,
-    rest: [...session.queueRest],
-    restAnchor: session.restAnchor,
     collection: session.collection,
     collectionIntact: session.collectionIntact,
     occurrences: session.occurrences,
     startHistory: session.startHistory,
     historyAnchor: session.historyAnchor,
-    repeatCycle: session.repeatCycle,
-    repeatPass: session.repeatPass && { ...session.repeatPass },
     station: session.station,
+    handAdded: [...session.keptPending, ...session.handAdded],
+    waiting: waitingSongs(session),
   };
 }
 
 /** What the app showed before a Play, to return to if the Play fails. */
-export type BeforePlay = ReturnType<typeof captureSession>;
+export type BeforePlay = ReturnType<typeof captureSession> & {
+  /** The playlist rest as it was when the first of these Plays cleared it. */
+  cleared?: SetAsideList;
+};
 
 /**
  * Call before a Play changes anything. A Play that replaces one still being set
@@ -125,17 +127,27 @@ export function rememberBeforePlay(session: PlaybackSession): BeforePlay {
   return session.beforePlay;
 }
 
+/** What a failed Play leaves on screen. */
+export interface AfterFailedPlay {
+  /** MusicKit's status when the previous queue is back. */
+  status?: "playing" | "paused";
+  /** The new list stays, so its rest and later pages belong with it. */
+  newListStays: boolean;
+}
+
 /**
  * Shows what is really loaded after a Play failed. `taken` says MusicKit had
- * accepted the new queue, which then stays. Returns MusicKit's status when the
- * previous queue is back, for the caller to apply after reporting the error.
+ * accepted the new queue, which then stays. The caller applies the returned
+ * status after reporting the error. `dropRest` clears a rest whose queue is
+ * gone though this Play never cleared it.
  */
 export function restoreBeforePlay(
   session: PlaybackSession,
   instance: MusicKit.MusicKitInstance,
   before: BeforePlay,
   taken: boolean,
-): "playing" | "paused" | undefined {
+  dropRest: () => void,
+): AfterFailedPlay {
   const restoreQueue = (): void => {
     session.collection = before.collection;
     session.collectionIntact = before.collectionIntact;
@@ -150,11 +162,9 @@ export function restoreBeforePlay(
       setPendingRestore({ ...before.pendingRestore, released: true });
     }
     // After the parked state, which drops the rest of a handed-off queue.
-    session.repeatCycle = before.repeatCycle;
-    session.repeatPass = before.repeatPass;
-    session.restAnchor = before.restAnchor;
-    setQueueRest(before.rest.length);
+    before.cleared?.restore();
     setPlaybackPosition(before.positionSeconds, before.durationSeconds);
+    session.handAdded = before.handAdded;
   };
   // A parked queue needs nothing from MusicKit: Play builds it again.
   if (before.pendingRestore) {
@@ -162,9 +172,15 @@ export function restoreBeforePlay(
     setPlaybackStatus("paused");
     // MusicKit may still hold the failed Play's queue or station.
     void (async () => instance.stop())().catch(() => undefined);
-    return undefined;
+    return { newListStays: false };
   }
-  if (before.queue.length === 0) return undefined;
+  if (before.queue.length === 0) {
+    before.cleared?.discard();
+    // A restriction can empty the queue MusicKit accepted.
+    return {
+      newListStays: !taken || readMusicKitQueue(instance)?.items.length !== 0,
+    };
+  }
   const provider = readMusicKitQueue(instance)?.items.map((item) =>
     normalizeTrack(item),
   );
@@ -179,14 +195,21 @@ export function restoreBeforePlay(
       syncMusicKitQueue(instance);
       reportNotice("The queue you were playing is no longer loaded.");
     }
-    return undefined;
+    if (before.cleared) before.cleared.discard();
+    else dropRest();
+    return { newListStays: taken && provider?.length !== 0 };
   }
   restoreQueue();
   // MusicKit has the last word on the song and order it holds.
   syncMusicKitQueue(instance);
   const states = MusicKit.PlaybackStates;
-  if (instance.playbackState === states.playing) return "playing";
-  return instance.playbackState === states.paused ? "paused" : undefined;
+  const status =
+    instance.playbackState === states.playing
+      ? "playing"
+      : instance.playbackState === states.paused
+        ? "paused"
+        : undefined;
+  return { status, newListStays: false };
 }
 
 /** Shared request tokens and failure reporting for every play path. */
@@ -260,11 +283,20 @@ export function createPlayTracks(
   context: PlaybackContext,
   continuation: QueueContinuation,
   requests: PlayRequests,
-  deps: { syncModes: (instance: MusicKit.MusicKitInstance) => void },
+  deps: {
+    syncModes: (instance: MusicKit.MusicKitInstance) => void;
+    /** Called when the new list takes over, played or left after a failure. */
+    listReplaced: (before: BeforePlay) => Promise<void>;
+    /** Called when a keep-order Play started a queue that was already there. */
+    resumedAt: (before: BeforePlay) => void;
+    /** Called once this Play no longer holds the queue. */
+    setupDone: () => void;
+  },
 ) {
   const { requireMusic, log, session } = context;
   const { beginPlayRequest, startAudio, reportPlayFailure } = requests;
   const { clearContinuation, setRest, maybeRefillQueue } = continuation;
+  const { setAside } = continuation;
 
   /**
    * Index to select after `setQueue`, or undefined when MusicKit already sits
@@ -370,6 +402,8 @@ export function createPlayTracks(
     const seekAtStart = latestSeek().generation;
     // The Clean filter rebuilding the playing list: its songs are the list now.
     const cleanRebuild = options.sameList === true && !options.keepCollection;
+    // Resumes, shuffles and rebuilds keep the list; anything else replaces it.
+    const replaces = !options.keepOrder && !options.sameList;
     const before = rememberBeforePlay(session);
     // A queue Arlet parked itself is still the list it was built from, plus
     // any songs that arrived while it was parked.
@@ -393,19 +427,34 @@ export function createPlayTracks(
     let startIndex = requestedStart;
     // Set once MusicKit accepts a queue from this Play; the old one is gone.
     let taken = false;
-    const failPlay = (error: unknown): void => {
+    /** True when the new list is what stays on screen. */
+    const failPlay = (error: unknown): boolean => {
       // A Clean rebuild must not bring back the queue it was filtering; a
       // parked one is filtered again when it resumes.
-      const status =
-        cleanRebuild && !before.pendingRestore
-          ? undefined
-          : restoreBeforePlay(session, instance, before, taken);
+      let after: AfterFailedPlay;
+      if (cleanRebuild && !before.pendingRestore) {
+        before.cleared?.discard();
+        after = {
+          newListStays:
+            !taken || readMusicKitQueue(instance)?.items.length !== 0,
+        };
+      } else {
+        after = restoreBeforePlay(
+          session,
+          instance,
+          before,
+          taken,
+          clearContinuation,
+        );
+      }
       reportPlayFailure("Play failed", error);
       session.beforePlay = undefined;
       deps.syncModes(instance);
-      if (!status) return;
-      setPlaybackStatus(status);
-      maybeRefillQueue();
+      if (after.status) {
+        setPlaybackStatus(after.status);
+        maybeRefillQueue(false, true);
+      }
+      return after.newListStays;
     };
     // MusicKit still reads a station's shuffle (off) until the new queue is in.
     const kept = stationShuffle.get(instance);
@@ -484,9 +533,10 @@ export function createPlayTracks(
     const releaseSave = before.pendingRestore
       ? holdPlaybackSessionSave()
       : undefined;
-    clearContinuation({
+    const cleared = setAside({
       keepPages: options.sameList === true || released,
     });
+    before.cleared ??= cleared;
     const generation = session.restGeneration;
     const listToken = continuation.continuationToken();
     const sendQueue = async (options: MusicKit.QueueOptions): Promise<void> => {
@@ -830,15 +880,20 @@ export function createPlayTracks(
           [],
           choice,
         );
+        before.cleared?.discard();
         session.beforePlay = undefined;
       }
       if (generation === session.restGeneration) {
         setRest(rest, heldByProvider(instance, queue).at(-1));
         // The first batch is under the refill threshold; append the next
         // songs now rather than on MusicKit's next event.
-        maybeRefillQueue();
+        maybeRefillQueue(false, request.current());
       }
       logWhenAudible(request, startedAt, steps);
+      if (request.current()) {
+        if (replaces) await deps.listReplaced(before);
+        else if (!options.sameList) deps.resumedAt(before);
+      }
       // Identifies this Play's queue for later pages (`appendContinuation`);
       // undefined once a newer Play replaced it.
       return request.current() && generation === session.restGeneration
@@ -847,11 +902,23 @@ export function createPlayTracks(
     } catch (error) {
       // A superseded or signed-out play reports nothing.
       if (!request.current()) return undefined;
-      failPlay(error);
+      if (failPlay(error) && generation === session.restGeneration) {
+        const shown = getState().playback.queue.filter(
+          (track) => !track.autoplay,
+        );
+        setRest(rest, heldByProvider(instance, shown).at(-1));
+        options.onListKept?.(listToken);
+        // A queue MusicKit never took has nothing to add the rest to yet.
+        if (taken) {
+          maybeRefillQueue(false, true);
+          if (replaces) await deps.listReplaced(before);
+        }
+      }
       throw error;
     } finally {
       releaseSave?.();
       releaseQueueSetup();
+      deps.setupDone();
     }
   };
 

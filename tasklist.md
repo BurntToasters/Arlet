@@ -153,7 +153,6 @@ Added in the 2026-12-06 pre-stable audit:
 
 **UI**
 
-- [ ] Browse and Radio load once per session and do not refresh by themselves. Library and Home reload after 15 minutes.
 - [x] "Update channel in use" shows Stable before the first update check. Done: it shows "Not checked yet".
 - [x] The update-ready prompt is hidden in the mini player. Done: `MiniPlayer.tsx` shows a hint; the dialog waits for the full window.
 - [x] The reset dialog copy understates what a reset clears. Done in `ResetSettingsDialog.tsx`.
@@ -182,6 +181,17 @@ Hand checks, on a signed build:
 - [ ] Arlet's and WebView2's media entries in the Windows media flyout.
 - [ ] Title bar drag after a quick click.
 - [ ] Whether a favorited song shows up in Apple's Favorite Songs playlist.
+
+## 0.6.0
+
+- [ ] Keyboard pane switching and more shortcuts.
+- [ ] Add songs to several playlists at once.
+- [ ] Pins for albums and artists.
+- [ ] Split `src/app/playback.ts` (no behaviour change).
+- [ ] A sign-in window made by Arlet (the popup gap in `docs/SECURITY.md`).
+      Needs a recorded session with a real account.
+- [ ] Tighter network rules: the CSP narrowing in the Phase 0 matrix item
+      above. Needs a recorded session with a real account.
 
 ## ✅ Phase 0 Scaffolding (Completed)
 

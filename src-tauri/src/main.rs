@@ -321,6 +321,7 @@ fn main() {
             pins::delete_pins,
             playback_session::load_playback_session,
             playback_session::save_playback_session,
+            playback_session::save_playback_position,
             playback_session::delete_playback_session,
             logging::append_local_log,
             logging::get_log_dir,

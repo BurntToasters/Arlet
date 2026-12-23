@@ -200,7 +200,8 @@ Helpers that scripts share:
 Fixture controls added for 0.5.1: `failPaths` (refuse a path with a status,
 `Retry-After` and a count), `rejectPlayLater`, `holdPlayLater`,
 `emptyTracks404`, `unratedIds` and `genreStationPageSize`. The fixture header
-describes each.
+describes each. `favorites` and `omitInFavorites` model Apple's favorites
+service and its `inFavorites` attribute.
 
 Scenarios must restore network blocks with `blockFixtureUrls` from
 `scripts/e2e-helpers.js`, never `Network.setBlockedURLs` with `urls: []`, because
@@ -360,6 +361,23 @@ Failure scenarios to cover before changing production code:
   waiting songs.
 - MusicKit drops the last song of the first batch without saying so, and no
   refill is ever added.
+- A later page that arrives while a Play that then fails is being set up is
+  dropped, with every page after it.
+- A rejected station leaves the old playlist's count on screen with none of its
+  songs behind it.
+- MusicKit takes a new queue but cannot start it, and only its first songs
+  stay: the rest and the later pages are never added.
+- Play later with more songs than one insert takes loses the others, or Play
+  next leaves them out without saying so.
+
+Check names in `report.json` (`scripts/e2e-playlist-playback.js`):
+
+- `after a rejected Play the old playlist plays on past its loaded songs`
+- `pages that arrive during a rejected Play stay with the old playlist, in order`
+- `a rejected station keeps the songs still to be added`
+- `a playlist MusicKit could not start keeps all its songs for the next Play`
+- `Play later adds every song of a very large playlist, in order`
+- `Play next says how much of a very large playlist it added`
 
 ## Unavailable songs
 
@@ -616,6 +634,56 @@ fixture emits playback ticks, and holds `seekToTime` with
   idle or can be dismissed. `save-queue` drives the prompt with faked updater
   commands, so nothing is downloaded or installed.
 
+### Queued songs question
+
+`scripts/e2e-queue-edit.js` also covers songs added with Play next or Play
+later that have not played yet:
+
+- A Play drops them without asking, or asks only after it changed or requested
+  something.
+- Cancel or Escape still changes the queue or loses focus.
+- Keep puts them in the wrong order or place, forgets them, or puts back only
+  the first part of a long list. Clear keeps them.
+- A station offers to keep songs it cannot hold.
+- The question opens for a Playing Next row, with nothing added, or after the
+  added songs played or were jumped over.
+- A failed Play after Keep loses them; a second Play during a slow Keep asks
+  again or drops them; a refused command drops the answer of a Play that is
+  still loading.
+
+Check names in `report.json`:
+
+- `playing something else with added songs waiting asks first and sends nothing`
+- `Cancel or Escape on the queued songs question changes nothing`
+- `Keep plays the new choice with the added songs right after its first song`
+- `kept songs are still asked about, and Clear plays the new choice alone and forgets them`
+- `no question for a Playing Next row, or once the added songs were played or jumped over`
+- `a station asks only to clear the added songs, and Cancel leaves the queue`
+- `a failed Play after Keep leaves the old queue and its added songs`
+- `a failed Play whose new list stays still gets the kept songs`
+- `a second Play during a slow Keep keeps the songs without asking again`
+- `Keep puts back every song of a very large playlist, in order, with no notice`
+- `a refused command leaves the Keep answer of a loading Play alone`
+
+### History in Playing Next
+
+- It shows songs of the current queue, misses or misorders earlier ones, lists
+  a replayed song twice, grows past 50, or moves on a failed Play.
+- Its rows offer moves or a queue position, or growing it moves the list being
+  read.
+- A click replaces the queue or asks, a click during a station fails, or
+  sign-out leaves it filled.
+
+Check names in `report.json`:
+
+- `History shows above an empty queue, and sign-out empties it`
+- `History holds the songs played in earlier queues, oldest first, each once`
+- `History sits above the queue with play and More actions only`
+- `History keeps the newest 50 songs`
+- `a History that grows while Playing Next is open does not move the queue`
+- `a History row plays that song at once and keeps the queue`
+- `a History row during a station plays the song alone`
+
 ## Ratings and library
 
 - A ratings request uses the wrong ID kind (library vs catalog path).
@@ -634,8 +702,38 @@ fixture emits playback ticks, and holds `seekToTime` with
 - A song with no catalog ID offers Start station, an unavailable song offers
   play or add actions, or the playlist picker drops matches past Apple's first
   five.
-- Bulk Favorite sends every request at once, reports each song, or sends songs
-  that are already favorites.
+- Bulk Favorite sends one request per song or more than 100 IDs in one, reports
+  each song, or sends songs that are already favorites.
+- A favorite goes to the ratings service or under the wrong ID.
+- The two writes of a swap between Favorite and Dislike go out of order, or a
+  half-done swap shows the old value.
+- A refused removal loses the star, or a lagging read flips a fresh write.
+- A favorite Apple reports only as `inFavorites` has no star, or an answer
+  without the attribute hides a rating.
+
+Check names in `report.json` (`scripts/e2e-library-actions.js`):
+
+- `now-playing track loads its rating and inFavorites from the library-songs paths`
+- `Favorite, Dislike, then clear send a favorite, its removal, a rating and its removal`
+- `catalog song Favorite sends ids[songs] to the favorites service and no rating`
+- `rejected Undo favorite rolls back, reports a toast, and is not retried`
+- `rejected Favorite button rolls back the toggle and sends one POST`
+- `Favorite on a library song with a catalog ID sends ids[songs] with that ID`
+- `Favorite on a library song without a catalog ID sends ids[library-songs]`
+- `Undo favorite sends DELETE and the star stays off after a new lookup`
+- `Favorite on a disliked song clears the dislike, then favorites`
+- `Dislike on a favorite removes the favorite, then rates`
+- `a second write that fails leaves neither favorite nor dislike set`
+- `a rejected favorite rolls back with one message and is not retried`
+- `a 404 on the removal shows the message and keeps the star`
+- `a lookup that contradicts a fresh write does not flip the star`
+- `an item that is a favorite only through inFavorites has a star`
+- `without the inFavorites attribute the rating decides`
+
+`scripts/e2e-multi-select.js` covers the bulk action:
+
+- `bulk Favorite sends one favorites request per 100 songs and reports once`
+- `bulk Favorite skips songs already favorited`
 
 ### Library views and loading
 
@@ -784,6 +882,31 @@ closing the window quits.
   Play cannot start, or keeps the saved file.
 - A Shuffle, Autoplay or Explicit content change before the first Play
   replaces the restored queue with MusicKit's empty one.
+- A saved queue of more than 500 songs is cut on restart, or a song far along
+  it cannot be played.
+- The song list is rewritten for a song change or a seek, or the new place is
+  lost on reload.
+- A position file left from another list moves the queue, a damaged one blocks
+  the restore, or a matching one is never read.
+- Turning Resume off or signing out leaves `playback-session.json`,
+  `playback-position.json`, or one of their backup or temporary files.
+
+Check names in `report.json` (`scripts/e2e-session-restore.js`):
+
+- `a saved queue of 1,200 songs restores whole and is saved whole`
+- `Play on a restored long queue starts at the saved song`
+- `a song change and a seek rewrite the position file, not the song list`
+- `a reload shows the new song and position with the whole queue`
+- `a song more than 500 places later in a restored queue can be played`
+- `a position file of the saved list is applied`
+- `a position file of another list is ignored`
+- `a damaged position file is ignored`
+- `turning Resume off deletes the saved queue`
+- `sign-out deletes the saved queue and nothing is written afterwards`
+
+The quit check in `scripts/e2e-app.js` reads the position as
+`load_playback_session` does: from `playback-position.json` when it names the
+saved list, otherwise from `playback-session.json`.
 
 ## Stream handoff and sign-in expiry
 
@@ -1350,7 +1473,7 @@ check name is the `report.json` name):
 | the Disc 2 Play was given the whole album from the page: no track pages fetched                  | album re-fetched before Play                                                |
 | Previous from Disc 2 track 1 plays Disc 1 track 2 (the album's earlier songs are kept)           | earlier songs dropped from Previous history                                 |
 | a single-disc album shows no Disc heading                                                        | single-disc "Disc 1" heading                                                |
-| header Favorite toggles once per click, sending one PUT then one DELETE                          | Favorite sends two requests or none; aria-pressed                           |
+| header Favorite toggles once per click, sending one POST then one DELETE                         | Favorite sends two requests or none; aria-pressed                           |
 | More actions opens the album menu and its target is the album                                    | "..." acts on the wrong item                                                |
 | context menu has no leading, trailing or double separators                                       | separators doubled, leading or trailing                                     |
 | ArrowDown visits each menu item once, wraps, and never lands on a separator                      | separators reachable by arrow keys                                          |
@@ -1563,6 +1686,42 @@ Home (`recent/played`, `history/heavy-rotation`, `recommendations`):
 - A nested recommendation group is dropped, or merged into its parent. [a
   nested recommendation group becomes its own titled shelf]
 
+Apple Music links in Search (`apple music links`):
+
+- A pasted link does not open its item, or Back returns to the link. [a pasted
+  album, artist, playlist, or library link opens at once, and Back returns to
+  the earlier search; a pasted song link opens the song's album, and Back
+  returns to the earlier search]
+- A slow lookup navigates after the user moved on. [a song link still being
+  looked up does not navigate after Search is left]
+- A song with no album, or a page Arlet cannot open, fails without a word or
+  clears the box. [a song link with no album says so and keeps the typed link;
+  a link Arlet cannot open says so and stays in the box]
+- A curator link tries only one kind of curator, or reports after the text
+  changed. [a curator link tries both kinds of curator, says when neither
+  opens, and stays quiet once the text changed]
+- A station link does not play, or stays in the box. [a pasted station link
+  plays it and puts the earlier search back]
+- A typed link opens before Enter. [a typed link waits for Enter, and Back
+  returns to the earlier search]
+- A link from the sidebar field or a typed address is kept as a search. [a
+  link that arrives in the Search address opens and is not kept there]
+- A link is searched, suggested, or saved as a recent search. [no Apple Music
+  link is searched, suggested, or saved; a link on another host is searched]
+
+Browse and Radio opened again (`stale browse`, `stale radio`; the page's clock
+is moved ahead):
+
+- A page never reloads, reloads within 15 minutes, or a reload clears the
+  shelves, the genre, or the open station genre. [Browse reloads on a visit
+  after 16 minutes and not after 5, keeping its shelves and genre; Radio
+  reloads on a visit after 16 minutes and not after 5, keeping the open genre
+  shelf]
+- A failed reload empties the page or is repeated. [a failed Browse reload
+  keeps the shelves, is not repeated, and is tried again on the next visit; a
+  failed Radio reload keeps the stations on screen, is not repeated, and is
+  tried again on the next visit]
+
 Added for 0.5.1 (checked in the same scenario):
 
 - A failed second search keeps the first term's rows, which can still be
@@ -1710,7 +1869,10 @@ and `parked queue order`). The rest are code-reviewed:
   queued song stops stepping back after 20 songs instead of reaching song 1.
   A parked queue keeps every song before the chosen one. Checks: after a Play
   from song 25 and a park, Previous steps back 24 songs to song 1; after a
-  resume with Repeat All on, the pass repeats all 30 songs. Failure modes: a
+  resume with Repeat All on, the pass repeats all 30 songs. A list longer than
+  one refill must not repeat only its first 100 songs, checked by
+  `with Repeat All, the last song of a 1,200-song playlist gets the whole list as its next pass`.
+  Failure modes: a
   parked queue keeps only the 20 songs before its Play, so Previous stops 20
   songs back and a resumed pass starts at song 5 (26 songs, not 30).
 - Playing Next opens at the current song (`repeat all wrap`, the Playing Next
@@ -2422,7 +2584,12 @@ the deterministic smoke gate:
   - A 401 answered with a changed hosted token, on a live account.
   - Arlet's and WebView2's media entries in the Windows media flyout.
   - Title bar drag after a quick click.
-  - Whether a favorited song shows up in Apple's Favorite Songs playlist.
+  - Favorites, on a live account: favorite a song, an album, and a playlist in
+    Arlet and find them in Apple Music (the song also in Favorite Songs). Undo
+    each one (this uses the undocumented `DELETE`), restart Arlet, and check
+    that the stars are right.
+  - Paste a shared album link and a shared song link into Search: the album
+    opens, and the song link opens its album.
 
 Beta.5 real-account checks, on a signed-in Apple Music account with Arlet's
 developer token. The E2E harness does not run these:

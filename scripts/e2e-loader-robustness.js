@@ -934,8 +934,12 @@ async function runSectionRefresh(page, check) {
   const quickMark = await requestMark(page);
   await reopen(page, "#/library/songs");
   await sleep(1000);
-  const quick = await requestsSince(page, quickMark, (request) =>
-    request.path.startsWith(SONGS_PATH),
+  const quick = await requestsSince(
+    page,
+    quickMark,
+    (request) =>
+      request.path.startsWith(SONGS_PATH) &&
+      request.query?.extend !== "inFavorites",
   );
   check(
     "a failed refresh is tried again on the next visit, a good one is not",
@@ -1270,7 +1274,11 @@ async function runPartialPlaylistLookup(page, check) {
         Object.assign(new Error(String(status)), { data: { status } });
       api.music = async (path, query, options) => {
         const text = String(path);
-        if (!text.startsWith("/v1/catalog/us/playlists")) {
+        // A menu also asks inFavorites by id; that is not a pin's batch.
+        if (
+          !text.startsWith("/v1/catalog/us/playlists") ||
+          query?.extend === "inFavorites"
+        ) {
           return real.call(api, path, query, options);
         }
         if (query?.ids === undefined) {

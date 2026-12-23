@@ -288,6 +288,7 @@ const initialState: RuntimeAppState = {
   activity: { status: "idle" },
   songInfo: { status: "idle" },
   ratings: {},
+  playHistory: [],
 };
 
 function cloneInitialState(): RuntimeAppState {
@@ -319,6 +320,7 @@ function cloneInitialState(): RuntimeAppState {
     browse: createInitialBrowseState(),
     radio: createInitialRadioState(),
     ratings: {},
+    playHistory: [],
   };
 }
 
@@ -810,6 +812,12 @@ export function bumpCuratorRevision(): void {
 
 export function setUiState(patch: Partial<UiState>): void {
   update({ ...state, ui: { ...state.ui, ...patch } });
+}
+
+export function setPlayHistory(playHistory: readonly Track[]): void {
+  if (playHistory === state.playHistory) return;
+  if (playHistory.length === 0 && state.playHistory.length === 0) return;
+  update({ ...state, playHistory });
 }
 
 export function appendDiagnosticLog(line: string, failure = false): void {

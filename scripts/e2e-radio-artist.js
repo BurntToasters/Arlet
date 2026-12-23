@@ -263,8 +263,9 @@ export async function runRadioArtist({ page, check }) {
   );
   transitions = await transitionsOf(page);
   requests = (await snapshot(page)).requests;
-  // Opening the menu on a library song legitimately reads its rating
-  // (/v1/me/ratings/library-songs?ids=i.library-only, the ID is in the query)
+  // Opening the menu on a library song legitimately reads its rating and
+  // inFavorites (/v1/me/ratings/library-songs and /v1/me/library/songs with
+  // ?ids=i.library-only, the ID is in the query)
   // and its album and artist navigation (/v1/me/library/songs/i.library-only
   // with include=albums,artists, from song-navigation.ts). Neither is a
   // station lookup, and the navigation read can be served from an earlier

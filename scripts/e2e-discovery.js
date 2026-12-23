@@ -2737,6 +2737,542 @@ async function externalSignOut(page, check) {
   }
 }
 
+const LINK_TOAST = ".action-toast-message";
+const CANT_OPEN = "Arlet can't open this link.";
+const PLAYLIST_LINK =
+  "music.apple.com/us/playlist/polish-fixture-playlist/pl.polish-fixture";
+
+/** Puts text in the Search box in one step, as a paste, a drop, or Arlet's Paste does. */
+async function putInSearch(page, text, inputType) {
+  if (inputType === undefined) return typeInto(page, SEARCH_INPUT, text);
+  // An empty type is the bare input event of Arlet's own Paste fallback.
+  return page.evaluate(
+    `const input = document.querySelector(${q(SEARCH_INPUT)}); if (!input) return false; input.focus(); input.value = ${q(text)}; input.dispatchEvent(${inputType ? `new InputEvent("input", { bubbles: true, inputType: ${q(inputType)} })` : `new Event("input", { bubbles: true })`}); return true;`,
+  );
+}
+
+const searchValue = (page) =>
+  page.evaluate(
+    `return document.querySelector(${q(SEARCH_INPUT)})?.value ?? null;`,
+  );
+
+const toastShown = (text) =>
+  `[...document.querySelectorAll(${q(LINK_TOAST)})].some((node) => node.textContent.startsWith(${q(text)}))`;
+
+const dismissToasts = (page) =>
+  page.evaluate(
+    `for (const button of document.querySelectorAll('.action-toast button[aria-label="Dismiss"]')) button.click(); return true;`,
+  );
+
+/** Opens Search on the "discovery" results, the earlier search Back returns to. */
+async function openEarlierSearch(page) {
+  // From Home, so a box still holding a link starts again.
+  await home(page);
+  return openHash(
+    page,
+    "#/search?q=discovery",
+    `document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery" && Boolean(document.querySelector(".search-top-section"))`,
+    15_000,
+  );
+}
+
+const BACK_ON_EARLIER = `location.hash === "#/search?q=discovery" && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery"`;
+
+async function goBack(page) {
+  await page.evaluate("history.back(); return true;");
+  return waitFor(page, BACK_ON_EARLIER, 8000);
+}
+
+/**
+ * An Apple Music link put in Search. Failure modes: it is searched or saved as
+ * a recent search; the item does not open; Back returns to the link; a typed
+ * link opens before Enter; a slow lookup navigates after the user moved on.
+ */
+async function appleLinks(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  try {
+    // The digit ids below are not in the fixture, so their reads are refused.
+    await fixtureCall(page, "configure", [
+      {
+        rejectPaths: [
+          "/albums/1440857781",
+          "/albums/1440857782",
+          "/artists/1440857783",
+          "/playlists/p.e2eLinkPlaylist",
+          "/albums/l.e2eLinkAlbum",
+        ],
+      },
+    ]);
+    const routes = [
+      {
+        name: "album",
+        link: "https://music.apple.com/us/album/fixture-album/1440857781",
+        hash: "#/album/1440857781?source=catalog",
+        read: "/v1/catalog/us/albums/1440857781",
+      },
+      {
+        name: "album with a song",
+        link: "https://music.apple.com/us/album/fixture-album/1440857782?i=1440857790&l=en-GB#top",
+        inputType: "insertFromPaste",
+        hash: "#/album/1440857782?source=catalog",
+        read: "/v1/catalog/us/albums/1440857782",
+      },
+      {
+        name: "artist",
+        link: "  music.apple.com/us/artist/fixture-artist/1440857783",
+        inputType: "",
+        hash: "#/artist/1440857783?source=catalog",
+        read: "/v1/catalog/us/artists/1440857783",
+      },
+      {
+        name: "playlist",
+        link: `https://${PLAYLIST_LINK}`,
+        inputType: "insertFromDrop",
+        hash: "#/playlist/pl.polish-fixture?source=catalog",
+        title: "Polish Fixture Playlist",
+      },
+      {
+        name: "library playlist",
+        link: "https://music.apple.com/library/playlist/p.e2eLinkPlaylist",
+        hash: "#/playlist/p.e2eLinkPlaylist",
+        read: "/v1/me/library/playlists/p.e2eLinkPlaylist",
+      },
+      {
+        name: "library album",
+        link: "https://music.apple.com/library/albums/l.e2eLinkAlbum",
+        inputType: "insertFromPaste",
+        hash: "#/album/l.e2eLinkAlbum",
+        read: "/v1/me/library/albums/l.e2eLinkAlbum",
+      },
+    ];
+    const results = [];
+    for (const item of routes) {
+      const ready = await openEarlierSearch(page);
+      const since = await requestCount(page);
+      await putInSearch(page, item.link, item.inputType);
+      const opened = await waitFor(page, at(item.hash), 8000);
+      const loaded = await waitFor(
+        page,
+        item.title
+          ? heroIs(item.title)
+          : `${FIXTURE}.snapshot().requests.slice(${since}).some((entry) => entry.path.includes(${q(item.read)}))`,
+        10_000,
+      );
+      const back = await goBack(page);
+      results.push({ name: item.name, ready, opened, loaded, back });
+    }
+    check(
+      "a pasted album, artist, playlist, or library link opens at once, and Back returns to the earlier search",
+      results.every(
+        (item) => item.ready && item.opened && item.loaded && item.back,
+      ),
+      results,
+    );
+
+    // Held first: once resolved, the song's album is remembered.
+    await openEarlierSearch(page);
+    await fixtureCall(page, "configure", [
+      { delayPaths: ["/songs/1700000001"], delayMs: 2000 },
+    ]);
+    const songLink = "https://music.apple.com/us/song/info-track/1700000001";
+    await putInSearch(page, songLink);
+    const busy = await waitFor(
+      page,
+      `document.querySelector(".search-feedback")?.textContent.includes("Opening link") === true`,
+      3000,
+    );
+    await home(page);
+    await sleep(2500);
+    const hashAfterLeaving = await page.evaluate("return location.hash;");
+    check(
+      "a song link still being looked up does not navigate after Search is left",
+      busy && hashAfterLeaving === "#/home",
+      { busy, hashAfterLeaving },
+    );
+    await fixtureCall(page, "configure", [{ delayPaths: [] }]);
+
+    await openEarlierSearch(page);
+    await putInSearch(page, songLink);
+    const songOpened = await waitFor(
+      page,
+      `${at("#/album/cat-album-1?source=catalog")} && ${heroIs("Fixture Album")}`,
+      10_000,
+    );
+    const songBack = await goBack(page);
+    check(
+      "a pasted song link opens the song's album, and Back returns to the earlier search",
+      songOpened && songBack,
+      { songOpened, songBack },
+    );
+
+    await dismissToasts(page);
+    await putInSearch(
+      page,
+      "https://music.apple.com/us/song/missing/999999999",
+    );
+    const songMissing = await waitFor(
+      page,
+      toastShown("Arlet couldn't find the album"),
+      8000,
+    );
+    const missingState = {
+      hash: await page.evaluate("return location.hash;"),
+      value: await searchValue(page),
+    };
+    check(
+      "a song link with no album says so and keeps the typed link",
+      songMissing &&
+        missingState.hash === "#/search?q=discovery" &&
+        String(missingState.value).endsWith("/999999999"),
+      { songMissing, ...missingState },
+    );
+
+    await dismissToasts(page);
+    await openEarlierSearch(page);
+    await fixtureCall(page, "configure", [
+      { delayPaths: ["curators/976439526"], delayMs: 1500 },
+    ]);
+    await fixtureCall(page, "configure", [
+      {
+        rejectPaths: ["/apple-curators/976439526", "/curators/976439526"],
+      },
+    ]);
+    const curatorLink =
+      "https://music.apple.com/us/curator/fixture-curator/976439526";
+    await putInSearch(page, curatorLink);
+    await sleep(300);
+    await typeInto(page, SEARCH_INPUT, "discovery");
+    // Both reads are held 1.5 s each; a stale failure would report by now.
+    await sleep(3800);
+    const staleReported = await page.evaluate(
+      `return ${toastShown(CANT_OPEN)};`,
+    );
+    await fixtureCall(page, "configure", [{ delayPaths: [] }]);
+    const sinceCurator = await requestCount(page);
+    await putInSearch(page, curatorLink);
+    const curatorRefused = await waitFor(page, toastShown(CANT_OPEN), 8000);
+    const curatorReads = pathsOf(
+      sinceOf(await snapshot(page), sinceCurator),
+    ).filter((item) => item.includes("curators/976439526"));
+    check(
+      "a curator link tries both kinds of curator, says when neither opens, and stays quiet once the text changed",
+      !staleReported &&
+        curatorRefused &&
+        curatorReads.some((item) => item.includes("/apple-curators/")) &&
+        curatorReads.some((item) => item.includes("/us/curators/")),
+      { staleReported, curatorRefused, curatorReads },
+    );
+
+    await dismissToasts(page);
+    await openEarlierSearch(page);
+    const otherPage = "https://music.apple.com/us/room/1440857781";
+    await putInSearch(page, otherPage);
+    const refused = await waitFor(page, toastShown(CANT_OPEN), 8000);
+    await page.evaluate(
+      `document.querySelector("#search-source-tab-library")?.click(); return true;`,
+    );
+    await pressKey(page, "Enter", "Enter", 13, "\r");
+    await sleep(700);
+    await page.evaluate(
+      `document.querySelector("#search-source-tab-catalog")?.click(); return true;`,
+    );
+    const refusedState = {
+      hash: await page.evaluate("return location.hash;"),
+      value: await searchValue(page),
+    };
+    check(
+      "a link Arlet cannot open says so and stays in the box",
+      refused &&
+        refusedState.hash === "#/search?q=discovery" &&
+        refusedState.value === otherPage,
+      { refused, ...refusedState },
+    );
+
+    await dismissToasts(page);
+    await openEarlierSearch(page);
+    await putInSearch(page, POP_STATION_URL);
+    const stationQueued = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().transitions.some((item) => item.type === "setQueue" && item.options?.url === ${q(POP_STATION_URL)})`,
+      8000,
+    );
+    const stationStayed = await waitFor(page, BACK_ON_EARLIER, 5000);
+    check(
+      "a pasted station link plays it and puts the earlier search back",
+      stationQueued && stationStayed,
+      { stationQueued, stationStayed, value: await searchValue(page) },
+    );
+
+    await openEarlierSearch(page);
+    const typed = `https://${PLAYLIST_LINK}`;
+    await typeInto(page, SEARCH_INPUT, typed[0]);
+    for (const char of typed.slice(1)) {
+      await page.send("Input.insertText", { text: char });
+    }
+    await sleep(700);
+    const beforeEnter = await page.evaluate("return location.hash;");
+    const typedValue = await searchValue(page);
+    await pressKey(page, "Enter", "Enter", 13, "\r");
+    const typedOpened = await waitFor(
+      page,
+      at("#/playlist/pl.polish-fixture?source=catalog"),
+      8000,
+    );
+    const typedBack = await goBack(page);
+    check(
+      "a typed link waits for Enter, and Back returns to the earlier search",
+      beforeEnter.startsWith("#/search") &&
+        typedValue === typed &&
+        typedOpened &&
+        typedBack,
+      { beforeEnter, typedValue, typedOpened, typedBack },
+    );
+
+    // The sidebar field and a typed address put the link in the route.
+    await openEarlierSearch(page);
+    await page.evaluate(
+      `location.hash = "#/search?q=" + encodeURIComponent(${q(typed)}); return true;`,
+    );
+    const routeOpened = await waitFor(
+      page,
+      at("#/playlist/pl.polish-fixture?source=catalog"),
+      8000,
+    );
+    const routeBack = await goBack(page);
+    check(
+      "a link that arrives in the Search address opens and is not kept there",
+      routeOpened && routeBack,
+      { routeOpened, routeBack },
+    );
+
+    const elsewhere = "https://example.com/us/album/fixture/1440857781";
+    await putInSearch(page, elsewhere);
+    const searchedElsewhere = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === ${q(elsewhere)})`,
+      8000,
+    );
+    const linkTerms = (await snapshot(page)).requests
+      .filter((item) => pathOnly(item).includes("/search"))
+      .map((item) =>
+        String(
+          item.query?.term ??
+            new URLSearchParams(item.path.split("?")[1]).get("term"),
+        ),
+      )
+      .filter((term) => term.toLowerCase().includes("music.apple"));
+    const recents = await page.evaluate(
+      `return localStorage.getItem(${q(RECENT_KEY)}) ?? "[]";`,
+    );
+    check(
+      "no Apple Music link is searched, suggested, or saved; a link on another host is searched",
+      searchedElsewhere &&
+        linkTerms.length === 0 &&
+        !recents.includes("music.apple"),
+      { searchedElsewhere, linkTerms, recents },
+    );
+  } finally {
+    await dismissToasts(page);
+    await fixtureCall(page, "reset");
+    await home(page);
+  }
+}
+
+/** Moves the page's clock ahead of the real one; 0 puts the real clock back. */
+const setClockAhead = (page, minutes) =>
+  page.evaluate(
+    `window.__ARLET_E2E_NOW__ ??= Date.now;
+     const real = window.__ARLET_E2E_NOW__;
+     Date.now = ${minutes} ? () => real.call(Date) + ${minutes * 60_000} : real;
+     return true;`,
+  );
+
+const readsOf = async (page, since, path) =>
+  sinceOf(await snapshot(page), since).filter(
+    (item) => pathOnly(item) === path,
+  );
+
+/**
+ * Browse opened again. Failure modes: it never reloads; it reloads within 15
+ * minutes; a reload clears the shelves or the genre; a failed one is repeated.
+ */
+async function staleBrowse(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const charts = "/v1/catalog/us/charts";
+  const rows = `document.querySelectorAll(${q(`${BROWSE_SONGS} .library-track-row`)}).length > 0`;
+  const popRows = `document.querySelector(${q(BROWSE_SONGS)})?.textContent.includes("Pop Chart Song 1") === true`;
+  const shelves = () =>
+    page.evaluate(
+      `return { rows: ${popRows}, genre: document.querySelector("#browse-genre")?.value ?? null, errorPage: document.body.textContent.includes("Browse could not be loaded") };`,
+    );
+  try {
+    await openHash(page, "#/browse", `${rows} && ${REFRESH_IDLE}`, 15_000);
+    await setSelect(page, "#browse-genre", "14");
+    await waitFor(page, `${popRows} && ${REFRESH_IDLE}`, 10_000);
+    await home(page);
+
+    await setClockAhead(page, 5);
+    let since = await requestCount(page);
+    await openHash(page, "#/browse", popRows, 10_000);
+    await sleep(500);
+    const fresh = (await readsOf(page, since, charts)).length;
+    await home(page);
+
+    await setClockAhead(page, 16);
+    await fixtureCall(page, "configure", [
+      { delayPaths: [charts], delayMs: 2000 },
+    ]);
+    since = await requestCount(page);
+    await openHash(page, "#/browse", `${popRows} && ${REFRESH_SPINNING}`, 5000);
+    const held = await shelves();
+    const spinning = await page.evaluate(`return ${REFRESH_SPINNING};`);
+    await fixtureCall(page, "configure", [{ delayPaths: [] }]);
+    const settled = await waitFor(page, REFRESH_IDLE, 10_000);
+    const stale = await readsOf(page, since, charts);
+    check(
+      "Browse reloads on a visit after 16 minutes and not after 5, keeping its shelves and genre",
+      fresh === 0 &&
+        spinning &&
+        held.rows &&
+        held.genre === "14" &&
+        settled &&
+        stale.length === 1 &&
+        String(stale[0].query?.genre) === "14",
+      { fresh, spinning, held, settled, reads: pathsOf(stale) },
+    );
+    await home(page);
+
+    await fixtureCall(page, "configure", [{ rejectPaths: [charts] }]);
+    since = await requestCount(page);
+    await openHash(
+      page,
+      "#/browse",
+      `Boolean(document.querySelector(".library-stale-note")) && ${REFRESH_IDLE}`,
+      8000,
+    );
+    await sleep(500);
+    const failedReads = (await readsOf(page, since, charts)).length;
+    const failed = await shelves();
+    await home(page);
+    await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+    since = await requestCount(page);
+    await openHash(
+      page,
+      "#/browse",
+      `${popRows} && ${REFRESH_IDLE} && !document.querySelector(".library-stale-note")`,
+      8000,
+    );
+    const retried = (await readsOf(page, since, charts)).length;
+    check(
+      "a failed Browse reload keeps the shelves, is not repeated, and is tried again on the next visit",
+      failedReads === 1 && failed.rows && !failed.errorPage && retried === 1,
+      { failedReads, failed, retried },
+    );
+  } finally {
+    await setClockAhead(page, 0);
+    await fixtureCall(page, "reset");
+    await openHash(page, "#/browse", REFRESH_IDLE, 8000);
+    await setSelect(page, "#browse-genre", "");
+    await waitFor(page, REFRESH_IDLE, 8000);
+    await home(page);
+  }
+}
+
+/** Radio opened again, with a genre shelf open; failure modes as for Browse. */
+async function staleRadio(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const recent = "/v1/me/recent/radio-stations";
+  const genre = "/v1/catalog/us/station-genres/sg-pop/stations";
+  const button = 'button[aria-label="Refresh Radio"]';
+  const idle = idleRefresh(button);
+  const shelf = `${sectionFor("Pop Stations")}?.textContent.includes("Pop Station One") === true`;
+  const shown = () => page.evaluate(`return ${shelf};`);
+  try {
+    await openHash(page, "#/radio", idle, 15_000);
+    await clickSelector(page, button);
+    await waitFor(page, idle, 10_000);
+    await page.evaluate(
+      `const chip = [...document.querySelectorAll(".browse-chip")].find((node) => node.textContent.trim() === "Pop"); if (chip && chip.getAttribute("aria-pressed") !== "true") chip.click(); return true;`,
+    );
+    await waitFor(page, shelf, 8000);
+    await home(page);
+
+    await setClockAhead(page, 5);
+    let since = await requestCount(page);
+    await openHash(page, "#/radio", shelf, 8000);
+    await sleep(500);
+    const fresh = (await readsOf(page, since, recent)).length;
+    await home(page);
+
+    await setClockAhead(page, 16);
+    await fixtureCall(page, "configure", [
+      { delayPaths: [recent, genre], delayMs: 2000 },
+    ]);
+    since = await requestCount(page);
+    await openHash(page, "#/radio", `${shelf} && !(${idle})`, 5000);
+    const heldFirst = await shown();
+    const genreStarted = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === ${q(genre)})`,
+      8000,
+    );
+    const heldSecond = await shown();
+    await fixtureCall(page, "configure", [{ delayPaths: [] }]);
+    await sleep(2500);
+    const reads = (await readsOf(page, since, recent)).length;
+    check(
+      "Radio reloads on a visit after 16 minutes and not after 5, keeping the open genre shelf",
+      fresh === 0 && heldFirst && genreStarted && heldSecond && reads === 1,
+      { fresh, heldFirst, genreStarted, heldSecond, reads },
+    );
+    await home(page);
+
+    // First every station shelf fails, then only the open genre.
+    const visits = [];
+    for (const rejectPaths of [[recent, "/v1/catalog/us/stations"], [genre]]) {
+      await fixtureCall(page, "configure", [{ rejectPaths }]);
+      since = await requestCount(page);
+      await openHash(page, "#/radio", shelf, 8000);
+      const noted = await waitFor(
+        page,
+        `Boolean(document.querySelector(".content-scroll .library-stale-note")) && ${idle}`,
+        8000,
+      );
+      await sleep(500);
+      visits.push({
+        noted,
+        reads: (await readsOf(page, since, recent)).length,
+        kept: await shown(),
+        errorPage: await page.evaluate(
+          `return document.body.textContent.includes("Radio could not be loaded");`,
+        ),
+      });
+      await home(page);
+    }
+    check(
+      "a failed Radio reload keeps the stations on screen, is not repeated, and is tried again on the next visit",
+      visits.every(
+        (visit) =>
+          visit.noted && visit.reads === 1 && visit.kept && !visit.errorPage,
+      ),
+      visits,
+    );
+  } finally {
+    await setClockAhead(page, 0);
+    await fixtureCall(page, "reset");
+    await openHash(page, "#/radio", idle, 8000);
+    await clickSelector(page, button);
+    await waitFor(page, idle, 10_000);
+    await page.evaluate(
+      `document.querySelector('.browse-chip[aria-pressed="true"]')?.click(); return true;`,
+    );
+    await home(page);
+  }
+}
+
 /** Runs the Apple Music discovery checks. Called with `{ page, check, dataDir }`. */
 export async function runDiscovery({ page, check, dataDir }) {
   await leaveNoParkedQueue(page);
@@ -2781,6 +3317,9 @@ export async function runDiscovery({ page, check, dataDir }) {
     browseGenreFailure(page, check),
   );
   await group(check, "radio shelves", () => radioShelves(page, check));
+  await group(check, "apple music links", () => appleLinks(page, check));
+  await group(check, "stale browse", () => staleBrowse(page, check));
+  await group(check, "stale radio", () => staleRadio(page, check));
   await group(check, "offline start", () => offlineStart(page, check));
   // Last: it signs out, and restores the account in its finally block.
   await group(check, "external sign-out", () => externalSignOut(page, check));

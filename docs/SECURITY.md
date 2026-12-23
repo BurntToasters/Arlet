@@ -10,7 +10,8 @@ releases a downloaded update, and the beta updater target), the signed
 minimum-version status
 (`min_version_status`), clipboard text (read only through `paste_clipboard_text`,
 written through `clipboard-manager:allow-write-text`), the library cache (fixed Rust commands, no SQL), settings, pins, the saved
-playback session (fixed load/save/delete commands, size- and item-capped),
+playback session (fixed load, save, position-save, and delete commands, with
+size and item caps),
 logging, window effects, the Windows media session, and full-screen toggling for Now Playing (`core:window:allow-set-fullscreen`
 and `core:window:allow-is-fullscreen`), and the mini player on/off and
 always-on-top commands. Browser opening is limited to one fixed
@@ -181,6 +182,19 @@ floor. A floor of `0.0.0` disables enforcement for that family. When the
 installed version is below its floor, `get_developer_token` returns
 `UPDATE_REQUIRED`.
 
+## Apple Music links in Search
+
+Text typed or pasted into Search that is a `music.apple.com` link is not
+searched. It is parsed in the page (`src/musickit/apple-link.ts`) and opened
+only when it passes all of these: `https` (a link written without a scheme
+counts as `https`); the exact host `music.apple.com`; no user name, password,
+or other port; a known path (album, artist, playlist, song, curator, station,
+library playlist, or library album, with an optional two-letter storefront and
+name); and an ID of the strict form for that kind. Anything else shows a
+message. Nothing is sent to the link itself: Arlet takes the ID and reads it
+through its usual Apple Music requests. A station is handed to MusicKit as a
+URL with the query and fragment removed.
+
 ## Logging
 
 Auth data is toxic: Apple passwords, Music User Tokens, developer private
@@ -265,7 +279,12 @@ any disk or OS call:
 - `save_settings`: 512 KiB, must be a JSON object. A change to launch at
   startup is applied to Windows first; if Windows refuses, nothing is saved.
 - `save_pins`: 256 KiB, at most 100 entries, each with a non-empty id.
-- `save_playback_session`: 256 KiB, at most 500 items, `schemaVersion` 1.
+- `save_playback_session`: 4 MiB, at most 5,000 items, `schemaVersion` 1.
+- `save_playback_position`: 1 KiB, `schemaVersion` 1, a whole-number
+  `savedAt`, an `index` below 5,000, and a `positionSeconds` that is not
+  negative. It writes only `playback-position.json`. On load the place is
+  applied only when its `savedAt` matches the saved song list, so a file left
+  from another list, or a damaged one, is ignored.
 - `library_cache_*`: scope, section, cursor, next cursor, and storefront at
   most 2048 bytes; item id and type at most 2048 bytes; 10,000 items and
   16 MiB of item data per page. A section keeps at most 512 pages and
@@ -277,9 +296,9 @@ any disk or OS call:
   replacement itself exceeds them. A rejected write is rolled back. A database
   that SQLite reports as damaged, or that a newer build wrote, is deleted and
   created again. There is no SQL.
-- Reads of the local files are capped too: settings, pins, and the saved queue
-  at the sizes above, the window position at 4 KiB, and the cached token and
-  minimum-version policy at 16 KiB.
+- Reads of the local files are capped too: settings, pins, and both saved
+  queue files at the sizes above, the window position at 4 KiB, and the cached
+  token and minimum-version policy at 16 KiB.
 - `append_local_log`: 8 KiB per entry, line breaks escaped; the file rotates
   at 5 MiB. Native crash lines rotate at the same cap.
 - `update_windows_media_session`: title, artist, and album are cut to 1024
@@ -336,10 +355,12 @@ not by the page, and screen lock is deliberately not a trigger.
 
 Signing out stops playback, revokes MusicKit authorization, clears the SQLite
 library cache, and deletes the local pinned-playlist file and the saved
-playback queue, including backups and leftover temporary files, so the next
-Apple ID on the same Windows account starts clean. Removed cache rows are
-zeroed (`secure_delete`) and the write-ahead log is truncated. If the cache
-cannot be cleared, its files are deleted instead.
+playback queue (`playback-session.json` and `playback-position.json`),
+including backups and leftover temporary files, so the next Apple ID on the
+same Windows account starts clean. Turning off Resume where I left off deletes
+the same queue files. Removed cache rows are zeroed (`secure_delete`) and the
+write-ahead log is truncated. If the cache cannot be cleared, its files are
+deleted instead.
 
 ## Signing separation
 

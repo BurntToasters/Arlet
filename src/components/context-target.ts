@@ -223,7 +223,11 @@ export function ratingTargetOf(
 ): RatingTarget | undefined {
   const fallback = target.kind ? RATING_DEFAULT_TYPE[target.kind] : undefined;
   if (!target.id || !fallback) return undefined;
-  return { type: target.resourceType ?? fallback, id: target.id };
+  return {
+    type: target.resourceType ?? fallback,
+    id: target.id,
+    ...(target.catalogId ? { catalogId: target.catalogId } : {}),
+  };
 }
 
 export function targetTrack(target: ContextTarget): Track | undefined {

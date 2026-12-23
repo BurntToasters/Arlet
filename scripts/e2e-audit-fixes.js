@@ -1594,6 +1594,87 @@ async function repeatAllWrap(page, check) {
       { extraAdded, repeatOff, queue: await providerIds(page) },
     );
 
+    // A playlist longer than one refill: the whole list is the next pass, and
+    // the songs not added yet wait in Playing Next.
+    const bigRows = await openHash(
+      page,
+      "#/playlist/playlist-big",
+      `document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")`,
+      15_000,
+    );
+    const bigRepeat = await setRepeat(page, "all");
+    // The list is virtualized, so its last row exists only near the bottom.
+    const bigClicked = await waitFor(
+      page,
+      `(() => {
+        const number = [...document.querySelectorAll(".library-row-number")]
+          .find((node) => node.textContent.trim() === "1200");
+        const row = number?.closest("li")?.querySelector("button.library-track-row");
+        if (row) {
+          row.click();
+          return true;
+        }
+        const scroller = document.querySelector(".content-scroll");
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        return false;
+      })()`,
+      30_000,
+    );
+    const bigPlaying = await nowPlayingIs(page, "Big Track 1199");
+    await openQueueDrawer(page);
+    // One refill of 100, less big-0001, which cannot stream.
+    const firstRefill = [
+      "big-1199",
+      ...Array.from(
+        { length: 100 },
+        (_, index) => `big-${String(index).padStart(4, "0")}`,
+      ).filter((id) => id !== "big-0001"),
+    ];
+    const bigAdded = await waitForProviderIds(page, firstRefill);
+    const bigWaiting = await waitFor(
+      page,
+      `document.querySelector(".queue-rest-note")?.textContent.includes("1,100 more songs")`,
+      5000,
+    );
+    const bigOff = await setRepeat(page, "off");
+    const bigRemoved =
+      (await waitForProviderIds(page, ["big-1199"])) &&
+      (await waitFor(
+        page,
+        `!document.querySelector(".queue-rest-note")`,
+        5000,
+      ));
+    check(
+      "with Repeat All, the last song of a 1,200-song playlist gets the whole list as its next pass",
+      bigRows &&
+        bigRepeat &&
+        bigClicked &&
+        bigPlaying &&
+        bigAdded &&
+        bigWaiting &&
+        bigOff &&
+        bigRemoved,
+      {
+        bigRows,
+        bigRepeat,
+        bigClicked,
+        bigPlaying,
+        bigAdded,
+        bigWaiting,
+        bigOff,
+        bigRemoved,
+        queued: (await providerIds(page)).length,
+      },
+    );
+    await closePlayingNext(page);
+    await openHash(
+      page,
+      `#/album/${PARKED_ALBUM}`,
+      `document.querySelector(".library-track-row")?.textContent.includes("Album Track A") &&
+        document.querySelectorAll(".library-track-row").length >= 4`,
+      15_000,
+    );
+
     const repeatAgain = await setRepeat(page, "all");
     const replayAt = await mark(page);
     const onLastAgain = await playLastAlbumSong(page);

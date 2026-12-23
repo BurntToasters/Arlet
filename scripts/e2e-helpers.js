@@ -88,3 +88,20 @@ export async function leaveNoParkedQueue(page, { reset = true } = {}) {
   await sleep(300);
   if (reset) await fixtureCall(page, "reset");
 }
+
+/** The dialog that asks what happens to songs the user added by hand. */
+export const QUEUE_QUESTION = `document.querySelector(".queue-choice-dialog")`;
+
+/**
+ * Answers that question with "Keep", "Clear" or "Cancel". Call it after a Play
+ * that would drop added songs; false when no question opened.
+ */
+export async function answerQueueQuestion(page, choice = "Clear") {
+  if (!(await waitFor(page, QUEUE_QUESTION, 3000))) return false;
+  await page.evaluate(`
+    [...${QUEUE_QUESTION}.querySelectorAll("button")]
+      .find((node) => node.textContent.trim() === ${JSON.stringify(choice)})
+      ?.click();
+    return true;`);
+  return waitFor(page, `!${QUEUE_QUESTION}`, 3000);
+}
