@@ -2,8 +2,11 @@ import { Fragment, type ComponentChildren, type JSX } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   VIRTUALIZE_THRESHOLD,
+  focusedIndex,
   frameScheduler,
   scrollParent,
+  setPositions,
+  useFocusedItem,
 } from "./VirtualList.tsx";
 
 /** Gap between cards and rows; matches `.library-card-grid` in CSS. */
@@ -39,7 +42,8 @@ function columnCount(width: number, minCardWidth: number): number {
 /**
  * A card grid that renders only the rows inside the scroll viewport (plus
  * overscan) once a grid is large. Spacer blocks keep the scrollbar honest.
- * Every card has the height of the first rendered card.
+ * Every card has the height of the first rendered card. The grid is a list, so
+ * each card needs the listitem role.
  */
 export function VirtualGrid<T>({
   items,
@@ -130,14 +134,43 @@ export function VirtualGrid<T>({
     if (virtual && measuredHeight.current === null) updateRef.current();
   });
 
+  /** Item index of each mounted card, in DOM order. */
+  const shown: number[] = [];
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    setPositions(
+      virtual
+        ? root.querySelectorAll(":scope > .virtual-grid-row > *")
+        : root.children,
+      shown,
+      items.length,
+    );
+  });
+  // The card height carries over when the grid grows past the threshold, so its
+  // first virtual window is already in place.
+  useLayoutEffect(() => {
+    if (virtual) return;
+    const first = rootRef.current?.firstElementChild as HTMLElement | null;
+    const height = first?.offsetHeight ?? 0;
+    measuredHeight.current = height > 0 ? height : null;
+  });
+  const focused = useFocusedItem(rootRef, virtual, (index) => {
+    const item = items[index];
+    return item === undefined ? undefined : getKey(item, index);
+  });
+  const card = (index: number): JSX.Element => {
+    const item = items[index] as T;
+    shown.push(index);
+    return (
+      <Fragment key={getKey(item, index)}>{renderItem(item, index)}</Fragment>
+    );
+  };
+
   if (!virtual) {
     return (
-      <div ref={rootRef} className={className}>
-        {items.map((item, index) => (
-          <Fragment key={getKey(item, index)}>
-            {renderItem(item, index)}
-          </Fragment>
-        ))}
+      <div ref={rootRef} className={className} role="list">
+        {items.map((_, index) => card(index))}
       </div>
     );
   }
@@ -146,12 +179,20 @@ export function VirtualGrid<T>({
   const first = Math.min(startRow, rows);
   const last = Math.min(Math.max(endRow, first), rows);
   const stride = cardHeight + GAP;
-  const rowsBelow = rows - last;
-  const visibleRows: ComponentChildren[] = [];
-  for (let row = first; row < last; row += 1) {
+  const children: ComponentChildren[] = [];
+  const addSpacer = (name: string, height: number): void => {
+    children.push(
+      <div
+        key={`spacer:${name}`}
+        aria-hidden="true"
+        style={{ height: `${height}px` }}
+      />,
+    );
+  };
+  const addRow = (row: number): void => {
     const from = row * columns;
     const to = Math.min(items.length, from + columns);
-    visibleRows.push(
+    children.push(
       <div
         key={row}
         className={`virtual-grid-row ${className}`.trim()}
@@ -160,26 +201,35 @@ export function VirtualGrid<T>({
           marginBottom: `${GAP}px`,
         }}
       >
-        {items.slice(from, to).map((item, offset) => (
-          <Fragment key={getKey(item, from + offset)}>
-            {renderItem(item, from + offset)}
-          </Fragment>
-        ))}
+        {Array.from({ length: to - from }, (_, offset) => card(from + offset))}
       </div>,
     );
+  };
+  // Each row carries a bottom margin of GAP, so the rows below the last one
+  // mounted take their height less the last gap.
+  const tail = (count: number): number =>
+    count > 0 ? count * stride - GAP : 0;
+  // The focused card's row stays mounted outside the window, in its own place.
+  const kept = focusedIndex(focused, items, getKey);
+  const keptRow = kept < 0 ? -1 : Math.floor(kept / columns);
+  if (keptRow >= 0 && keptRow < first) {
+    addSpacer("top", keptRow * stride);
+    addRow(keptRow);
+    addSpacer("above", (first - keptRow - 1) * stride);
+  } else {
+    addSpacer("top", first * stride);
   }
-  // Each row carries a bottom margin of GAP, so the rows below the window
-  // take their height less the last gap.
+  for (let row = first; row < last; row += 1) addRow(row);
+  if (keptRow >= last) {
+    addSpacer("below", (keptRow - last) * stride);
+    addRow(keptRow);
+    addSpacer("bottom", tail(rows - keptRow - 1));
+  } else {
+    addSpacer("bottom", tail(rows - last));
+  }
   return (
-    <div ref={rootRef}>
-      <div aria-hidden="true" style={{ height: `${first * stride}px` }} />
-      {visibleRows}
-      <div
-        aria-hidden="true"
-        style={{
-          height: `${rowsBelow > 0 ? rowsBelow * stride - GAP : 0}px`,
-        }}
-      />
+    <div ref={rootRef} role="list">
+      {children}
     </div>
   );
 }

@@ -5,6 +5,7 @@ import {
   ListMusic,
   Music2,
   UserRound,
+  WifiOff,
 } from "lucide-preact";
 import type { JSX } from "preact";
 import type { LibrarySection } from "../routing/router.ts";
@@ -17,17 +18,55 @@ import { EmptyState } from "./EmptyState.tsx";
 import type { CollectionLike } from "./library-view-convert.ts";
 import { SECTION_COPY } from "./library-view-shared.ts";
 
+const EMPTY_TITLES: Record<LibrarySection, string> = {
+  recent: "Nothing added yet",
+  history: "No recent listening yet",
+  artists: "No artists yet",
+  albums: "No albums yet",
+  songs: "No songs yet",
+  playlists: "No playlists yet",
+};
+
+/** What a section with nothing to list shows instead. */
 export function CollectionFeedback({
   collection,
   section,
+  offline,
   onRetry,
 }: {
   collection: CollectionLike;
   section: LibrarySection;
+  offline: boolean;
   onRetry: () => void;
 }): JSX.Element | null {
-  if (collection.status === "loading" && collection.items.length === 0) {
-    const label = `Loading ${SECTION_COPY[section].title}…`;
+  if (collection.items.length > 0) return null;
+  const { title } = SECTION_COPY[section];
+  if (collection.error) {
+    if (offline) {
+      return (
+        <EmptyState
+          icon={WifiOff}
+          title="You're offline"
+          description={`Nothing is saved for ${title} yet. Reconnect to load it.`}
+        />
+      );
+    }
+    return (
+      <EmptyState
+        icon={AlertCircle}
+        title="Library could not be loaded"
+        description={collection.error}
+        action={
+          <button className="secondary-button" type="button" onClick={onRetry}>
+            Try again
+          </button>
+        }
+      />
+    );
+  }
+  // "idle" is a load that has not started yet, not an empty section.
+  if (collection.status !== "success") {
+    const label = `Loading ${title}…`;
     if (section === "recent") {
       return (
         <SkeletonStatus label={label}>
@@ -53,43 +92,22 @@ export function CollectionFeedback({
       </SkeletonStatus>
     );
   }
-  if (collection.error && collection.items.length === 0) {
-    return (
-      <EmptyState
-        icon={AlertCircle}
-        title="Library could not be loaded"
-        description={collection.error}
-        action={
-          <button className="secondary-button" type="button" onClick={onRetry}>
-            Try again
-          </button>
-        }
-      />
-    );
-  }
-  if (collection.status !== "loading" && collection.items.length === 0) {
-    const Icon =
-      section === "history"
-        ? HistoryIcon
-        : section === "artists"
-          ? UserRound
-          : section === "albums"
-            ? Disc3
-            : section === "playlists"
-              ? ListMusic
-              : Music2;
-    return (
-      <EmptyState
-        icon={Icon}
-        title={
-          section === "history"
-            ? "No recent listening yet"
-            : "Your library is empty"
-        }
-        description={SECTION_COPY[section].description}
-        compact
-      />
-    );
-  }
-  return null;
+  const Icon =
+    section === "history"
+      ? HistoryIcon
+      : section === "artists"
+        ? UserRound
+        : section === "albums"
+          ? Disc3
+          : section === "playlists"
+            ? ListMusic
+            : Music2;
+  return (
+    <EmptyState
+      icon={Icon}
+      title={EMPTY_TITLES[section]}
+      description={SECTION_COPY[section].description}
+      compact
+    />
+  );
 }

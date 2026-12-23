@@ -191,7 +191,8 @@ export function createAppleMusicLibraryClient(
       return getPage(
         "/v1/me/library/search",
         cursor,
-        { term: normalizedTerm, types: "library-playlists" },
+        // 25 is Apple's maximum for a search; its default is 5.
+        { term: normalizedTerm, types: "library-playlists", limit: 25 },
         normalizePlaylistResource,
       );
     },

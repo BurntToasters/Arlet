@@ -40,6 +40,8 @@ export interface LibraryToolbarProps {
   status?: string;
   /** "N of M", while a control is active. */
   count?: string;
+  /** The list is still arriving, so the count is not announced yet. */
+  busy: boolean;
   onOptionsChange: (options: LibraryViewOptions) => void;
   onTextChange: (text: string) => void;
 }
@@ -53,6 +55,7 @@ export function LibraryToolbar({
   favoritesDisabled,
   status,
   count,
+  busy,
   onOptionsChange,
   onTextChange,
 }: LibraryToolbarProps): JSX.Element {
@@ -71,6 +74,11 @@ export function LibraryToolbar({
   }, [text]);
 
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
+
+  const [announced, setAnnounced] = useState("");
+  useEffect(() => {
+    if (!busy) setAnnounced(count ? `Showing ${count}` : "");
+  }, [busy, count]);
 
   const changeDraft = (value: string): void => {
     setDraft(value);
@@ -143,7 +151,7 @@ export function LibraryToolbar({
           >
             <option value="all">All content</option>
             <option value="explicit">Explicit</option>
-            <option value="clean">Clean</option>
+            <option value="clean">Not explicit</option>
           </select>
         ) : null}
       </div>
@@ -157,6 +165,9 @@ export function LibraryToolbar({
           {count ? <span className="library-result-count">{count}</span> : null}
         </div>
       ) : null}
+      <span className="sr-only" role="status" data-library-announce>
+        {announced}
+      </span>
     </div>
   );
 }

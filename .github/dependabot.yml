@@ -4,17 +4,27 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # Matches the 3-day minimum release age the npm and cargo update scripts apply.
+    cooldown:
+      default-days: 3
     groups:
       dev-dependencies:
         dependency-type: development
       tauri:
         patterns:
           - "@tauri-apps/*"
+    ignore:
+      # typescript-eslint does not support TypeScript 7 yet, so the grouped update fails to install.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: "/src-tauri"
     schedule:
       interval: weekly
+    # Matches the 3-day minimum release age the npm and cargo update scripts apply.
+    cooldown:
+      default-days: 3
     groups:
       tauri:
         patterns:
@@ -24,3 +34,6 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # Matches the 3-day minimum release age the npm and cargo update scripts apply.
+    cooldown:
+      default-days: 3

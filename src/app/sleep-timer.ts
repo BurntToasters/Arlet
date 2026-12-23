@@ -4,6 +4,7 @@ import {
   type SleepTimerState,
   type Track,
 } from "../domain/music.ts";
+import { latestSeek } from "../musickit/player.ts";
 
 export type SleepTimerOption =
   { mode: "minutes"; minutes: number } | { mode: "endOfTrack" };
@@ -55,6 +56,7 @@ export function createSleepTimer(
         status: PlaybackState["status"];
         positionSeconds: number;
         durationSeconds: number;
+        seek: number;
       }
     | undefined;
 
@@ -100,6 +102,7 @@ export function createSleepTimer(
         status: playback.status,
         positionSeconds: playback.positionSeconds,
         durationSeconds: playback.durationSeconds,
+        seek: latestSeek().generation,
       };
       dependencies.setState({ mode: "endOfTrack" });
     },
@@ -121,8 +124,11 @@ export function createSleepTimer(
         armed.track !== undefined && !isSameTrack(armed.track, current);
       const stopped = status === "stopped" && armed.status !== "stopped";
       // Repeat One, or the same song queued twice, keeps the track the same, so
-      // the end shows up as the position wrapping from the end to the start.
+      // the end shows up as the position wrapping from the end to the start. A
+      // seek moves the position the same way, so it re-arms from the target.
+      const seek = latestSeek().generation;
       const restarted =
+        seek === armed.seek &&
         !trackChanged &&
         armed.durationSeconds > 0 &&
         armed.positionSeconds >= armed.durationSeconds - END_WINDOW_SECONDS &&
@@ -130,6 +136,7 @@ export function createSleepTimer(
       armed.status = status;
       armed.positionSeconds = positionSeconds;
       armed.durationSeconds = durationSeconds;
+      armed.seek = seek;
       if (trackChanged || stopped || restarted) fire();
     },
   };

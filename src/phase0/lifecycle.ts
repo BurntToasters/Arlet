@@ -1,6 +1,9 @@
 export type LifecycleLog = (message: string) => void;
 
-export function registerLifecycleDiagnostics(log: LifecycleLog): () => void {
+export function registerLifecycleDiagnostics(
+  log: LifecycleLog,
+  options: { windowFocus?: boolean } = {},
+): () => void {
   const onVisibility = (): void => {
     log(`lifecycle: visibility ${document.visibilityState}`);
   };
@@ -23,8 +26,12 @@ export function registerLifecycleDiagnostics(log: LifecycleLog): () => void {
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("online", onOnline);
   window.addEventListener("offline", onOffline);
-  window.addEventListener("focus", onFocus);
-  window.addEventListener("blur", onBlur);
+  // Every window switch fires these, which would push useful lines out of the
+  // support report, so only development builds log them.
+  if (options.windowFocus) {
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+  }
   navigator.mediaDevices?.addEventListener("devicechange", onDeviceChange);
 
   return () => {

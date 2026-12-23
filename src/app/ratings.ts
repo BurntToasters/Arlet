@@ -95,6 +95,31 @@ function trimCache(
 
 // Apple's ratings endpoint takes up to 100 ids in one request.
 const RATING_BATCH_IDS = 100;
+// A whole library asks for a hundred batches, and Apple answers a burst with 429.
+const RATING_CONCURRENCY = 4;
+
+/** Runs at most `limit` tasks at once, the rest in call order. */
+function createLimiter(
+  limit: number,
+): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    // A finished task hands its slot straight to the next waiter.
+    if (active >= limit) {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    } else {
+      active += 1;
+    }
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active -= 1;
+    }
+  };
+}
 // Set by createRatings, the one ratings owner the app builds.
 let batchLoader:
   | ((targets: readonly RatingTarget[]) => Promise<readonly string[]>)
@@ -124,6 +149,8 @@ export function trackRatingTarget(track: Track): RatingTarget {
 
 export interface Ratings {
   rate(target: RatingTarget, value: RatingValue): Promise<void>;
+  /** Rates many items at once and reports the outcome in one message. */
+  rateMany(targets: readonly RatingTarget[], value: RatingValue): Promise<void>;
   loadRating(target: RatingTarget): Promise<void>;
   /** Resolves to the library section that gained the item, if it was added. */
   addToLibrary(target: RatingTarget): Promise<RatableKind | undefined>;
@@ -155,6 +182,9 @@ export function createRatings(
   let loadKey: string | undefined;
   let playingKey: string | undefined;
   let accountGeneration = 0;
+  // Separate, so a bulk change does not wait behind a long filter load.
+  const lookupSlot = createLimiter(RATING_CONCURRENCY);
+  const bulkSlot = createLimiter(RATING_CONCURRENCY);
 
   // A key with a write or lookup in flight is never evicted from the caches.
   const isBusy = (key: string): boolean =>
@@ -255,47 +285,63 @@ export function createRatings(
     }
   };
 
-  const rate = async (
-    target: RatingTarget,
-    value: RatingValue,
-  ): Promise<void> => {
-    const accountAtStart = accountGeneration;
-    const type = ratingResourceType(target);
-    if (!type) {
-      reportActionError(new Error("This item cannot be rated."));
-      return;
-    }
-    const key = ratingKey(type, target.id);
+  /**
+   * Claims a key for a new write, before the new value is shown. The caller
+   * trims the caches once after its claims.
+   */
+  const claim = (key: string): number => {
     const generation = (generations.get(key) ?? 0) + 1;
-    remember(generations, key, generation);
+    generations.delete(key);
+    generations.set(key, generation);
     // With no write in flight, the displayed value is the server's value.
+    // No displayed value means unknown, not "no rating".
     if (!inFlight.has(key)) {
-      remember(settled, key, getState().ratings[key] ?? 0);
+      const shown = getState().ratings[key];
+      settled.delete(key);
+      if (shown !== undefined) settled.set(key, shown);
     }
-    setRating(key, value);
     inFlight.set(key, (inFlight.get(key) ?? 0) + 1);
+    return generation;
+  };
+
+  const trimClaimed = (keep: string): void => {
+    trimCache(generations, keep, isBusy);
+    trimCache(settled, keep, isBusy);
+  };
+
+  /**
+   * Sends a claimed write after the earlier ones for the key, and rolls the
+   * shown value back if it fails. Resolves with the failure, if any.
+   */
+  const queueWrite = async (
+    target: RatingTarget,
+    type: RatingResourceType,
+    value: RatingValue,
+    generation: number,
+    slot: <T>(task: () => Promise<T>) => Promise<T> = (task) => task(),
+  ): Promise<{ error: unknown } | undefined> => {
+    const accountAtStart = accountGeneration;
+    const key = ratingKey(type, target.id);
+    let failure: { error: unknown } | undefined;
     const write = (tails.get(key) ?? Promise.resolve()).then(async () => {
       if (accountGeneration !== accountAtStart) return;
       try {
-        if (value === 0) {
-          await clearRating(request(), type, target.id);
-        } else {
-          await putRating(request(), type, target.id, value);
-        }
-        if (accountGeneration === accountAtStart) {
-          remember(settled, key, value);
-        }
+        await slot(async () => {
+          if (accountGeneration !== accountAtStart) return;
+          if (value === 0) {
+            await clearRating(request(), type, target.id);
+          } else {
+            await putRating(request(), type, target.id, value);
+          }
+        });
+        if (accountGeneration === accountAtStart) settled.set(key, value);
       } catch (error) {
-        if (
-          accountGeneration === accountAtStart &&
-          generations.get(key) === generation
-        ) {
-          setRating(key, settled.get(key) ?? 0);
+        if (accountGeneration !== accountAtStart) return;
+        if (generations.get(key) === generation) {
+          setRatings([[key, settled.get(key)]]);
         }
-        if (accountGeneration === accountAtStart) {
-          context.log(`Rating update failed: ${safeErrorMessage(error)}`);
-          reportActionError(error);
-        }
+        context.log(`Rating update failed: ${safeErrorMessage(error)}`);
+        failure = { error };
       } finally {
         if (accountGeneration === accountAtStart) {
           const remaining = (inFlight.get(key) ?? 1) - 1;
@@ -315,6 +361,78 @@ export function createRatings(
       if (tails.get(key) === write) tails.delete(key);
     });
     await write;
+    return failure;
+  };
+
+  const rate = async (
+    target: RatingTarget,
+    value: RatingValue,
+  ): Promise<void> => {
+    const type = ratingResourceType(target);
+    if (!type) {
+      reportActionError(new Error("This item cannot be rated."));
+      return;
+    }
+    const key = ratingKey(type, target.id);
+    const generation = claim(key);
+    trimClaimed(key);
+    setRating(key, value);
+    const failure = await queueWrite(target, type, value, generation);
+    if (failure) reportActionError(failure.error);
+  };
+
+  const rateMany = async (
+    targets: readonly RatingTarget[],
+    value: RatingValue,
+  ): Promise<void> => {
+    const accountAtStart = accountGeneration;
+    const wanted = new Map<
+      string,
+      { target: RatingTarget; type: RatingResourceType }
+    >();
+    let ratable = 0;
+    for (const target of targets) {
+      const type = ratingResourceType(target);
+      if (!type) continue;
+      ratable += 1;
+      const key = ratingKey(type, target.id);
+      if (getState().ratings[key] !== value) wanted.set(key, { target, type });
+    }
+    if (wanted.size === 0) {
+      reportNotice(
+        ratable === 0
+          ? "These items cannot be rated."
+          : "Nothing to change. The ratings are already set.",
+      );
+      return;
+    }
+    const claimed = [...wanted].map(([key, item]) => ({
+      ...item,
+      key,
+      generation: claim(key),
+    }));
+    trimClaimed("");
+    setRatings(claimed.map(({ key }) => [key, value]));
+    const results = await Promise.all(
+      claimed.map(({ target, type, generation }) =>
+        queueWrite(target, type, value, generation, bulkSlot),
+      ),
+    );
+    if (accountGeneration !== accountAtStart) return;
+    const failed = results.filter((result) => result !== undefined).length;
+    const total = claimed.length;
+    const items = total === 1 ? "item" : "items";
+    if (failed > 0) {
+      reportActionError(
+        new Error(`Could not update ${failed} of ${total} ${items}.`),
+      );
+      return;
+    }
+    reportNotice(
+      value === 1
+        ? `Added ${total} ${items} to Favorites.`
+        : `Updated ${total} ${items}.`,
+    );
   };
 
   const addToLibrary = async (
@@ -357,18 +475,19 @@ export function createRatings(
   };
 
   // One request per batch of ids for one endpoint. Only ids with no stored
-  // value and no lookup in flight are requested.
+  // value and no lookup in flight are requested. Returns what to store, with
+  // each key's generation from when the request went out.
   const fetchBatch = async (
     type: RatingResourceType,
     batch: readonly RatingTarget[],
     accountAtStart: number,
-  ): Promise<void> => {
-    const starts = new Map(
-      batch.map((target) => {
-        const key = ratingKey(type, target.id);
-        return [key, generations.get(key) ?? 0] as const;
-      }),
-    );
+  ): Promise<[key: string, start: number, value: RatingValue][]> => {
+    // The account may have changed while this batch waited for its turn.
+    if (accountGeneration !== accountAtStart) return [];
+    const starts = batch.map((target) => {
+      const key = ratingKey(type, target.id);
+      return { id: target.id, key, start: generations.get(key) ?? 0 };
+    });
     let values: Map<string, RatingValue>;
     try {
       values = await getRatings(
@@ -376,33 +495,44 @@ export function createRatings(
         type,
         batch.map((target) => target.id),
       );
-      for (const target of batch) failed.delete(ratingKey(type, target.id));
     } catch (error) {
       if (httpStatusOf(error) !== 404) {
-        for (const target of batch) markFailed(ratingKey(type, target.id));
+        for (const { key } of starts) markFailed(key);
         context.log(`Rating lookup failed: ${safeErrorMessage(error)}`);
-        return;
+        return [];
       }
       // Apple answers 404 when the items have no rating.
       values = new Map();
-      for (const target of batch) failed.delete(ratingKey(type, target.id));
     }
+    for (const { key } of starts) failed.delete(key);
+    return starts.map(({ id, key, start }) => [
+      key,
+      start,
+      values.get(id) ?? 0,
+    ]);
+  };
+
+  /** Runs a few batches and stores their answers in one update. */
+  const fetchGroup = async (
+    group: readonly {
+      type: RatingResourceType;
+      batch: readonly RatingTarget[];
+    }[],
+    accountAtStart: number,
+  ): Promise<void> => {
+    const results = await Promise.all(
+      group.map(({ type, batch }) =>
+        lookupSlot(() => fetchBatch(type, batch, accountAtStart)),
+      ),
+    );
+    if (accountGeneration !== accountAtStart) return;
     const entries: [string, RatingValue][] = [];
-    for (const target of batch) {
-      const key = ratingKey(type, target.id);
+    for (const [key, start, value] of results.flat()) {
       // Same guards as a single lookup: no newer change and no unsettled write.
-      if (
-        accountGeneration !== accountAtStart ||
-        inFlight.has(key) ||
-        (generations.get(key) ?? 0) !== starts.get(key)
-      ) {
-        continue;
-      }
-      const value = values.get(target.id) ?? 0;
+      if (inFlight.has(key) || (generations.get(key) ?? 0) !== start) continue;
       remember(settled, key, value);
       entries.push([key, value]);
     }
-    // One store update for the whole batch, not one per id.
     setRatings(entries);
   };
 
@@ -432,22 +562,34 @@ export function createRatings(
       list.push(target);
       byType.set(type, list);
     }
+    const batches = [...byType].flatMap(([type, list]) =>
+      Array.from(
+        { length: Math.ceil(list.length / RATING_BATCH_IDS) },
+        (_, index) => ({
+          type,
+          batch: list.slice(
+            index * RATING_BATCH_IDS,
+            (index + 1) * RATING_BATCH_IDS,
+          ),
+        }),
+      ),
+    );
     const pending: Promise<void>[] = [];
-    for (const [type, list] of byType) {
-      for (let start = 0; start < list.length; start += RATING_BATCH_IDS) {
-        const batch = list.slice(start, start + RATING_BATCH_IDS);
-        const keys = batch.map((target) => ratingKey(type, target.id));
-        const lookup = fetchBatch(type, batch, accountAtStart);
-        // Single lookups for these ids now share this request.
-        for (const key of keys) lookups.set(key, lookup);
-        pending.push(
-          lookup.finally(() => {
-            for (const key of keys) {
-              if (lookups.get(key) === lookup) lookups.delete(key);
-            }
-          }),
-        );
-      }
+    for (let start = 0; start < batches.length; start += RATING_CONCURRENCY) {
+      const group = batches.slice(start, start + RATING_CONCURRENCY);
+      const keys = group.flatMap(({ type, batch }) =>
+        batch.map((target) => ratingKey(type, target.id)),
+      );
+      const lookup = fetchGroup(group, accountAtStart);
+      // Single lookups for these ids now share this request.
+      for (const key of keys) lookups.set(key, lookup);
+      pending.push(
+        lookup.finally(() => {
+          for (const key of keys) {
+            if (lookups.get(key) === lookup) lookups.delete(key);
+          }
+        }),
+      );
     }
     // In-flight lookups may have started before this call; waiting for them
     // keeps the failure list accurate for every key the caller asked about.
@@ -471,5 +613,12 @@ export function createRatings(
     clearRatings();
   };
 
-  return { rate, loadRating, addToLibrary, syncCurrentTrack, reset };
+  return {
+    rate,
+    rateMany,
+    loadRating,
+    addToLibrary,
+    syncCurrentTrack,
+    reset,
+  };
 }

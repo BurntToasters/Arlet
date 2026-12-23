@@ -34,8 +34,9 @@ export interface SearchSuggestionsProps {
 }
 
 /**
- * Listbox under the Search field. The input owns focus and the keyboard, so
- * rows are plain options; mousedown is cancelled so the field keeps focus.
+ * Listbox under the Search field. The input owns the keys for its rows; Tab
+ * reaches "Clear recent searches". Mousedown is cancelled so a click leaves
+ * focus in the field.
  * A polite live region announces the refresh without moving focus.
  */
 export function SearchSuggestions({
@@ -63,6 +64,7 @@ export function SearchSuggestions({
           id={listId}
           className="search-suggestions-list"
           role="listbox"
+          aria-label={heading}
           aria-busy={stale ? "true" : undefined}
         >
           {options.map((option, index) => (
@@ -117,6 +119,9 @@ export function SearchSuggestions({
         </ul>
         {onClearRecent && options.length > 0 ? (
           <div className="search-suggestions-footer">
+            <span id={`${listId}-hint`} className="search-suggestions-hint">
+              Delete removes the highlighted search.
+            </span>
             <button
               className="search-suggestions-clear"
               type="button"

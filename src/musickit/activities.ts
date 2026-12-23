@@ -31,12 +31,14 @@ function playlistRefsOf(resource: AppleMusicResource): UnknownRecord[] {
 /**
  * An Apple Music activity with up to 10 of its playlists. References that
  * carry attributes are used as they are; bare ids are read in one request.
- * Rejects when Apple does not return the activity.
+ * Rejects when Apple does not return the activity. A failed playlist lookup
+ * keeps the references that had attributes, marked `partial`, and rejects when
+ * there were none.
  */
 export async function loadActivity(
   instance: MusicKit.MusicKitInstance,
   id: string,
-): Promise<Activity> {
+): Promise<Activity & { partial?: true }> {
   const storefront = await resolveStorefront(instance);
   const request = resolveMusicKitMusicRequest(instance);
   const base = `/v1/catalog/${encodeURIComponent(storefront)}`;
@@ -59,13 +61,19 @@ export async function loadActivity(
     if (playlist) playlists.set(refId, playlist);
     else bareIds.push(refId);
   }
+  let partial = false;
   if (bareIds.length > 0) {
-    const lookup = await request(`${base}/playlists`, {
-      ids: bareIds.join(","),
-    });
-    for (const entry of dataArray(lookup)) {
-      const playlist = normalizePlaylistResource(entry as AppleMusicResource);
-      if (playlist) playlists.set(playlist.id, playlist);
+    try {
+      const lookup = await request(`${base}/playlists`, {
+        ids: bareIds.join(","),
+      });
+      for (const entry of dataArray(lookup)) {
+        const playlist = normalizePlaylistResource(entry as AppleMusicResource);
+        if (playlist) playlists.set(playlist.id, playlist);
+      }
+    } catch (error) {
+      if (playlists.size === 0) throw error;
+      partial = true;
     }
   }
 
@@ -82,5 +90,6 @@ export async function loadActivity(
       const playlist = playlists.get(String(ref.id));
       return playlist ? [playlist] : [];
     }),
+    ...(partial ? { partial } : {}),
   };
 }

@@ -1,9 +1,10 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
-import type { HashRouter } from "../routing/router.ts";
+import { serializeRoute, type HashRouter } from "../routing/router.ts";
 import { getState, setUiState, subscribePlaybackPosition } from "../state.ts";
 import type { AppController } from "./controller.ts";
 import {
+  browserKey,
   hasOpenDialog,
   isEditableTarget,
   isShortcutOverlayKey,
@@ -31,6 +32,7 @@ import { DevDiagnostics } from "./DevDiagnostics.tsx";
 import { MediaSessionSync } from "./MediaSessionSync.tsx";
 import { MiniPlayer } from "../components/MiniPlayer.tsx";
 import { exitMiniPlayer, toggleMiniPlayer } from "./mini-player.ts";
+import { openSearch } from "./open-search.ts";
 import { UpdateReadyModal } from "../components/UpdateReadyModal.tsx";
 import { UpdateRequiredDialog } from "../components/UpdateRequiredDialog.tsx";
 import { ContextMenu } from "../components/ContextMenu.tsx";
@@ -152,9 +154,40 @@ function AppLayout({
     root.dataset.windowEffect = state.windowEffect.applied;
   }, [state.settings.theme, state.windowEffect.applied]);
 
+  // Now Playing covers the page, so a new page would open out of sight. As in
+  // RouteView, Search rewriting its address while typing is the same page.
+  const route = state.navigation;
+  const pageKey = `${router.getEntry()} ${
+    route.kind === "search"
+      ? `search:${route.all ?? ""}`
+      : serializeRoute(route)
+  }`;
+  const shownPage = useRef(pageKey);
   useEffect(() => {
+    if (shownPage.current === pageKey) return;
+    shownPage.current = pageKey;
+    if (getState().ui.nowPlayingOpen) void closeNowPlayingLeavingFullscreen();
+  }, [pageKey]);
+
+  // Layout effect, so keys work as soon as the shell is on screen.
+  useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       const miniActive = getState().ui.miniPlayer === true;
+      // Taken from the WebView first, also where Arlet then does nothing.
+      const browser = browserKey(event);
+      if (browser) {
+        const used = event.defaultPrevented;
+        event.preventDefault();
+        if (browser === "refresh" && !used && !hasOpenDialog()) {
+          void controller
+            .refreshCurrentData()
+            .catch(logFailure(controller, "Refresh failed"));
+        }
+        return;
+      }
+      // A menu, popover or dialog already used this key: one layer per press.
+      if (event.defaultPrevented) return;
+      const singleKeys = getState().settings.singleKeyShortcuts !== false;
       if (
         event.ctrlKey &&
         event.shiftKey &&
@@ -186,10 +219,10 @@ function AppLayout({
         void exitMiniPlayer().catch(reportActionError);
         return;
       }
-      const action = shortcutFor(event);
+      const action = shortcutFor(event, singleKeys);
       if (action && runShortcut(controller, action)) {
         event.preventDefault();
-      } else if (isShortcutOverlayKey(event)) {
+      } else if (isShortcutOverlayKey(event, singleKeys)) {
         // Typing `?` in a field or stacking on another dialog must not open it.
         // The overlay is not rendered in mini mode, so it cannot open there.
         if (miniActive || isEditableTarget(event.target) || hasOpenDialog()) {
@@ -212,30 +245,14 @@ function AppLayout({
       ) {
         if (hasOpenDialog()) return;
         event.preventDefault();
-        router.navigate({ kind: "search", query: "" });
-        // The Search view may render a few frames after navigation.
-        let attempts = 0;
-        const focusSearch = (): void => {
-          const input =
-            document.querySelector<HTMLInputElement>(".search-form input");
-          if (input) input.focus();
-          else if ((attempts += 1) < 30) requestAnimationFrame(focusSearch);
-        };
-        requestAnimationFrame(focusSearch);
-      } else if (event.ctrlKey && event.key.toLowerCase() === "r") {
-        if (hasOpenDialog()) return;
-        event.preventDefault();
-        void controller
-          .refreshCurrentData()
-          .catch(logFailure(controller, "Refresh failed"));
+        openSearch();
       } else if (event.altKey && event.key === "ArrowLeft") {
-        if (hasOpenDialog()) return;
+        // Prevented even behind a dialog, or the WebView goes back itself.
         event.preventDefault();
-        router.back();
+        if (!hasOpenDialog()) router.back();
       } else if (event.altKey && event.key === "ArrowRight") {
-        if (hasOpenDialog()) return;
         event.preventDefault();
-        router.forward();
+        if (!hasOpenDialog()) router.forward();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -350,13 +367,12 @@ function AppLayout({
   }, [controller]);
 
   if (state.ui.miniPlayer) {
-    // Only the visible layout changes: playback sync and toasts stay mounted.
-    // The notices and modals keep their state in the store and show again on exit.
+    // Only the visible layout changes: playback sync stays on, and toasts live
+    // in App. The notices and modals keep their state in the store.
     return (
       <>
         <MediaSessionSync />
         <MiniPlayer />
-        <ActionToasts />
       </>
     );
   }
@@ -387,7 +403,6 @@ function AppLayout({
       {shortcutsOpen ? (
         <ShortcutOverlay onClose={() => setShortcutsOpen(false)} />
       ) : null}
-      <ActionToasts />
       <div className="notice-stack">
         <SessionExpiredNotice />
         <PreviewNotice />
@@ -424,6 +439,8 @@ export function App({
   return (
     <AppProvider controller={controller} router={router}>
       <AppLayout diagnosticsStore={diagnosticsStore} />
+      {/* Outside the layout, so a toast survives the mini player switch. */}
+      <ActionToasts />
       <UpdateModals />
     </AppProvider>
   );

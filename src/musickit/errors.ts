@@ -26,6 +26,10 @@ const REASON_CODES: Record<string, AppErrorCode> = {
   NOT_FOUND: "CONTENT_UNAVAILABLE",
 };
 
+/** Apple's developer and Music User tokens; a paging "token" is neither. */
+const APPLE_TOKEN_PATTERN =
+  /\b(?:developer|(?:music|media)[ -]?user|user|authorization)[ -]?token\b/u;
+
 const LICENSE_REASONS = new Set(["MEDIA_LICENSE", "DEVICE_LIMIT"]);
 
 function messageOf(error: unknown): string {
@@ -44,7 +48,7 @@ export function friendlyPlaybackMessage(error: unknown): string {
     return "Apple Music couldn't start playback. If it's playing on another device, stop it there. If you changed your Apple ID password, sign in again.";
   }
   if (reason === "CONTENT_RESTRICTED") {
-    return "MusicKit restricted this song. Check your Apple Music content settings.";
+    return "Apple Music restricted this song. Check your Apple Music content settings.";
   }
   return redactSensitive(messageOf(error));
 }
@@ -70,7 +74,7 @@ export function mapErrorToCode(error: unknown): AppErrorCode {
   }
   // Checked before sign-in: "authorization token expired" is an expiry.
   if (
-    text.includes("token") &&
+    APPLE_TOKEN_PATTERN.test(text) &&
     (text.includes("expir") ||
       text.includes("invalid") ||
       text.includes("revok"))
@@ -104,6 +108,8 @@ export function mapErrorToCode(error: unknown): AppErrorCode {
   }
   if (
     text.includes("unavailable") ||
+    // Arlet's own message for a play where no song resolved.
+    text.includes("none of these songs are available") ||
     text.includes("not found") ||
     /\b404\b/u.test(text) ||
     text.includes("not playable") ||
@@ -113,10 +119,12 @@ export function mapErrorToCode(error: unknown): AppErrorCode {
     return "CONTENT_UNAVAILABLE";
   }
   if (
-    text.includes("musickit") &&
-    (text.includes("init") ||
-      text.includes("configur") ||
-      text.includes("load"))
+    // Arlet's own message for a call made before the start finished.
+    text.includes("apple music is still starting") ||
+    (text.includes("musickit") &&
+      (text.includes("init") ||
+        text.includes("configur") ||
+        text.includes("load")))
   ) {
     return "MUSICKIT_INIT_FAILED";
   }

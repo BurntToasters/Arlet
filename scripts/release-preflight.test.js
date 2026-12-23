@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  assertNoTrackedSecrets,
   checkLiveMusicKitToken,
+  missingReleaseSettings,
   MUSICKIT_TOKEN_LIVE_MIN_DAYS,
   MUSICKIT_TOKEN_PUBLIC_URL,
 } from "./release-preflight.js";
+import { safeChildEnv } from "./safe-child-env.cjs";
 
 const DAY = 86_400;
 const NOW = 1_800_000_000;
@@ -184,27 +189,182 @@ test("the canary runs the hosted check weekly without a release-age gate", () =>
   assert.doesNotMatch(workflow, /releases\/latest/);
 });
 
-test("ci and release tooling drop the embedded-token gate and skip switch", () => {
+test("ci has no embedded-token skip switch", () => {
   assert.doesNotMatch(
     read(".github/workflows/ci.yml"),
     /ARLET_SKIP_MUSICKIT_TOKEN/,
   );
-  assert.doesNotMatch(
-    read("scripts/release-preflight.js"),
-    /ARLET_SKIP_MUSICKIT_TOKEN/,
-  );
-  const windowsBuild = read("scripts/tauri-windows-build.js");
-  assert.doesNotMatch(windowsBuild, /ARLET_SKIP_MUSICKIT_TOKEN/);
-  assert.doesNotMatch(windowsBuild, /MUSICKIT_DEVELOPER_TOKEN is missing/);
 });
 
-test("release builds strip the MusicKit developer token from the build env", () => {
-  const windowsBuild = read("scripts/tauri-windows-build.js");
-  const match = windowsBuild.match(
-    /const SECRETS_NOT_FOR_BUILD = \[([\s\S]*?)\];/,
+// Ways a child environment could leak or break:
+// - a release secret survives, including under another letter case (Windows ignores case);
+// - a setting the child needs (PATH, Spaces bucket, plain flags) is dropped;
+// - the caller's environment is mutated, so later signing steps lose their key.
+const RELEASE_SECRETS = [
+  "TAURI_SIGNING_PRIVATE_KEY",
+  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+  "TAURI_SIGNING_PRIVATE_KEY_PATH",
+  "GPG_PASSPHRASE",
+  "ARLET_TOKEN_SPACES_KEY",
+  "ARLET_TOKEN_SPACES_SECRET",
+  "AZURE_CLIENT_SECRET",
+  "AZURE_CLIENT_ID",
+  "AZURE_TENANT_ID",
+  "APPLE_PASSWORD",
+  "MUSICKIT_P8_PATH",
+  "MUSICKIT_KEY_ID",
+  "MUSICKIT_DEVELOPER_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "gpg_passphrase",
+  "Azure_Client_Secret",
+];
+
+test("child environment drops every release secret and keeps the rest", () => {
+  const env = {
+    PATH: "bin",
+    ARLET_TOKEN_SPACES_BUCKET: "bucket",
+    SKIP_WIN_CODESIGN: "1",
+    ...Object.fromEntries(RELEASE_SECRETS.map((name) => [name, "secret"])),
+  };
+  const before = { ...env };
+  assert.deepEqual(safeChildEnv(env), {
+    PATH: "bin",
+    ARLET_TOKEN_SPACES_BUCKET: "bucket",
+    SKIP_WIN_CODESIGN: "1",
+  });
+  assert.deepEqual(env, before);
+});
+
+// Ways the tracked-secret scan could fail:
+// - a private key already committed passes because nothing is staged;
+// - a committed .env file (root or nested, any suffix) passes, or .env.example is refused;
+// - the matched key or the file's values reach the error message;
+// - git cannot run (not a repository) and the scan passes anyway.
+const PEM_HEADER = ["-----BEGIN", "EC PRIVATE KEY-----"].join(" ");
+
+function trackedRepo(t, files) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "arlet-scan-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const git = (...args) =>
+    execFileSync("git", args, { cwd: directory, stdio: "ignore" });
+  git("init", "-q");
+  for (const [name, contents] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(directory, name)), { recursive: true });
+    fs.writeFileSync(path.join(directory, name), contents);
+    git("add", "-f", name);
+  }
+  return directory;
+}
+
+test("tracked-secret scan accepts a clean tree with .env.example", (t) => {
+  const directory = trackedRepo(t, {
+    ".env.example": "GPG_PASSPHRASE=\n",
+    "notes.txt": "Never commit a private key.\n",
+  });
+  assert.doesNotThrow(() => assertNoTrackedSecrets(directory));
+});
+
+test("tracked-secret scan names committed keys and .env files, not values", (t) => {
+  const directory = trackedRepo(t, {
+    "docs/sample.txt": `${PEM_HEADER}\nSECRETBODY\n`,
+    ".env": "GPG_PASSPHRASE=SECRETVALUE\n",
+    "tools/.env.production": "TOKEN=SECRETVALUE\n",
+  });
+  assert.throws(
+    () => assertNoTrackedSecrets(directory),
+    (error) => {
+      for (const name of ["docs/sample.txt", ".env", "tools/.env.production"]) {
+        assert.ok(error.message.includes(name), name);
+      }
+      assert.doesNotMatch(error.message, /SECRET(?:BODY|VALUE)|BEGIN/);
+      return true;
+    },
   );
-  assert.ok(match, "SECRETS_NOT_FOR_BUILD list is missing");
-  assert.match(match[1], /"MUSICKIT_DEVELOPER_TOKEN"/);
+});
+
+test("tracked-secret scan fails closed outside a repository", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "arlet-norepo-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  assert.throws(() => assertNoTrackedSecrets(directory), /git/);
+});
+
+// Ways the settings check could fail, letting a build start that cannot finish:
+// - only the first missing name is reported;
+// - a blank value counts as set, or a fingerprint alone is rejected;
+// - AZURE_* are demanded when signing is skipped, or skipped by any value other than 1;
+// - a stable without AFTER_PACK_LOC passes, or a beta is made to set it;
+// - a failing `gh auth status` passes, or hides the other missing names.
+const AZURE_NAMES = [
+  "AZURE_CLIENT_ID",
+  "AZURE_TENANT_ID",
+  "AZURE_CLIENT_SECRET",
+  "AZURE_ARTIFACT_SIGNING_ENDPOINT",
+  "AZURE_ARTIFACT_SIGNING_ACCOUNT",
+  "AZURE_ARTIFACT_SIGNING_PROFILE",
+  "AZURE_ARTIFACT_SIGNING_PUBLISHER",
+  "AZURE_ARTIFACT_SIGNING_PUBLISHER_DN",
+];
+const COMPLETE_SETTINGS = {
+  GPG_KEY_ID: "0123456789ABCDEF",
+  TAURI_SIGNING_PRIVATE_KEY: "key",
+  AFTER_PACK_LOC: "D:\\archive",
+  ...Object.fromEntries(AZURE_NAMES.map((name) => [name, "value"])),
+};
+const signedIn = () => {};
+const missingFor = (env, version = "1.0.0", assertGitHubAuth = signedIn) =>
+  missingReleaseSettings({ env, version, assertGitHubAuth }).join("\n");
+
+test("release settings are all reported at once", () => {
+  const report = missingFor({ GPG_KEY_ID: "  " }, "1.0.0", () => {
+    throw new Error("not logged in");
+  });
+  for (const name of [
+    "GPG_KEY_ID",
+    "GPG_RELEASE_FINGERPRINT",
+    "TAURI_SIGNING_PRIVATE_KEY",
+    "AFTER_PACK_LOC",
+    "gh auth status",
+    ...AZURE_NAMES,
+  ]) {
+    assert.ok(report.includes(name), name);
+  }
+  assert.equal(missingFor(COMPLETE_SETTINGS), "");
+});
+
+test("release settings follow the fingerprint, signing and channel rules", () => {
+  const { GPG_KEY_ID, ...withoutKeyId } = COMPLETE_SETTINGS;
+  assert.equal(
+    missingFor({ ...withoutKeyId, GPG_RELEASE_FINGERPRINT: GPG_KEY_ID }),
+    "",
+  );
+  const unsigned = {
+    GPG_KEY_ID,
+    TAURI_SIGNING_PRIVATE_KEY: "key",
+    SKIP_WIN_CODESIGN: "1",
+  };
+  assert.equal(missingFor(unsigned, "1.0.0-beta.1"), "");
+  assert.match(
+    missingFor({ ...unsigned, SKIP_WIN_CODESIGN: "true" }, "1.0.0-beta.1"),
+    /AZURE_CLIENT_ID/,
+  );
+  assert.match(missingFor(unsigned, "1.0.0"), /AFTER_PACK_LOC/);
+});
+
+// The app verifies the hosted token exactly as stored, so padding must not be trimmed away.
+test("live check rejects a token with surrounding whitespace", async () => {
+  const token = fakeToken({ days: 120 });
+  for (const padded of [` ${token}`, `${token}\n`, `\t${token}\r\n`]) {
+    const { fetchFn } = liveFetch({ bytes: hostedBytes({ token: padded }) });
+    await assert.rejects(
+      checkLiveMusicKitToken({ fetchFn, nowSeconds: NOW }),
+      (error) => {
+        assert.match(error.message, /whitespace/);
+        assert.equal(error.message.includes(token), false);
+        return true;
+      },
+    );
+  }
 });
 
 test(".env.example documents the publish variables and keeps the debug token", () => {

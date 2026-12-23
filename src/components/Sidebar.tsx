@@ -34,6 +34,7 @@ import {
   type RuntimeAppState,
 } from "../state.ts";
 import { openSupportPage } from "../platform/support.ts";
+import { openSearch } from "../app/open-search.ts";
 import { reportActionError, reportNotice } from "./action-errors.ts";
 import { draggedTracks, isTrackDrag } from "./track-selection.ts";
 import { canEditOf, editInAppleMusicAttribute } from "./context-target.ts";
@@ -218,6 +219,17 @@ function resolvePinDisplay(
     : {};
 }
 
+const regionNames = new Intl.DisplayNames(["en"], {
+  type: "region",
+  fallback: "none",
+});
+
+/** "us" reads as "United States"; a code Windows cannot name shows nothing. */
+export function storefrontName(code: string | undefined): string | undefined {
+  if (!code || !/^[a-z]{2}$/iu.test(code)) return undefined;
+  return regionNames.of(code.toUpperCase());
+}
+
 // A cover link that expires while Arlet runs has already loaded, so only
 // links that were dead at startup are dropped.
 const STARTED_AT = Date.now();
@@ -281,6 +293,17 @@ export function Sidebar(): JSX.Element {
   const router = useAppRouter();
   const controller = useAppController();
   const account = state.account;
+  const country = storefrontName(account.storefront);
+  const accountTitle =
+    state.auth.status === "authorized" ? "Apple Music" : "Sign in";
+  const accountDetail =
+    state.auth.status !== "authorized"
+      ? "Connect account"
+      : state.auth.sessionExpired
+        ? "Sign in again"
+        : country
+          ? `${country} · Connected`
+          : "Connected";
   // Key of the pinned playlist a song drag is over, while it can take the drop.
   const [dropTarget, setDropTarget] = useState<string | undefined>(undefined);
   const [query, setQuery] = useState(
@@ -372,10 +395,11 @@ export function Sidebar(): JSX.Element {
   const pinsSettled =
     playlistsStatus === "success" || playlistsStatus === "refreshing";
 
-  // Library pins take a drop of songs from the song lists. Catalog pins do
-  // not, so they get no handlers and never call preventDefault.
-  const dropHandlers = (pin: PinnedPlaylist, name: string | undefined) => {
+  // Library pins that Apple lets Arlet edit take a drop of songs from the song
+  // lists. Others get no handlers and never call preventDefault.
+  const dropHandlers = (pin: PinnedPlaylist, name: string) => {
     if (pin.source !== "library") return {};
+    if (pinCanEdit(state, pinIndex, pin) === false) return {};
     const key = `${pin.source}:${pin.id}`;
     return {
       onDragOver: (event: DragEvent) => {
@@ -402,12 +426,11 @@ export function Sidebar(): JSX.Element {
         const tracks = draggedTracks();
         if (!tracks?.length) return;
         const count = tracks.length;
-        const label = name ?? "playlist";
         void controller
           .addTracksToPlaylist(pin.id, tracks)
           .then(() =>
             reportNotice(
-              `Added ${count} ${count === 1 ? "song" : "songs"} to ${label}.`,
+              `Added ${count} ${count === 1 ? "song" : "songs"} to ${name}.`,
             ),
           )
           .catch(reportActionError);
@@ -424,7 +447,9 @@ export function Sidebar(): JSX.Element {
     const display = resolvePinDisplay(state, pinIndex, pin);
     const name = display.name;
     const key = `${pin.source}:${pin.id}`;
-    const dropping = dropTarget === key;
+    // A pin that stopped taking drops mid-drag must not stay highlighted.
+    const dropping =
+      dropTarget === key && pinCanEdit(state, pinIndex, pin) !== false;
     if (name) {
       return (
         <button
@@ -460,7 +485,7 @@ export function Sidebar(): JSX.Element {
       return (
         <button
           key={key}
-          className={dropping ? "sidebar-link is-drop-target" : "sidebar-link"}
+          className="sidebar-link"
           type="button"
           aria-label="Pinned playlist"
           title="Pinned playlist"
@@ -474,7 +499,6 @@ export function Sidebar(): JSX.Element {
             pinCanEdit(state, pinIndex, pin),
           )}
           onClick={() => navigate(route)}
-          {...dropHandlers(pin, undefined)}
         >
           <ListMusic aria-hidden="true" size={18} strokeWidth={1.8} />
           <span>Playlist</span>
@@ -484,7 +508,7 @@ export function Sidebar(): JSX.Element {
     return (
       <button
         key={key}
-        className={dropping ? "sidebar-link is-drop-target" : "sidebar-link"}
+        className="sidebar-link"
         type="button"
         aria-label="Unknown playlist"
         title="Unknown playlist"
@@ -494,7 +518,6 @@ export function Sidebar(): JSX.Element {
         data-context-id={pin.id}
         data-context-route-kind="playlist"
         data-context-source={pin.source}
-        {...dropHandlers(pin, undefined)}
       >
         <ListMusic aria-hidden="true" size={18} strokeWidth={1.8} />
         <span>Unknown playlist</span>
@@ -509,7 +532,16 @@ export function Sidebar(): JSX.Element {
       aria-label="Main navigation"
     >
       <form className="sidebar-search" role="search" onSubmit={submitSearch}>
-        <Search aria-hidden="true" size={17} strokeWidth={1.8} />
+        {/* In the narrow rail only this button is left of the search box. */}
+        <button
+          className="sidebar-search-open"
+          type="button"
+          aria-label="Open search"
+          title="Search"
+          onClick={openSearch}
+        >
+          <Search aria-hidden="true" size={17} strokeWidth={1.8} />
+        </button>
         <input
           aria-label="Search Apple Music"
           type="search"
@@ -526,7 +558,7 @@ export function Sidebar(): JSX.Element {
           <>
             <div className="sidebar-heading">Pinned</div>
             <div
-              className="sidebar-group"
+              className="sidebar-group sidebar-pins"
               role="group"
               aria-label="Pinned playlists"
             >
@@ -547,7 +579,7 @@ export function Sidebar(): JSX.Element {
           onClick={() => void openSupportPage().catch(reportActionError)}
         >
           <Heart aria-hidden="true" size={18} strokeWidth={1.8} />
-          <span>Support Me</span>
+          <span>Support me</span>
         </button>
         <button
           className={`sidebar-link ${state.navigation.kind === "settings" ? "is-active" : ""}`.trim()}
@@ -565,11 +597,10 @@ export function Sidebar(): JSX.Element {
         <button
           className="account-link"
           type="button"
-          aria-label={
-            state.auth.status === "authorized"
-              ? "Apple Music account"
-              : "Sign in to Apple Music"
-          }
+          // The visible words come first; the CSS rail hides them.
+          aria-label={`${accountTitle} ${accountDetail}, ${
+            state.auth.status === "authorized" ? "account" : "Apple Music"
+          }`}
           title={
             state.auth.status === "authorized"
               ? "Apple Music account"
@@ -581,18 +612,8 @@ export function Sidebar(): JSX.Element {
             <UserRound size={16} strokeWidth={1.8} />
           </span>
           <span className="account-copy">
-            <strong>
-              {state.auth.status === "authorized" ? "Apple Music" : "Sign in"}
-            </strong>
-            <small>
-              {state.auth.status === "authorized"
-                ? state.auth.sessionExpired
-                  ? "Sign in again"
-                  : account.storefront
-                    ? `${account.storefront} · Connected`
-                    : "Connected"
-                : "Connect account"}
-            </small>
+            <strong>{accountTitle}</strong>
+            <small>{accountDetail}</small>
           </span>
         </button>
       </div>

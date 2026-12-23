@@ -12,16 +12,12 @@ import {
   normalizeUpdaterSignature,
   verifyUpdaterSignaturePayload,
 } from "./updater-signature-verifier.js";
+import { safeChildEnv, updaterSignerEnv } from "./safe-child-env.cjs";
 
 const DOMAIN = "arlet-minimum-version-v1";
 const SIGNER_TIMEOUT_MS = 120_000;
 const MAX_ISSUED_AT_SKEW_SECONDS = 86_400;
 const MAX_RUST_SEMVER_COMPONENT = 18_446_744_073_709_551_615n;
-const SIGNING_ENV_KEYS = [
-  "TAURI_SIGNING_PRIVATE_KEY",
-  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
-  "TAURI_SIGNING_PRIVATE_KEY_PATH",
-];
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -135,12 +131,6 @@ export function validateMinimumVersionPolicy(
   };
 }
 
-function withoutSigningKeys(env) {
-  const clean = { ...env };
-  for (const key of SIGNING_ENV_KEYS) delete clean[key];
-  return clean;
-}
-
 /** Signs the exact payload using the repository's configured Tauri updater key. */
 export function signMinimumVersionPolicy({
   issuedAt = currentUnixSeconds(),
@@ -175,7 +165,7 @@ export function signMinimumVersionPolicy({
       ],
       {
         cwd: root,
-        env: { ...env },
+        env: updaterSignerEnv(env),
         stdio: ["ignore", "pipe", "pipe"],
         encoding: "utf8",
         timeout: SIGNER_TIMEOUT_MS,
@@ -229,7 +219,7 @@ export function verifyMinimumVersionPolicy({
       signature: checked.signature,
       runner,
       tempRoot,
-      env: withoutSigningKeys(env),
+      env: safeChildEnv(env),
     });
   } catch (error) {
     const message = messageOf(error);
@@ -248,9 +238,10 @@ export const MINIMUM_VERSION_PUBLIC_URL =
 const LIVE_TIMEOUT_MS = 20_000;
 
 /**
- * Reads the live policy with a GET that bypasses caches. 403 and 404 mean
- * nothing is published yet and return `{ published: false, httpStatus }`.
- * Any other failure throws. A 200 body must be a valid policy whose signature
+ * Reads the live policy with a GET that bypasses caches. Only 404 means nothing
+ * is published yet and returns `{ published: false, httpStatus }`. Any other
+ * failure throws, including 403: an edge refusal must not skip the checks a
+ * publish makes against the live policy. A 200 body must be a valid policy whose signature
  * verifies against plugins.updater.pubkey.
  */
 export async function fetchLiveMinimumVersionPolicy({
@@ -273,7 +264,7 @@ export async function fetchLiveMinimumVersionPolicy({
       `${url} is unreachable (${error?.name ?? "request failed"}).`,
     );
   }
-  if (response.status === 403 || response.status === 404) {
+  if (response.status === 404) {
     return { published: false, httpStatus: response.status };
   }
   if (response.status !== 200) {
@@ -294,8 +285,7 @@ export async function fetchLiveMinimumVersionPolicy({
 
 /**
  * The `min-version:check` gate: the live file must exist (200), be a valid
- * policy, and verify. Needs no secrets. A 403 or 404 means nothing is
- * published yet.
+ * policy, and verify. Needs no secrets. A 404 means nothing is published yet.
  */
 export async function checkLiveMinimumVersionPolicy(options = {}) {
   const url = options.url ?? MINIMUM_VERSION_PUBLIC_URL;

@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   useAppController,
   useAppRouter,
@@ -24,10 +24,11 @@ import {
   ARTWORK_BACKDROP_BUCKET,
   normalizeArtworkUrl,
 } from "../musickit/normalize.ts";
+import { catalogSongIdOf } from "../musickit/song-info.ts";
 import { setUiState } from "../state.ts";
 import { Artwork } from "./Artwork.tsx";
 import { IconButton } from "./IconButton.tsx";
-import { liveSubtitle } from "./PlayerBar.tsx";
+import { liveSubtitle, PlayerError } from "./PlayerBar.tsx";
 import { VirtualList } from "./VirtualList.tsx";
 import { reportActionError } from "./action-errors.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
@@ -63,7 +64,8 @@ function useDialogPresence(open: boolean): {
 } {
   const [exiting, setExiting] = useState(false);
   const wasOpen = useRef(false);
-  useEffect(() => {
+  // The closing dialog takes focus as it mounts, so it must not mount late.
+  useLayoutEffect(() => {
     if (open) {
       wasOpen.current = true;
       setExiting(false);
@@ -119,7 +121,9 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
     ? liveSubtitle(live, current.title)
     : undefined;
 
-  useEffect(() => {
+  // Layout effects for focus: a passive one can run late enough to take focus
+  // back from wherever it has moved since.
+  useLayoutEffect(() => {
     // Unmounting happens on every close path, including the global Esc
     // shortcut, so focus always goes back to whatever opened the overlay.
     openerRef.current =
@@ -140,7 +144,7 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
     },
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     // The exit transition hands focus back at once, so keys and clicks reach
     // the page behind while the overlay fades out.
     if (closing) {
@@ -227,12 +231,15 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
         />
       ) : null}
       <header className="now-playing-header">
-        <span className="eyebrow">Now playing</span>
+        <span className="eyebrow">Now Playing</span>
         <div className="now-playing-header-actions">
           <button
             className="secondary-button"
             type="button"
-            disabled={!canControl}
+            // Apple builds a song station from the catalog song only.
+            disabled={
+              !canControl || !current || catalogSongIdOf(current) === undefined
+            }
             onClick={() => {
               if (!current) return;
               controller
@@ -244,7 +251,7 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
                 .catch(reportActionError);
             }}
           >
-            <Radio aria-hidden="true" size={16} /> Start Station
+            <Radio aria-hidden="true" size={16} /> Start station
           </button>
           <IconButton
             icon={fullscreen ? Minimize : Maximize}
@@ -320,6 +327,7 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
                 </>
               )}
             </p>
+            {playback.error ? <PlayerError error={playback.error} /> : null}
           </div>
           <div className="now-playing-controls">
             <TransportControls
@@ -332,6 +340,7 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
             />
             <PlaybackProgress
               hasTrack={Boolean(current)}
+              seekable={!playback.pendingRestore?.station}
               onSeek={(seconds) => run(() => controller.seek(seconds))}
             />
             <div className="now-playing-actions">
@@ -340,8 +349,8 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
                   <>
                     <IconButton
                       icon={Star}
-                      label={favorite ? "Undo Favorite" : "Favorite"}
-                      pressed={favorite}
+                      label={favorite ? "Undo favorite" : "Favorite"}
+                      className={favorite ? "is-active" : ""}
                       disabled={!canControl}
                       onClick={() =>
                         run(() =>
@@ -352,7 +361,7 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
                     <IconButton
                       icon={ThumbsDown}
                       label={disliked ? "Remove dislike" : "Dislike"}
-                      pressed={disliked}
+                      className={disliked ? "is-active" : ""}
                       disabled={!canControl}
                       onClick={() =>
                         run(() =>
@@ -383,7 +392,6 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
                     icon={playback.repeatMode === "one" ? Repeat1 : Repeat}
                     label={`Repeat ${playback.repeatMode ?? "off"}`}
                     disabled={autoplaying}
-                    pressed={repeating}
                     className={repeating ? "is-active" : ""}
                     onClick={() => run(() => controller.cycleRepeatMode())}
                   />
@@ -394,7 +402,7 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
           </div>
         </section>
         <section className="now-playing-side">
-          <h3 className="now-playing-side-heading">Up Next</h3>
+          <h3 className="now-playing-side-heading">Playing Next</h3>
           <UpNext
             queue={state.playback.queue}
             queueIndex={state.playback.queueIndex}
@@ -427,12 +435,18 @@ function UpNext({
   return (
     <VirtualList
       className="now-playing-queue"
-      aria-label="Up Next"
+      aria-label="Playing Next"
       items={upcoming}
       getKey={({ track, index }) => `${track.id}-${index}`}
       renderRow={({ track, index }) => (
         <li>
-          <button type="button" onClick={() => onPlay(index)}>
+          <button
+            type="button"
+            data-context-playable={
+              track.playable === false ? "false" : undefined
+            }
+            onClick={() => onPlay(index)}
+          >
             <Artwork track={track} size="sm" alt="" />
             <span className="now-playing-queue-copy">
               <strong>{track.title}</strong>

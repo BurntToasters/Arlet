@@ -55,7 +55,10 @@ export function SearchTile({
       <span className="search-tile-copy">
         <small className="search-tile-kind">{kindLabel}</small>
         <strong title={title}>{title}</strong>
-        <small>{subtitle}</small>
+        {/* A result with no artist or curator would name its type twice. */}
+        {subtitle.toLowerCase() === kindLabel.toLowerCase() ? null : (
+          <small>{subtitle}</small>
+        )}
       </span>
     </>
   );

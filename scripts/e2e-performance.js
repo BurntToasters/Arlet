@@ -4,7 +4,12 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import {
+  fixtureCall,
+  leaveNoParkedQueue,
+  sleep,
+  waitFor,
+} from "./e2e-helpers.js";
 
 const STEADY_EVENTS = 50; // alternating playback-state and queue events
 const STEADY_TICKS = 100; // playbackTime ticks
@@ -38,7 +43,7 @@ const METRICS = [
 
 // Ceilings. null records only; a number makes its check fail above it.
 const LIBRARY_CARD_MAX = 600; // mounted cards in one library grid
-const UP_NEXT_ROW_MAX = 120; // mounted Up Next rows
+const UP_NEXT_ROW_MAX = 120; // mounted Playing Next rows
 // Live elements (document.getElementsByTagName("*")) while a grid is scrolled.
 // One card is 16 elements: the shell, the open button, the artwork box with
 // its img (or initials), the copy block (3), the actions box, the Play button
@@ -276,9 +281,74 @@ async function scrollLibrary(page, section, label) {
   };
 }
 
-/** Steady playback, a volume drag, the large library, Up Next, and artwork. */
+// Failure modes: cards of a virtual grid do not say their place in the whole
+// list; the focused card unmounts when scrolled out of view, dropping focus to
+// the page; or it stays mounted after focus leaves it.
+async function checkGridFocus(page) {
+  const cells = 'section[aria-label="Albums"] [role="listitem"]';
+  const read = () =>
+    page.evaluate(`
+      const cells = [...document.querySelectorAll(${JSON.stringify(cells)})];
+      const place = (cell) => cell && [
+        Number(cell.getAttribute("aria-posinset")),
+        Number(cell.getAttribute("aria-setsize")),
+      ];
+      const held = window.__ARLET_E2E_CARD__;
+      return {
+        first: place(cells[0]),
+        last: place(cells.at(-1)),
+        mounted: cells.length,
+        heldConnected: held?.isConnected ?? null,
+        heldFocused: held ? document.activeElement === held : null,
+      };`);
+  const scrollTo = (end) =>
+    page.evaluate(`
+      const scroller = document.querySelector('.content-scroll');
+      if (scroller) scroller.scrollTop = ${end ? "scroller.scrollHeight" : "0"};
+      return true;`);
+  const atEnd = `Number([...document.querySelectorAll(${JSON.stringify(cells)})].at(-1)?.getAttribute("aria-posinset")) === ${LIBRARY_SIZE}`;
+  // Without this, an unfocused window sends no focus events.
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await page.evaluate(`location.hash = "#/library/albums"; return true;`);
+  await waitFor(page, `${sectionCards("Albums")} > 0`, 15_000);
+  try {
+    await scrollTo(false);
+    await sleep(SETTLE_MS);
+    const top = await read();
+    await page.evaluate(`
+      window.__ARLET_E2E_CARD__ = document.querySelector(${JSON.stringify(`${cells} .library-card`)});
+      window.__ARLET_E2E_CARD__.focus();
+      return true;`);
+    await scrollTo(true);
+    await waitFor(page, atEnd, 5000);
+    await sleep(SETTLE_MS);
+    const away = await read();
+    await page.evaluate(`window.__ARLET_E2E_CARD__.blur(); return true;`);
+    await waitFor(page, `!window.__ARLET_E2E_CARD__.isConnected`, 5000);
+    const blurred = await read();
+    return {
+      passed:
+        top.first?.[0] === 1 &&
+        top.first[1] === LIBRARY_SIZE &&
+        away.heldConnected === true &&
+        away.heldFocused === true &&
+        away.first?.[0] === 1 &&
+        away.last?.[0] === LIBRARY_SIZE &&
+        away.mounted <= LIBRARY_CARD_MAX &&
+        blurred.heldConnected === false,
+      detail: { top, away, blurred },
+    };
+  } finally {
+    await scrollTo(false);
+    await page.evaluate(`delete window.__ARLET_E2E_CARD__; return true;`);
+  }
+}
+
+/** Steady playback, a volume drag, the large library, Playing Next, and artwork. */
 export async function runPerformance({ page, check, dataDir }) {
   await page.send("Performance.enable");
+  // Before the image log, so it records nothing from the restored queue.
+  await leaveNoParkedQueue(page);
   await page.evaluate(IMAGE_LOG);
   try {
     await fixtureCall(page, "reset");
@@ -443,7 +513,13 @@ export async function runPerformance({ page, check, dataDir }) {
 
     await runCheck(
       check,
-      "Up Next: a 499-song queue mounts only its visible rows",
+      "large library: a focused card stays mounted and cards say their place",
+      () => checkGridFocus(page),
+    );
+
+    await runCheck(
+      check,
+      "Playing Next: a 499-song queue mounts only its visible rows",
       async () => {
         await fixtureCall(page, "seedQueue", [UP_NEXT_SEED]);
         const metrics = await measure(page, async () => {
@@ -464,14 +540,26 @@ export async function runPerformance({ page, check, dataDir }) {
         const spacerRows = await page.evaluate(
           `return document.querySelectorAll('.now-playing-queue > li[aria-hidden="true"]').length;`,
         );
+        // Each row says its place in the whole list, not in the mounted part.
+        const firstRow = await page.evaluate(`
+          const row = document.querySelector('.now-playing-queue > li:not([aria-hidden="true"])');
+          return {
+            posinset: Number(row?.getAttribute('aria-posinset')),
+            setsize: Number(row?.getAttribute('aria-setsize')),
+          };`);
         const within = UP_NEXT_ROW_MAX === null || rows <= UP_NEXT_ROW_MAX;
         return {
-          passed: within && rows > 0,
+          passed:
+            within &&
+            rows > 0 &&
+            firstRow.posinset === 1 &&
+            firstRow.setsize > rows,
           detail: {
             queueSeed: UP_NEXT_SEED,
             upcomingTotal: UP_NEXT_SEED - 1,
             rows,
             spacerRows,
+            firstRow,
             ceiling: UP_NEXT_ROW_MAX,
             ...metrics,
           },
@@ -483,7 +571,7 @@ export async function runPerformance({ page, check, dataDir }) {
       check,
       "artwork: 42 px queue thumbnails and the Now Playing hero",
       async () => {
-        // Closing and reopening Now Playing remounts the hero and the Up Next
+        // Closing and reopening Now Playing remounts the hero and the Playing Next
         // rows, so every image logged after `mark` comes from this step.
         const mark = await imageCount(page);
         await page.evaluate(

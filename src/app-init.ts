@@ -96,15 +96,21 @@ export async function initializeApplication(
   diagnosticsStore?: DiagnosticsStore,
   options: InitializeApplicationOptions = {},
 ): Promise<AppController> {
+  const isDevelopment = options.isDevelopment ?? import.meta.env.DEV;
   if (!diagnosticsStarted) {
     diagnosticsStarted = true;
     stopUncaughtErrorLogging = logUncaughtErrors(controller.log);
     if (diagnosticsStore) {
       stopNetworkDiagnostics = registerDiagnosticsNetwork(diagnosticsStore);
-      stopLifecycleDiagnostics = registerDiagnosticsLifecycle(diagnosticsStore);
+      stopLifecycleDiagnostics = registerDiagnosticsLifecycle(
+        diagnosticsStore,
+        { windowFocus: isDevelopment },
+      );
     } else {
       stopNetworkDiagnostics = startNetworkObserver();
-      stopLifecycleDiagnostics = registerLifecycleDiagnostics(controller.log);
+      stopLifecycleDiagnostics = registerLifecycleDiagnostics(controller.log, {
+        windowFocus: isDevelopment,
+      });
     }
   }
 
@@ -128,7 +134,7 @@ export async function initializeApplication(
   // Updates are deliberately kicked off only after both persisted settings and
   // MusicKit are ready. The updater service no-ops in development builds and
   // coalesces this startup check with a user-triggered Settings check.
-  if (!(options.isDevelopment ?? import.meta.env.DEV)) {
+  if (!isDevelopment) {
     const runUpdateCheck = (): void => {
       void controller.startupUpdateCheck().catch((error: unknown) => {
         controller.log(

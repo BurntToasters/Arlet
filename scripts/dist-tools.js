@@ -3,7 +3,7 @@
 // implementation is original and scoped to Arlet (Windows-only, no flatpak).
 //
 // Usage:
-//   node scripts/dist-tools.js <clean|clean-release|clean-release-artifacts|clean-all|list>
+//   node scripts/dist-tools.js <clean|clean-release-artifacts|list>
 
 import fs from "node:fs";
 import path from "node:path";
@@ -14,9 +14,7 @@ const RELEASE_BUILD_SESSION = ".build-session.json";
 
 const CLEAN_TARGETS = {
   clean: ["dist"],
-  "clean-release": ["release"],
   "clean-release-artifacts": ["release", "dist"],
-  "clean-all": ["dist", "release"],
 };
 
 function listTauriBundleDirs(cwd) {
@@ -53,7 +51,7 @@ function getCleanTargets(mode, cwd) {
   if (!baseTargets) {
     throw new Error(`Unknown clean mode "${mode}"`);
   }
-  if (mode === "clean-release-artifacts" || mode === "clean-all") {
+  if (mode === "clean-release-artifacts") {
     return [...new Set([...baseTargets, ...listTauriBundleDirs(cwd)])];
   }
   return baseTargets;
@@ -131,17 +129,12 @@ if (mode === "list") {
   process.exit(0);
 }
 
-if (
-  mode === "clean" ||
-  mode === "clean-release" ||
-  mode === "clean-release-artifacts" ||
-  mode === "clean-all"
-) {
+if (mode === "clean" || mode === "clean-release-artifacts") {
   cleanDirs(mode);
   process.exit(0);
 }
 
 console.error(
-  "Usage: node scripts/dist-tools.js <clean|clean-release|clean-release-artifacts|clean-all|list>",
+  "Usage: node scripts/dist-tools.js <clean|clean-release-artifacts|list>",
 );
 process.exit(1);

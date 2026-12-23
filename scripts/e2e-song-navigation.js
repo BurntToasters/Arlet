@@ -1,7 +1,11 @@
 /* Failure modes live in docs/TESTING.md; the injected fixture makes these
  * navigation checks repeatable against the production WebView components. */
 
-import { waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  sleep,
+  waitFor as pollFor,
+  leaveNoParkedQueue,
+} from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 
@@ -79,7 +83,7 @@ export async function runSongNavigation({ page, check }) {
       `return location.hash === ${JSON.stringify(`#/${kind}/${id}${source === "catalog" ? "?source=catalog" : ""}`)};`,
     );
 
-  await fixtureCall("reset");
+  await leaveNoParkedQueue(page);
   await fixtureCall("setCurrentTrack", "nav-multi");
   const playerHasAlbum = await waitFor(
     page,
@@ -303,23 +307,46 @@ export async function runSongNavigation({ page, check }) {
     await fixtureCall("configure", { delayPaths: [], delayMs: 800 });
   }
 
+  // Failure modes: a lookup made on every song change toasts when offline, or
+  // its failure blanks the player; no lookup is made, so nothing is shown here
+  // for the wrong reason.
   try {
+    await page.evaluate(`
+      for (const button of document.querySelectorAll('.action-toast button')) button.click();
+      return true;
+    `);
+    const toastsDismissed = await waitFor(
+      page,
+      `!document.querySelector('.action-toasts .action-toast-message')`,
+    );
+    const mark = (await fixtureCall("snapshot")).requests.length;
     await fixtureCall("configure", {
       rejectPaths: ["/v1/me/library/songs/nav-error"],
     });
     await fixtureCall("setCurrentTrack", "nav-error");
-    const errorFeedback = await waitFor(
+    const lookupRejected = await waitFor(
       page,
-      `document.querySelector('.action-toasts .action-toast-message')`,
+      `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${mark}).some((request) => request.path.includes('/v1/me/library/songs/nav-error') && Boolean(request.error))`,
       10_000,
     );
-    const toastText = await page.evaluate(
-      `return document.querySelector('.action-toasts .action-toast-message')?.textContent ?? '';`,
-    );
+    // Long enough for the refusal to reach the screen if anything showed it.
+    await sleep(1500);
+    const shown = await page.evaluate(`
+      const copy = document.querySelector('.player-track .player-track-copy');
+      return {
+        toast: document.querySelector('.action-toasts .action-toast-message')?.textContent ?? null,
+        title: copy?.querySelector('strong')?.textContent.trim() ?? null,
+        artist: copy?.querySelector('.player-track-links')?.textContent.trim() ?? null,
+      };
+    `);
     check(
-      "relationship lookup failures use existing action feedback",
-      errorFeedback && toastText.length > 0,
-      { errorFeedback, toastText },
+      "a failed relationship lookup shows no toast and keeps the player text",
+      toastsDismissed &&
+        lookupRejected &&
+        shown.toast === null &&
+        shown.title === "Navigation Error Song" &&
+        shown.artist === "Fixture Artist",
+      { toastsDismissed, lookupRejected, ...shown },
     );
   } finally {
     await fixtureCall("configure", { rejectPaths: [] });

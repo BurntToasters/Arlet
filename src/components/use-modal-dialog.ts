@@ -2,7 +2,24 @@ import { useLayoutEffect, useRef } from "preact/hooks";
 
 /** Everything a modal can Tab to. Shared so dialogs agree on focus order. */
 export const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+/** Open key layers, newest last. Only the newest acts on Tab and Escape. */
+const layers: object[] = [];
+/** A press the top layer took, so closing it cannot pass the press down. */
+const taken = new WeakSet<Event>();
+
+export function pushKeyLayer(): { isTop: () => boolean; release: () => void } {
+  const layer = {};
+  layers.push(layer);
+  return {
+    isTop: () => layers.at(-1) === layer,
+    release: () => {
+      const index = layers.indexOf(layer);
+      if (index >= 0) layers.splice(index, 1);
+    },
+  };
+}
 
 export interface ModalDialogOptions {
   /** Whether the dialog is showing. Defaults to true. */
@@ -26,7 +43,9 @@ export interface ModalDialogOptions {
 function isShown(element: HTMLElement): boolean {
   return (
     !element.matches(":disabled, [aria-disabled='true']") &&
-    !element.closest("[hidden], [inert]") &&
+    !element.closest(
+      "[hidden], [inert], details:not([open]) > :not(summary)",
+    ) &&
     element.getClientRects().length > 0
   );
 }
@@ -49,7 +68,8 @@ function trapTab(
   const last = focusable[focusable.length - 1];
   if (!first || !last) return;
   const active = document.activeElement;
-  const outside = !dialog.contains(active);
+  // The dialog itself counts as outside: Shift+Tab from it would leave.
+  const outside = !dialog.contains(active) || active === dialog;
   const wrap = event.shiftKey
     ? active === first || outside
     : active === last || outside;
@@ -96,7 +116,11 @@ export function useModalDialog<T extends HTMLElement>(
     if (latest.current.deferFocus)
       focusTimer = window.setTimeout(focusInitial, 0);
     else focusInitial();
+    const layer = pushKeyLayer();
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" && event.key !== "Tab") return;
+      if (taken.has(event) || !layer.isTop()) return;
+      taken.add(event);
       const node = dialogRef.current;
       if (event.key === "Escape") {
         const { onEscape, escapeAnywhere } = latest.current;
@@ -104,7 +128,7 @@ export function useModalDialog<T extends HTMLElement>(
         if (onEscape && (escapeAnywhere || inside)) onEscape(event);
         return;
       }
-      if (event.key === "Tab" && node) {
+      if (node) {
         trapTab(node, event, latest.current.selector ?? FOCUSABLE_SELECTOR);
       }
     };
@@ -112,6 +136,7 @@ export function useModalDialog<T extends HTMLElement>(
     return () => {
       if (focusTimer !== undefined) window.clearTimeout(focusTimer);
       document.removeEventListener("keydown", onKeyDown, capture);
+      layer.release();
       const current = document.activeElement;
       const lost =
         !current ||

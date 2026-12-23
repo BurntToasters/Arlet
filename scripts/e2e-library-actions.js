@@ -1,14 +1,18 @@
 #!/usr/bin/env node
 
-import { sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  sleep,
+  waitFor as pollFor,
+  leaveNoParkedQueue,
+} from "./e2e-helpers.js";
 
 const LIBRARY_SONG = "song-a";
 const CATALOG_SONG = "catalog-song";
 const LIBRARY_SONG_PATH = `/v1/me/ratings/library-songs/${LIBRARY_SONG}`;
 const CATALOG_SONG_PATH = `/v1/me/ratings/songs/${CATALOG_SONG}`;
 
-// The now-playing star is the only Favorite/Undo Favorite button in the player bar.
-const FAVORITE_BUTTON = `[...document.querySelectorAll('.player-bar button')].find((button) => ['Favorite', 'Undo Favorite'].includes(button.getAttribute('aria-label')))`;
+// The now-playing star is the only Favorite/Undo favorite button in the player bar.
+const FAVORITE_BUTTON = `[...document.querySelectorAll('.player-bar button')].find((button) => ['Favorite', 'Undo favorite'].includes(button.getAttribute('aria-label')))`;
 
 const waitFor = (page, expression, timeoutMs = 10_000) =>
   pollFor(page, expression, timeoutMs, 100);
@@ -24,7 +28,8 @@ function mutationsAt(requests, path) {
 }
 
 function favoriteIs(label, pressed) {
-  return `(${FAVORITE_BUTTON})?.getAttribute('aria-label') === '${label}' && (${FAVORITE_BUTTON})?.getAttribute('aria-pressed') === '${pressed}'`;
+  // The label changes, so the state is the is-active class, not aria-pressed.
+  return `(${FAVORITE_BUTTON})?.getAttribute('aria-label') === '${label}' && (${FAVORITE_BUTTON})?.classList.contains('is-active') === ${pressed} && !(${FAVORITE_BUTTON})?.hasAttribute('aria-pressed')`;
 }
 
 function toastIncludes(text) {
@@ -59,8 +64,122 @@ function clickMenu(page, item) {
   );
 }
 
-/** Favorite, Dislike, Add to Library, and rollback against the injected MusicKit fixture. */
+const QUEUE_ITEMS = ["play-now", "play-next", "play-later", "add-to-playlist"];
+
+async function closeMenu(page) {
+  await page.evaluate(
+    `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;`,
+  );
+  return waitFor(page, `!document.querySelector(".context-menu")`);
+}
+
+/**
+ * Failure modes: a song with no catalog ID offers Start station, which cannot
+ * work; a row marked unavailable offers to play or add it.
+ */
+async function checkOfferedActions(page, check) {
+  await openMenu(page, "i.library-only");
+  const libraryOnlyStation = await menuHas(page, "start-station");
+  await closeMenu(page);
+  await openMenu(page, CATALOG_SONG);
+  const catalogStation = await menuHas(page, "start-station");
+  await closeMenu(page);
+  check(
+    "Start station is offered only for a song the catalog has",
+    catalogStation && !libraryOnlyStation,
+    { catalogStation, libraryOnlyStation },
+  );
+
+  await page.evaluate(`
+    const row = document.createElement("div");
+    row.id = "e2e-unplayable-row";
+    Object.assign(row.dataset, { contextKind: "track", contextId: "song-a", contextTitle: "Track A", contextPlayable: "false" });
+    document.body.append(row);
+    window.dispatchEvent(new CustomEvent("arlet:open-context-menu", { detail: { target: row, x: 8, y: 8 } }));
+    return true;`);
+  let offered = [];
+  try {
+    await waitFor(
+      page,
+      `document.querySelector('.context-menu [data-menu-item="favorite"]')`,
+    );
+    offered = await page.evaluate(
+      `return [...document.querySelectorAll(".context-menu [data-menu-item]")].map((node) => node.dataset.menuItem);`,
+    );
+  } finally {
+    await closeMenu(page);
+    await page.evaluate(
+      `document.getElementById("e2e-unplayable-row")?.remove(); return true;`,
+    );
+  }
+  check(
+    "a song marked unavailable offers no playing, queueing or playlist action",
+    offered.includes("favorite") &&
+      !offered.some((item) => QUEUE_ITEMS.includes(item)),
+    { offered },
+  );
+}
+
+/**
+ * Apple answers a playlist search with more matches than its default page of
+ * five. Failure mode: the picker drops some or they cannot be scrolled to.
+ */
+async function checkPlaylistSearch(page, check) {
+  const count = 12;
+  await page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const native = api.music;
+    window.__ARLET_E2E_SEARCH__ = { api, native };
+    const data = Array.from({ length: ${count} }, (_, index) => ({
+      id: "p.many-" + index,
+      type: "library-playlists",
+      attributes: { name: "Manymatch " + (index + 1), canEdit: true },
+    }));
+    api.music = async (path, query, options) =>
+      String(path).startsWith("/v1/me/library/search") && query?.term === "manymatch"
+        ? { data: { results: { "library-playlists": { data } } } }
+        : native(path, query, options);
+    window.dispatchEvent(new CustomEvent("arlet:playlist-dialog", { detail: { mode: "picker", tracks: [{ id: "song-a", title: "Track A", artistName: "Fixture Artist" }] } }));
+    return true;`);
+  let shown = false;
+  let lastReachable = false;
+  try {
+    await waitFor(
+      page,
+      `document.querySelector(".playlist-dialog-search input")`,
+    );
+    await page.evaluate(`
+      const input = document.querySelector(".playlist-dialog-search input");
+      input.value = "manymatch";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;`);
+    shown = await waitFor(
+      page,
+      `document.querySelectorAll(".playlist-dialog-option").length === ${count}`,
+    );
+    lastReachable = await page.evaluate(`
+      const last = [...document.querySelectorAll(".playlist-dialog-option")].at(-1);
+      if (!last) return false;
+      last.scrollIntoView({ block: "nearest" });
+      const rect = last.getBoundingClientRect();
+      return last.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));`);
+  } finally {
+    await page.evaluate(`
+      const patched = window.__ARLET_E2E_SEARCH__;
+      if (patched) patched.api.music = patched.native;
+      delete window.__ARLET_E2E_SEARCH__;
+      document.querySelector('[aria-label="Close playlist dialog"]')?.click();
+      return true;`);
+  }
+  check("Add to playlist search lists every match", shown && lastReachable, {
+    shown,
+    lastReachable,
+  });
+}
+
+/** Favorite, Dislike, Add to library, and rollback against the injected MusicKit fixture. */
 export async function runLibraryActions({ page, check }) {
+  await leaveNoParkedQueue(page);
   await page.evaluate(`
     const fixture = window.__ARLET_E2E_MUSIC__;
     fixture.reset();
@@ -86,7 +205,7 @@ export async function runLibraryActions({ page, check }) {
   );
 
   await page.evaluate(`${FAVORITE_BUTTON}?.click(); return true;`);
-  const favorited = await waitFor(page, favoriteIs("Undo Favorite", "true"));
+  const favorited = await waitFor(page, favoriteIs("Undo favorite", "true"));
 
   const libraryMenuOpen = await openMenu(page, LIBRARY_SONG);
   const libraryMenu = {
@@ -95,9 +214,9 @@ export async function runLibraryActions({ page, check }) {
     addToLibrary: await menuHas(page, "add-to-library"),
   };
   check(
-    "library song menu shows Undo Favorite and Dislike but no Add to Library",
+    "library song menu shows Undo favorite and Dislike but no Add to library",
     libraryMenuOpen &&
-      libraryMenu.favorite === "Undo Favorite" &&
+      libraryMenu.favorite === "Undo favorite" &&
       libraryMenu.dislike === "Dislike" &&
       libraryMenu.addToLibrary === false,
     libraryMenu,
@@ -158,7 +277,7 @@ export async function runLibraryActions({ page, check }) {
     (r) => r.method === "POST" && r.path === "/v1/me/library",
   );
   check(
-    "Add to Library sends exactly one POST with ids[songs]",
+    "Add to library sends exactly one POST with ids[songs]",
     addRequested &&
       adds.length === 1 &&
       adds[0].query?.["ids[songs]"] === CATALOG_SONG,
@@ -191,7 +310,7 @@ export async function runLibraryActions({ page, check }) {
   check(
     "rejected catalog rating rolls back, reports a toast, and is not retried",
     catalogToast &&
-      rolledBackLabel === "Undo Favorite" &&
+      rolledBackLabel === "Undo favorite" &&
       catalogSent.length === 1 &&
       catalogSent[0].method === "DELETE",
     {
@@ -292,4 +411,7 @@ export async function runLibraryActions({ page, check }) {
     window.__ARLET_E2E_MUSIC__.configure({ rejectPaths: [] });
     return true;
   `);
+
+  await checkOfferedActions(page, check);
+  await checkPlaylistSearch(page, check);
 }

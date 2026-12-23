@@ -2,7 +2,17 @@
  * guards in docs/TESTING.md ("UI polish and accessibility"). Browser code runs
  * as strings inside the page, as in the other native scenarios. */
 
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import {
+  fixtureCall,
+  sleep,
+  waitFor,
+  leaveNoParkedQueue,
+} from "./e2e-helpers.js";
+import {
+  borrowClipboard,
+  readCopiedText,
+  restoreClipboard,
+} from "./e2e-clipboard.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -68,6 +78,9 @@ const KEY_CODES = {
   ArrowDown: 40,
   F11: 122,
   r: 82,
+  k: 75,
+  M: 77,
+  Delete: 46,
   Space: 32,
 };
 
@@ -279,7 +292,7 @@ async function moreToggle(page, check) {
     "record label and copyright appear under More",
     JSON.stringify(notes.facts) ===
       JSON.stringify([
-        "Label",
+        "Record label",
         "Fixture Records",
         "Copyright",
         "℗ 2019 Fixture Records",
@@ -374,7 +387,7 @@ async function discs(page, check) {
   // Previous steps back into Disc 1, which proves the earlier songs were kept.
   const previousMark = afterClick.transitions.length;
   await page.evaluate(`
-    document.querySelector('button[aria-label="Previous track"]')?.click();
+    document.querySelector('button[aria-label="Previous song"]')?.click();
     return true;
   `);
   const steppedBack = await waitFor(
@@ -553,10 +566,7 @@ async function albumMenu(page, check) {
   check(
     "album header menu offers Copy Apple Music link for the album",
     items.includes("copy-link"),
-    {
-      items,
-      note: "the hero has no data-context-catalog-url, so the copy-link item is absent",
-    },
+    { items },
   );
   await pressKey(page, "Escape");
   const closed = await waitFor(
@@ -675,6 +685,49 @@ async function otherDetails(page, check) {
   );
 }
 
+/**
+ * Clicks the open card menu's copy-link item and puts the clipboard back.
+ * Failure modes: the link overwrites an image or a file list the owner copied,
+ * or the owner's text is not put back and nobody notices.
+ */
+async function copyLink(page, check) {
+  const clipboard = await borrowClipboard(page);
+  if (!clipboard.writable) {
+    check("the copy-link click is skipped to keep the clipboard", true, {
+      skipped: clipboard.reason,
+      kind: clipboard.kind,
+    });
+    await pressKey(page, "Escape");
+    return;
+  }
+  try {
+    await page.evaluate(
+      `document.querySelector('.context-menu [data-menu-item="copy-link"]')?.click(); return true;`,
+    );
+    const toast = await waitFor(
+      page,
+      toastHas("success", "Link copied."),
+      5000,
+    );
+    const wrongKind = await page.evaluate(
+      `return ${toastHas("error", "Link copied.")};`,
+    );
+    check(
+      "copy-link shows the success toast, not the error style",
+      toast && wrongKind === false,
+      { toast, errorStyled: wrongKind },
+    );
+  } finally {
+    const link = await readCopiedText(page, "https://music.apple.com/");
+    const restored = restoreClipboard(clipboard.previous, link ?? ALBUM.url);
+    check(
+      "the clipboard is restored or left safe after copy-link",
+      ["restored", "cleared", "changed"].includes(restored),
+      { restored, hadPreviousText: clipboard.previous !== null },
+    );
+  }
+}
+
 async function searchCards(page, check) {
   await openRoute(page, "#/search?q=polish", `Boolean(${ALBUM_CARD})`, 12_000);
   const card = await page.evaluate(
@@ -721,18 +774,7 @@ async function searchCards(page, check) {
     { shape, problems: separatorProblems(shape) },
   );
 
-  await page.evaluate(
-    `document.querySelector('.context-menu [data-menu-item="copy-link"]')?.click(); return true;`,
-  );
-  const toast = await waitFor(page, toastHas("success", "Link copied."), 5000);
-  const wrongKind = await page.evaluate(
-    `return ${toastHas("error", "Link copied.")};`,
-  );
-  check(
-    "copy-link shows the success toast, not the error style",
-    toast && wrongKind === false,
-    { toast, errorStyled: wrongKind },
-  );
+  await copyLink(page, check);
   await page.evaluate(
     `${ALBUM_CARD}.querySelector(".card-action-play")?.click(); return true;`,
   );
@@ -835,6 +877,15 @@ async function searchSuggestions(page, check) {
     suggestionsGlass,
   );
 
+  const clearSize = await page.evaluate(
+    `const box = document.querySelector(".search-form .clear-search")?.getBoundingClientRect(); return box ? [box.width, box.height] : null;`,
+  );
+  check(
+    "the Clear search button is at least 24 by 24 px",
+    Boolean(clearSize) && clearSize.every((side) => side >= 24),
+    clearSize,
+  );
+
   // Submit the term so it becomes recent, then clear it through the app's
   // button after its route effect has settled and reopen on focus.
   await page.evaluate(`
@@ -871,6 +922,14 @@ async function searchSuggestions(page, check) {
       (() => { try { return JSON.parse(localStorage.getItem("arlet.search.recent") ?? "[]").includes("polish"); } catch { return false; } })()`,
     5000,
   );
+  const clearFocused = await waitFor(
+    page,
+    `document.activeElement === ${SEARCH_INPUT}`,
+    3000,
+  );
+  check("Clear search puts focus in the field", clearFocused, {
+    active: await page.evaluate(ACTIVE),
+  });
   const focusReopened = await page.evaluate(`
     const input = document.querySelector('.search-form input[role="combobox"]');
     if (!input || input.value !== "") return false;
@@ -915,7 +974,71 @@ async function searchSuggestions(page, check) {
       recents,
     },
   );
+  await recentsByKeyboard(page, check);
   await pressKey(page, "Escape");
+}
+
+/*
+ * Recent searches from the keyboard. It can fail if: the listbox has no name;
+ * Tab leaving the field closes the popup or stops on a remove button before
+ * "Clear recent searches"; Escape there leaves the popup open or loses focus;
+ * the field does not say that Delete removes a search; Delete on the active
+ * row removes nothing; or a remove button is under 24 px.
+ */
+async function recentsByKeyboard(page, check) {
+  const listName = await page.evaluate(
+    `return document.getElementById("search-suggestions-list")?.getAttribute("aria-label") ?? null;`,
+  );
+  const size = await page.evaluate(
+    `const box = document.querySelector(".search-suggestion-remove")?.getBoundingClientRect(); return box ? [box.width, box.height] : null;`,
+  );
+  // The Search button, then the popup's footer.
+  const stops = [];
+  for (let step = 0; step < 2; step += 1) {
+    await pressKey(page, "Tab");
+    stops.push(
+      await page.evaluate(
+        `return document.querySelector(".search-suggestions").hidden ? "closed" : (document.activeElement?.className ?? null);`,
+      ),
+    );
+  }
+  await pressKey(page, "Escape");
+  const closed = await waitFor(
+    page,
+    `document.querySelector(".search-suggestions").hidden && document.activeElement === ${SEARCH_INPUT}`,
+    3000,
+  );
+  check(
+    "Tab goes from the field to Clear recent searches in a named list",
+    listName === "Recent searches" &&
+      stops.join() === "search-submit,search-suggestions-clear" &&
+      closed,
+    { listName, stops, closed },
+  );
+
+  const activeLabel = `document.getElementById(${SEARCH_INPUT}.getAttribute("aria-activedescendant"))?.querySelector(".search-suggestion-copy > span")?.textContent`;
+  await pressKey(page, "ArrowDown");
+  const picked = await waitFor(page, activeLabel, 3000);
+  const before = await page.evaluate(`
+    const hint = document.getElementById(${SEARCH_INPUT}.getAttribute("aria-describedby"));
+    return { label: ${activeLabel} ?? null, hint: hint?.textContent ?? null };
+  `);
+  await pressKey(page, "Delete");
+  const removed = await waitFor(
+    page,
+    `![...document.querySelectorAll(".search-suggestions li[role='option'] .search-suggestion-copy > span")].some((node) => node.textContent === ${q(before.label)}) && !JSON.parse(localStorage.getItem("arlet.search.recent") ?? "[]").includes(${q(before.label)})`,
+    3000,
+  );
+  check(
+    "the field names the Delete key, which removes the active recent search",
+    picked && /Delete/u.test(before.hint ?? "") && removed,
+    { picked, ...before, removed },
+  );
+  check(
+    "the remove buttons are at least 24 by 24 px",
+    Boolean(size) && size.every((side) => side >= 24),
+    size,
+  );
 }
 
 async function searchTabs(page, check) {
@@ -1000,6 +1123,559 @@ async function searchTabs(page, check) {
     },
   );
   await pressKey(page, "Home");
+}
+
+const SEARCH_INPUT = `document.querySelector('.search-form input[role="combobox"]')`;
+const SCROLLER = `document.querySelector(".content-scroll")`;
+const ACTIVE = `return { tag: document.activeElement?.tagName ?? null, label: document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent?.trim().slice(0, 40) ?? null };`;
+const SEARCH_DONE = `!document.querySelector(".search-feedback")`;
+const COUNT_TEXT = `(document.querySelector(".search-count")?.textContent ?? null)`;
+const ANNOUNCED = `(document.querySelector("[data-search-count-status]")?.textContent ?? null)`;
+const PANEL_TITLE = `(document.querySelector("main .empty-state h2")?.textContent ?? null)`;
+const CATALOG_TAB = `document.getElementById("search-source-tab-catalog")`;
+const LIBRARY_TAB = `document.getElementById("search-source-tab-library")`;
+/** Longer than the search debounce plus a fixture answer. */
+const NO_REQUEST_MS = 700;
+
+/** Clicks a control once it is in the page, finding and clicking in one step. */
+async function clickWhenReady(page, control, timeoutMs = 8000) {
+  const clicked = await waitFor(
+    page,
+    `(() => { const node = ${control}; node?.focus({ preventScroll: true }); node?.click(); return node; })()`,
+    timeoutMs,
+  );
+  if (!clicked) throw new Error(`No control to click: ${control}`);
+}
+
+/**
+ * An empty Search on the catalog tab, so a part that failed cannot leave the
+ * next one on Your Library or with old results.
+ */
+async function startSearch(page) {
+  await openRoute(page, "#/home", `!document.querySelector(".search-form")`);
+  await openRoute(
+    page,
+    "#/search",
+    `${SEARCH_INPUT}?.value === "" && !document.querySelector(".search-groups")`,
+  );
+  await clickWhenReady(page, CATALOG_TAB);
+  await waitFor(
+    page,
+    `${CATALOG_TAB}?.getAttribute("aria-selected") === "true"`,
+    5000,
+  );
+}
+
+/** Sets a field the way typing would, without waiting for the debounce. */
+const typeValue = (selector, value) =>
+  `const field = ${selector}; field.focus(); field.value = ${q(value)}; field.dispatchEvent(new Event("input", { bubbles: true }));`;
+
+/**
+ * Types and submits before the debounce. The pause lets the form render the
+ * new text, which its submit handler reads.
+ */
+const typeAndSubmit = (selector, value) =>
+  `${typeValue(selector, value)} await new Promise((resolve) => setTimeout(resolve, 30)); field.form.requestSubmit(); return true;`;
+
+/** Overview searches sent to the catalog for one term. */
+const searchRequests = async (page, term) =>
+  (await snapshot(page)).requests.filter(
+    (request) =>
+      request.path.split("?")[0] === "/v1/catalog/us/search" &&
+      request.query?.term === term &&
+      request.query?.with !== undefined,
+  ).length;
+
+const atScroll = (top) => `Math.abs(${SCROLLER}.scrollTop - ${top}) <= 2`;
+
+/** Scrolls the page and waits for its scroll event; returns where it landed. */
+const scrollPage = (page, top) =>
+  page.evaluate(`
+    const scroller = ${SCROLLER};
+    scroller.scrollTop = ${top};
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return scroller.scrollTop;
+  `);
+
+const goBack = (page) => page.evaluate("history.back(); return true;");
+
+/*
+ * Search and history. It can fail if: typing without Enter leaves the address
+ * behind, so Back loses the query; replacing the address remounts the field or
+ * moves the caret, or adds history entries; Back to a held search, or Enter,
+ * sends a second request; the count is not announced, the live region is
+ * replaced between searches, or one result reads "1 results".
+ */
+async function searchHistory(page, check) {
+  await startSearch(page);
+  const entries = await page.evaluate(`
+    window.__ARLET_E2E_FIELD__ = ${SEARCH_INPUT};
+    window.__ARLET_E2E_STATUS__ = document.querySelector("[data-search-count-status]");
+    const entries = history.length;
+    ${typeValue(SEARCH_INPUT, "polish ")}
+    field.setSelectionRange(2, 2);
+    return entries;
+  `);
+  const replaced = await waitFor(
+    page,
+    `location.hash === "#/search?q=polish" && Boolean(${ALBUM_CARD}) && ${SEARCH_DONE}`,
+    10_000,
+  );
+  const typed = await page.evaluate(`
+    const input = ${SEARCH_INPUT};
+    const status = document.querySelector("[data-search-count-status]");
+    return {
+      sameField: input === window.__ARLET_E2E_FIELD__,
+      focused: document.activeElement === input,
+      value: input.value,
+      caret: [input.selectionStart, input.selectionEnd],
+      entries: history.length,
+      sameStatus: status === window.__ARLET_E2E_STATUS__,
+      role: status?.getAttribute("role") ?? null,
+      announced: ${ANNOUNCED},
+      shown: ${COUNT_TEXT},
+    };
+  `);
+  check(
+    "typing replaces the address without remounting the field or moving the caret",
+    replaced &&
+      typed.sameField &&
+      typed.focused &&
+      typed.value === "polish " &&
+      typed.caret.join() === "2,2" &&
+      typed.entries === entries,
+    { replaced, entries, typed },
+  );
+  check(
+    "the result count is announced from one persistent live region",
+    typed.sameStatus &&
+      typed.role === "status" &&
+      /^\d+ results?$/u.test(typed.announced ?? "") &&
+      typed.announced === typed.shown,
+    typed,
+  );
+
+  await clickWhenReady(
+    page,
+    `${ALBUM_CARD}?.querySelector(".home-discovery-card")`,
+  );
+  const opened = await waitFor(
+    page,
+    `location.hash.startsWith("#/album/") && !document.querySelector(".search-form")`,
+    8000,
+  );
+  const held = await searchRequests(page, "polish");
+  await goBack(page);
+  const returned = await waitFor(
+    page,
+    `location.hash === "#/search?q=polish" && ${SEARCH_INPUT}?.value === "polish" && Boolean(${ALBUM_CARD}) && document.activeElement?.tagName === "H1"`,
+    8000,
+  );
+  await sleep(NO_REQUEST_MS);
+  const extra = (await searchRequests(page, "polish")) - held;
+  check(
+    "Back returns to a typed query and its results without searching again",
+    opened && returned && extra === 0,
+    { opened, returned, extra, active: await page.evaluate(ACTIVE) },
+  );
+
+  await startSearch(page);
+  const before = await searchRequests(page, "polka");
+  await page.evaluate(typeAndSubmit(SEARCH_INPUT, "polka"));
+  const submitted = await waitFor(
+    page,
+    `location.hash === "#/search?q=polka" && ${SEARCH_DONE}`,
+    10_000,
+  );
+  await sleep(NO_REQUEST_MS);
+  const sent = (await searchRequests(page, "polka")) - before;
+  check("submitting a search sends one request", submitted && sent === 1, {
+    submitted,
+    sent,
+  });
+
+  await openRoute(
+    page,
+    "#/search?q=discovery",
+    `Boolean(document.getElementById("search-albums-heading"))`,
+    15_000,
+  );
+  await clickWhenReady(page, LIBRARY_TAB);
+  const one = await waitFor(
+    page,
+    `${COUNT_TEXT} === "1 result" && ${ANNOUNCED} === "1 result"`,
+    8000,
+  );
+  check("one result reads as singular", one, {
+    shown: await page.evaluate(`return ${COUNT_TEXT};`),
+    announced: await page.evaluate(`return ${ANNOUNCED};`),
+  });
+  await clickWhenReady(page, CATALOG_TAB);
+}
+
+/*
+ * "See all". It can fail if: it is not a history entry, so Back leaves Search;
+ * Back or "Back to results" loses the place in the grouped results or drops
+ * focus to the page body; the list does not start at the top; one item reads
+ * "All 1 curators are shown".
+ */
+async function searchSeeAll(page, check) {
+  const overview = `location.hash === "#/search?q=discovery" && Boolean(document.querySelector(".search-groups"))`;
+  const openAll = async (group) => {
+    await clickWhenReady(
+      page,
+      `document.querySelector('button[aria-label="See all ${group}"]')`,
+    );
+    return waitFor(
+      page,
+      `location.hash === "#/search?q=discovery&all=${group}" && Boolean(document.querySelector(".search-see-all-view")) && ${SCROLLER}.scrollTop === 0 && document.activeElement?.tagName === "H1"`,
+      8000,
+    );
+  };
+  const backToResults = () =>
+    clickWhenReady(
+      page,
+      `document.querySelector(".search-see-all-heading button")`,
+    );
+
+  await startSearch(page);
+  await openRoute(
+    page,
+    "#/search?q=discovery",
+    `Boolean(document.querySelector('button[aria-label="See all curators"]'))`,
+    15_000,
+  );
+  const left = await scrollPage(page, 200);
+  const opened = await openAll("albums");
+  await goBack(page);
+  const back = await waitFor(
+    page,
+    `${overview} && ${atScroll(left)} && document.activeElement?.tagName === "H1"`,
+    10_000,
+  );
+  check(
+    "Back from See all returns to the grouped results at the same place",
+    left > 0 && opened && back,
+    { left, opened, back, active: await page.evaluate(ACTIVE) },
+  );
+
+  const reopened = await openAll("albums");
+  await backToResults();
+  const returned = await waitFor(
+    page,
+    `${overview} && ${atScroll(left)} && document.activeElement?.tagName === "H1"`,
+    10_000,
+  );
+  check(
+    "Back to results restores the place and keeps focus on the page",
+    reopened && returned,
+    { reopened, returned, active: await page.evaluate(ACTIVE) },
+  );
+
+  await openAll("curators");
+  const ended = await waitFor(
+    page,
+    `document.querySelector(".search-see-all-end")`,
+    8000,
+  );
+  const end = await page.evaluate(
+    `return { text: document.querySelector(".search-see-all-end")?.textContent ?? null, count: document.querySelectorAll(".search-see-all-view .search-tile").length };`,
+  );
+  check(
+    "the end of a See all list agrees with its count",
+    ended &&
+      end.text ===
+        (end.count === 1
+          ? "1 curator is shown."
+          : `All ${end.count} curators are shown.`),
+    end,
+  );
+  await backToResults();
+  await waitFor(page, overview, 8000);
+}
+
+/*
+ * Search states. It can fail if: opening Search again while on it clears the
+ * query; "No matches" shows before a search ran; the Your Library tab talks
+ * about Apple Music; "Try again" drops focus to the page body.
+ */
+async function searchStates(page, check) {
+  await startSearch(page);
+  await openRoute(
+    page,
+    "#/search?q=polish",
+    `Boolean(${ALBUM_CARD}) && ${SEARCH_DONE}`,
+    10_000,
+  );
+  await pressKey(page, "k", { modifiers: 2 });
+  const focused = await waitFor(
+    page,
+    `document.activeElement === ${SEARCH_INPUT}`,
+    3000,
+  );
+  // The sidebar box with nothing in it is the other way to open Search.
+  await page.evaluate(
+    typeAndSubmit('document.querySelector(".sidebar-search input")', ""),
+  );
+  await sleep(NO_REQUEST_MS);
+  const kept = await page.evaluate(
+    `return { hash: location.hash, value: ${SEARCH_INPUT}?.value, cards: Boolean(${ALBUM_CARD}) };`,
+  );
+  check(
+    "opening Search again keeps the query and results",
+    focused &&
+      kept.hash === "#/search?q=polish" &&
+      kept.value === "polish" &&
+      kept.cards,
+    { focused, kept },
+  );
+
+  await startSearch(page);
+  let states = [];
+  try {
+    await fixtureCall(page, "configure", [
+      { delayPaths: ["/v1/catalog/us/search"], delayMs: 600 },
+    ]);
+    await page.evaluate(`
+      const seen = [];
+      const read = () => {
+        const state = document.querySelector(".search-feedback") ? "loading" : ${PANEL_TITLE};
+        if (state !== seen.at(-1)) seen.push(state);
+      };
+      const observer = new MutationObserver(read);
+      observer.observe(document.querySelector("main"), { childList: true, subtree: true, characterData: true });
+      window.__ARLET_E2E_STATES__ = { seen, observer };
+      ${typeValue(SEARCH_INPUT, "polished")}
+      return true;
+    `);
+    await waitFor(page, `document.querySelector(".search-feedback")`, 5000);
+    await waitFor(page, SEARCH_DONE, 10_000);
+    states = await page.evaluate(
+      `const { seen, observer } = window.__ARLET_E2E_STATES__; observer.disconnect(); delete window.__ARLET_E2E_STATES__; return seen;`,
+    );
+  } finally {
+    await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+  }
+  check(
+    "No matches never shows before the first search has run",
+    states.includes("loading") &&
+      !states.slice(0, states.indexOf("loading")).includes("No matches"),
+    states,
+  );
+
+  await startSearch(page);
+  try {
+    await clickWhenReady(page, LIBRARY_TAB);
+    const empty = await waitFor(
+      page,
+      `${PANEL_TITLE} === "Search your library"`,
+      5000,
+    );
+    await fixtureCall(page, "configure", [
+      { delayPaths: ["/v1/catalog/us/search"], delayMs: 1500 },
+    ]);
+    await page.evaluate(`${typeValue(SEARCH_INPUT, "discovery")} return true;`);
+    const loading = await waitFor(
+      page,
+      `document.querySelector(".search-feedback")?.textContent.trim() === "Searching your library${ELLIPSIS}"`,
+      5000,
+    );
+    check(
+      "the empty and loading texts on Your Library do not say Apple Music",
+      empty && loading,
+      { empty, loading },
+    );
+    await waitFor(page, SEARCH_DONE, 8000);
+  } finally {
+    await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+    await clickWhenReady(page, CATALOG_TAB);
+  }
+
+  await startSearch(page);
+  const retry = `[...document.querySelectorAll("#search-source-panel .empty-state button")].find((node) => node.textContent.trim() === "Try again")`;
+  try {
+    await fixtureCall(page, "configure", [
+      { rejectPaths: ["/v1/catalog/us/search"] },
+    ]);
+    await page.evaluate(
+      `${typeValue(SEARCH_INPUT, "polish retry")} return true;`,
+    );
+    const failed = await waitFor(page, retry, 10_000);
+    await clickWhenReady(page, retry);
+    const onHeading = await waitFor(
+      page,
+      `document.activeElement === document.querySelector(".search-heading h1")`,
+      3000,
+    );
+    check("Try again keeps focus on the page", failed && onHeading, {
+      failed,
+      active: await page.evaluate(ACTIVE),
+    });
+  } finally {
+    await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+  }
+}
+
+/*
+ * Scroll position. It can fail if: Back returns to the top; a list that loads
+ * or renders late ends short of the saved place; the heading focus scrolls; a
+ * new page keeps the old position; the restore fights the user's scrolling; or
+ * leaving the mini player returns to the top.
+ */
+async function pageScroll(page, check) {
+  const songs = "#/library/songs";
+  // The song list is virtual, so its length shows in the height, not the rows.
+  const long = `${SCROLLER}.scrollHeight > ${SCROLLER}.clientHeight + 2500`;
+  const refresh = `document.querySelector('button[aria-label="Refresh library"]:not(:disabled):not([aria-disabled="true"])')`;
+  const restored = (hash, top) =>
+    `location.hash === ${q(hash)} && ${atScroll(top)}`;
+  const toggleMini = () => pressKey(page, "M", { modifiers: 10 });
+  try {
+    await fixtureCall(page, "configure", [{ libraryView: true }]);
+    await openRoute(page, songs, `document.querySelector(".library-heading")`);
+    // Refresh goes busy when the list starts loading, so one step clicks it.
+    await clickWhenReady(page, refresh, 15_000);
+    await waitFor(page, `${long} && ${refresh}`, 15_000);
+    const top = await scrollPage(page, 2000);
+    const fresh = await openRoute(
+      page,
+      "#/home",
+      `!document.querySelector(".library-heading") && ${SCROLLER}.scrollTop === 0`,
+    );
+    await goBack(page);
+    const back = await waitFor(
+      page,
+      `${restored(songs, top)} && document.activeElement?.tagName === "H1"`,
+      10_000,
+    );
+    check(
+      "a new page starts at the top, and Back returns to the place in a long list",
+      top > 500 && fresh && back,
+      { top, fresh, back, active: await page.evaluate(ACTIVE) },
+    );
+
+    await page.evaluate("history.forward(); return true;");
+    await waitFor(
+      page,
+      `location.hash === "#/home" && !document.querySelector(".library-heading")`,
+      8000,
+    );
+    // Scrolls while the restore still holds the saved place.
+    const moved = await page.evaluate(`
+      const scroller = ${SCROLLER};
+      history.back();
+      const until = Date.now() + 8000;
+      while (!(${restored(songs, top)}) && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true }));
+      scroller.scrollTop = 100;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return scroller.scrollTop;
+    `);
+    check("scrolling ends the restore", Math.abs(moved - 100) <= 2, {
+      top,
+      moved,
+    });
+
+    const kept = await scrollPage(page, top);
+    await toggleMini();
+    const mini = await waitFor(
+      page,
+      `document.querySelector(".mini-player")`,
+      5000,
+    );
+    await toggleMini();
+    const shell = await waitFor(
+      page,
+      `document.querySelector(".app-shell") && ${restored(songs, kept)}`,
+      10_000,
+    );
+    check("leaving the mini player returns to the same place", mini && shell, {
+      kept,
+      mini,
+      now: await page.evaluate(`return ${SCROLLER}?.scrollTop ?? null;`),
+    });
+  } finally {
+    if (await page.evaluate(`return !document.querySelector(".app-shell");`)) {
+      await toggleMini();
+      await waitFor(page, `document.querySelector(".app-shell")`, 5000);
+    }
+    await fixtureCall(page, "configure", [{ libraryView: false }]);
+    await openRoute(page, songs, `document.querySelector(".library-heading")`);
+    await clickWhenReady(page, refresh, 15_000);
+    await waitFor(page, `!(${long}) && ${refresh}`, 15_000);
+  }
+
+  await openRoute(
+    page,
+    "#/browse",
+    `${SCROLLER}.scrollHeight > ${SCROLLER}.clientHeight + 300`,
+    15_000,
+  );
+  const top = await scrollPage(page, 300);
+  await openRoute(page, "#/home", `${SCROLLER}.scrollTop === 0`);
+  await goBack(page);
+  const back = await waitFor(page, restored("#/browse", top), 10_000);
+  check("Back returns to the same place on Browse", top > 100 && back, {
+    top,
+    now: await page.evaluate(`return ${SCROLLER}.scrollTop;`),
+  });
+}
+
+/*
+ * Offline Search. It can fail if a signed-out, offline app asks the user to
+ * sign in, which cannot work. Signs out through the app, so it runs last, and
+ * signs in again.
+ */
+async function offlineSearch(page, check) {
+  const title = (text) => `${PANEL_TITLE} === ${q(text)}`;
+  const signIn = `[...document.querySelectorAll("main .empty-state button")].find((node) => node.textContent.trim() === "Sign in" && !node.disabled)`;
+  await openRoute(page, "#/home", `!document.querySelector(".search-form")`);
+  try {
+    await fixtureCall(page, "emitAuthorizationStatus", [false]);
+    await waitFor(
+      page,
+      `document.querySelector(".session-expired-notice")`,
+      10_000,
+    );
+    await page.evaluate(
+      `[...document.querySelectorAll(".session-expired-notice button")].find((node) => node.textContent.trim() === "Sign out")?.click(); return true;`,
+    );
+    const signedOut = await openRoute(
+      page,
+      "#/search",
+      title("Sign in to search Apple Music"),
+    );
+    await page.evaluate(
+      `Object.defineProperty(navigator, "onLine", { configurable: true, get: () => false }); window.dispatchEvent(new Event("offline")); return true;`,
+    );
+    const offline = await waitFor(page, title("You're offline"), 5000);
+    const asks = await page.evaluate(`return Boolean(${signIn});`);
+    check(
+      "offline Search says so instead of asking to sign in",
+      signedOut && offline && !asks,
+      { signedOut, offline, asks },
+    );
+  } finally {
+    await page.evaluate(
+      `delete navigator.onLine; window.dispatchEvent(new Event("online")); return true;`,
+    );
+    await fixtureCall(page, "emitAuthorizationStatus", [true]);
+    await openRoute(page, "#/search", `Boolean(${SEARCH_INPUT})`);
+    await waitFor(
+      page,
+      `(${signIn}) || document.getElementById("search-source-tab-catalog")`,
+      10_000,
+    );
+    await page.evaluate(`(${signIn})?.click(); return true;`);
+    const signedIn = await waitFor(
+      page,
+      `document.getElementById("search-source-tab-catalog")`,
+      15_000,
+    );
+    check("the offline check leaves the app signed in", signedIn);
+  }
 }
 
 async function captureBloomMatrix(page, check, artifactDir) {
@@ -1393,7 +2069,7 @@ async function nowPlaying(page, check, artifactDir) {
     `return [...document.querySelectorAll(".now-playing button")].map((node) => node.getAttribute("aria-label")).filter(Boolean);`,
   );
   const required = [
-    /^(Favorite|Undo Favorite)$/u,
+    /^(Favorite|Undo favorite)$/u,
     /^(Dislike|Remove dislike)$/u,
     /^Toggle shuffle$/u,
     /^Repeat (off|songs|one)$/u,
@@ -2316,7 +2992,7 @@ async function cleanup(page) {
  * `{ page, check, dataDir }`; the data directory is not needed here.
  */
 export async function runPolish({ page, check, artifactDir }) {
-  await fixtureCall(page, "reset");
+  await leaveNoParkedQueue(page);
   // Queue items read their top-level artwork only with this template set; the
   // polish tracks then carry Apple's bgColor into Now Playing.
   await fixtureCall(page, "configure", [{ artworkTemplate: ARTWORK_TEMPLATE }]);
@@ -2345,6 +3021,10 @@ export async function runPolish({ page, check, artifactDir }) {
       searchSuggestions(page, check),
     );
     await group(check, "search source tabs", () => searchTabs(page, check));
+    await group(check, "search history", () => searchHistory(page, check));
+    await group(check, "search see all", () => searchSeeAll(page, check));
+    await group(check, "search states", () => searchStates(page, check));
+    await group(check, "page scroll", () => pageScroll(page, check));
     await group(check, "now playing", () =>
       nowPlaying(page, check, artifactDir),
     );
@@ -2356,6 +3036,7 @@ export async function runPolish({ page, check, artifactDir }) {
     );
     await group(check, "compact shell", () => compactShell(page, check));
     await group(check, "fullscreen", () => fullscreen(page, check));
+    await group(check, "offline search", () => offlineSearch(page, check));
   } finally {
     await cleanup(page);
   }

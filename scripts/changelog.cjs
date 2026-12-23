@@ -63,13 +63,19 @@ function escapeRegExp(text) {
 /**
  * BCLS heading: `v` prefix and trailing colon both inside the backticks.
  * A beta may carry an RC marker before the colon: `vX.Y.Z-beta.N (RC2):`.
- * Trailing whitespace is ignored so an invisible space cannot hide it.
+ * The section parser and the stable leftover gate share it so they cannot disagree.
  */
+function sectionHeadingSource(versionSource, { beta }) {
+  const rc = beta ? "(?: \\(RC\\d*\\))?" : "";
+  return `^ {0,3}## Changes in \`v${versionSource}${rc}:\``;
+}
+
+// Trailing whitespace is ignored so an invisible space cannot hide a section.
 function sectionHeadingPattern(normalizedVersion) {
-  const rc = normalizedVersion.includes("-beta.") ? "(?: \\(RC\\d*\\))?" : "";
-  return new RegExp(
-    `^ {0,3}## Changes in \`v${escapeRegExp(normalizedVersion)}${rc}:\`[ \\t]*$`,
-  );
+  const source = sectionHeadingSource(escapeRegExp(normalizedVersion), {
+    beta: normalizedVersion.includes("-beta."),
+  });
+  return new RegExp(`${source}[ \\t]*$`);
 }
 
 function extractChangelogSection(contents, version) {
@@ -159,8 +165,11 @@ function validateChangelogForVersion(contents, version) {
     // A stable release folds its betas in; leftover beta sections for this
     // core would ship as stale notes next to the stable section.
     const core = normalizedVersion;
+    // Unanchored at the end: anything after the heading is still a stale beta section.
     const betaSection = new RegExp(
-      `^ {0,3}## Changes in \`v${escapeRegExp(core)}-beta\\.${NUMERIC}:\`(?: \\(RC\\d*\\))?[ \\t]*$`,
+      sectionHeadingSource(`${escapeRegExp(core)}-beta\\.${NUMERIC}`, {
+        beta: true,
+      }),
     );
     const lines = body.split("\n");
     const fenced = fencedLines(lines);

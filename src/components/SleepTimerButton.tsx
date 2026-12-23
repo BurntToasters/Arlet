@@ -1,6 +1,6 @@
 import { Timer } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { useAppController, useAppSlices } from "../app/context.tsx";
 import type { SleepTimerOption } from "../app/sleep-timer.ts";
 import type { SleepTimerState } from "../domain/music.ts";
@@ -8,6 +8,8 @@ import { reportActionError } from "./action-errors.ts";
 
 const MINUTE_OPTIONS = [15, 30, 45, 60];
 const REFRESH_MS = 15_000;
+// Matches `.sleep-timer-menu` in 25-sleep-timer.css.
+const MENU_WIDTH = 176;
 
 /** Short text for the active timer, or undefined when none is armed. */
 export function sleepTimerLabel(
@@ -15,9 +17,13 @@ export function sleepTimerLabel(
   now: number,
 ): string | undefined {
   if (!timer) return undefined;
-  if (timer.mode === "endOfTrack") return "End of track";
+  if (timer.mode === "endOfTrack") return "End of song";
   return `${Math.max(0, Math.ceil((timer.endsAt - now) / 60_000))} min`;
 }
+
+// Kept outside the component, which unmounts in the mini player. The timer
+// state holds only its deadline, not the option that set it.
+let chosenMinutes: number | undefined;
 
 /** Sleep timer menu for the player bar; the timer itself lives in the controller. */
 export function SleepTimerButton(): JSX.Element {
@@ -38,7 +44,8 @@ export function SleepTimerButton(): JSX.Element {
     return () => window.clearInterval(id);
   }, [endsAt]);
 
-  useEffect(() => {
+  // A layout effect: a late passive one could take focus back into the menu.
+  useLayoutEffect(() => {
     if (!open) return undefined;
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target as Node;
@@ -61,7 +68,7 @@ export function SleepTimerButton(): JSX.Element {
       }
       const items = Array.from(
         menuRef.current?.querySelectorAll<HTMLButtonElement>(
-          "button[role='menuitem']",
+          "button[role='menuitemradio']",
         ) ?? [],
       );
       if (!items.length) return;
@@ -79,7 +86,7 @@ export function SleepTimerButton(): JSX.Element {
     document.addEventListener("keydown", onKeyDown);
     // A menu takes focus on open so arrow keys work right away.
     menuRef.current
-      ?.querySelector<HTMLButtonElement>("button[role='menuitem']")
+      ?.querySelector<HTMLButtonElement>("button[role='menuitemradio']")
       ?.focus();
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
@@ -93,7 +100,10 @@ export function SleepTimerButton(): JSX.Element {
       setAnchor(
         rect
           ? {
-              left: rect.left,
+              left: Math.max(
+                8,
+                Math.min(rect.left, window.innerWidth - MENU_WIDTH - 8),
+              ),
               bottom: window.innerHeight - rect.top + 8,
             }
           : undefined,
@@ -104,9 +114,13 @@ export function SleepTimerButton(): JSX.Element {
 
   const choose = (option: SleepTimerOption | undefined): void => {
     setOpen(false);
+    // The focused menu item is about to unmount.
+    buttonRef.current?.focus();
     try {
-      if (option) controller.startSleepTimer(option);
-      else controller.cancelSleepTimer();
+      if (option) {
+        controller.startSleepTimer(option);
+        chosenMinutes = option.mode === "minutes" ? option.minutes : undefined;
+      } else controller.cancelSleepTimer();
     } catch (error) {
       reportActionError(error);
     }
@@ -119,7 +133,7 @@ export function SleepTimerButton(): JSX.Element {
         ref={buttonRef}
         className={`icon-button sleep-timer-button${timer ? " is-active" : ""}`}
         type="button"
-        aria-label="Sleep timer"
+        aria-label={label ? `Sleep timer, ${label}` : "Sleep timer"}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={toggle}
@@ -146,7 +160,10 @@ export function SleepTimerButton(): JSX.Element {
               key={minutes}
               className="context-menu-item"
               type="button"
-              role="menuitem"
+              role="menuitemradio"
+              aria-checked={
+                timer?.mode === "minutes" && chosenMinutes === minutes
+              }
               onClick={() => choose({ mode: "minutes", minutes })}
             >
               {minutes} minutes
@@ -155,15 +172,17 @@ export function SleepTimerButton(): JSX.Element {
           <button
             className="context-menu-item"
             type="button"
-            role="menuitem"
+            role="menuitemradio"
+            aria-checked={timer?.mode === "endOfTrack"}
             onClick={() => choose({ mode: "endOfTrack" })}
           >
-            End of track
+            End of song
           </button>
           <button
             className="context-menu-item"
             type="button"
-            role="menuitem"
+            role="menuitemradio"
+            aria-checked={!timer}
             onClick={() => choose(undefined)}
           >
             Off

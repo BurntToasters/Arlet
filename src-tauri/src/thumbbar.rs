@@ -141,7 +141,9 @@ mod platform {
             if let Err(error) =
                 unsafe { ChangeWindowMessageFilterEx(hwnd, allowed, MSGFLT_ALLOW, None) }
             {
-                eprintln!("Unable to allow taskbar message {allowed:#x}: {error}");
+                crate::logging::write_native_log(&format!(
+                    "Unable to allow taskbar message {allowed:#x}: {error}"
+                ));
             }
         }
         // SAFETY: a metric query takes no pointers.
@@ -167,9 +169,8 @@ mod platform {
             remove();
             return Err("Unable to subclass the main window for the taskbar toolbar".to_string());
         }
-        // Fails until Explorer has created the button; the message covers that case.
-        // SAFETY: called on the UI thread that owns `hwnd`.
-        let _ = unsafe { sync_buttons(hwnd) };
+        // The buttons wait for TaskbarButtonCreated: before it, Add succeeds
+        // without a toolbar to add to.
         Ok(())
     }
 
@@ -229,12 +230,16 @@ mod platform {
         if let Err(error) =
             unsafe { taskbar.ThumbBarUpdateButtons(HWND(hwnd as *mut c_void), &buttons) }
         {
-            eprintln!("Unable to update taskbar thumbnail buttons: {error}");
+            crate::logging::write_native_log(&format!(
+                "Unable to update taskbar thumbnail buttons: {error}"
+            ));
         }
     }
 
-    /// Adds the buttons, or updates them after the first add. The taskbar
-    /// interface is created on each call so a restarted Explorer is used.
+    /// Adds and then updates the buttons. Explorer can recreate the taskbar
+    /// button (hide to tray, Explorer restart) and a success proves nothing, so
+    /// both run every time. The taskbar interface is created on each call so a
+    /// restarted Explorer is used.
     ///
     /// SAFETY: must run on the UI thread that owns `hwnd`.
     unsafe fn sync_buttons(hwnd: HWND) -> Result<(), String> {
@@ -246,19 +251,19 @@ mod platform {
         // SAFETY: the taskbar object was just created on this thread.
         unsafe { taskbar.HrInit() }
             .map_err(|error| format!("Unable to initialize the taskbar list: {error}"))?;
-        let (already_added, buttons) = with_state(|state| (state.buttons_added, button_set(state)))
+        let buttons = with_state(|state| button_set(state))
             .ok_or_else(|| "Taskbar toolbar is not installed".to_string())?;
         // SAFETY: `hwnd` is owned by this thread, and `buttons` lives for the calls.
-        let result = unsafe {
-            if already_added {
-                taskbar
-                    .ThumbBarUpdateButtons(hwnd, &buttons)
-                    .or_else(|_| taskbar.ThumbBarAddButtons(hwnd, &buttons))
-            } else {
-                taskbar.ThumbBarAddButtons(hwnd, &buttons)
-            }
+        let (added, updated) = unsafe {
+            (
+                taskbar.ThumbBarAddButtons(hwnd, &buttons),
+                taskbar.ThumbBarUpdateButtons(hwnd, &buttons),
+            )
         };
-        result.map_err(|error| format!("Unable to add taskbar thumbnail buttons: {error}"))?;
+        // Add fails on an existing toolbar; only both failing is an error.
+        updated
+            .or(added)
+            .map_err(|error| format!("Unable to add taskbar thumbnail buttons: {error}"))?;
         with_state(|state| {
             state.taskbar = Some(taskbar);
             state.buttons_added = true;
@@ -279,7 +284,7 @@ mod platform {
         if message != 0 && message == created {
             // SAFETY: the proc runs on the UI thread that owns `hwnd`.
             if let Err(error) = unsafe { sync_buttons(hwnd) } {
-                eprintln!("{error}");
+                crate::logging::write_native_log(&error);
             }
         } else if message == WM_COMMAND && ((wparam.0 >> 16) & 0xFFFF) as u32 == THBN_CLICKED {
             click_button((wparam.0 & 0xFFFF) as u32);

@@ -13,6 +13,83 @@ const SUSPECT_REASONS = new Set([
 ]);
 const REJECTED_REASONS = new Set(["UNAUTHORIZED_ERROR", "ACCESS_DENIED"]);
 
+/** Least time between two fetches of the hosted token after a 401. */
+export const TOKEN_REFRESH_INTERVAL_MS = 5 * 60_000;
+/** Survives the reload a new token triggers, so the limit holds across it. */
+const TOKEN_REFRESH_KEY = "arlet-developer-token-refresh";
+
+export interface DeveloperTokenRetryDependencies {
+  /** The token MusicKit was configured with. */
+  current(): string | undefined;
+  /** Asks native for the hosted token again, ahead of its expiry. */
+  fetch(): Promise<string>;
+  /** Restarts MusicKit, which is how it takes a new token. */
+  apply(): void;
+  now(): number;
+  log(message: string): void;
+}
+
+interface TokenRefresh {
+  at: number;
+  fetched: boolean;
+}
+
+function readRefresh(): TokenRefresh | undefined {
+  try {
+    const value: unknown = JSON.parse(
+      sessionStorage.getItem(TOKEN_REFRESH_KEY) ?? "null",
+    );
+    const record = value as Partial<TokenRefresh> | null;
+    return typeof record?.at === "number"
+      ? { at: record.at, fetched: record.fetched === true }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeRefresh(refresh: TokenRefresh): void {
+  try {
+    sessionStorage.setItem(TOKEN_REFRESH_KEY, JSON.stringify(refresh));
+  } catch {
+    // Without storage a reload forgets the limit; an unchanged token still
+    // ends the retries.
+  }
+}
+
+/**
+ * Apple answers 401 when it is the developer token it refuses, so a newer one
+ * is tried before the sign-in is blamed. Resolves true while that is still
+ * open, and false once a freshly fetched token is the one already refused.
+ */
+export function createDeveloperTokenRetry(
+  dependencies: DeveloperTokenRetryDependencies,
+): () => Promise<boolean> {
+  let applying = false;
+  let last = readRefresh();
+  return async () => {
+    if (applying) return true;
+    const at = dependencies.now();
+    if (last && at - last.at < TOKEN_REFRESH_INTERVAL_MS) return !last.fetched;
+    last = { at, fetched: false };
+    writeRefresh(last);
+    let token: string;
+    try {
+      token = await dependencies.fetch();
+    } catch {
+      dependencies.log("Apple Music access could not be refreshed.");
+      return true;
+    }
+    last = { at, fetched: true };
+    writeRefresh(last);
+    if (!token || token === dependencies.current()) return false;
+    applying = true;
+    dependencies.log("Apple Music access was renewed. Reloading to use it.");
+    dependencies.apply();
+    return true;
+  };
+}
+
 /**
  * True once the embedded developer token has run out. Apple then refuses
  * every request, including the sign-in probe, so that refusal says nothing
@@ -30,6 +107,8 @@ export interface SessionHealthDependencies {
   probe(): Promise<unknown>;
   /** The probe was refused with 401 or 403. */
   onExpired(reason: string): void;
+  /** True while a 401 may still be the developer token's fault. */
+  retryDeveloperToken(): Promise<boolean>;
   /** An expired developer token makes probe refusals meaningless. */
   developerTokenExpired(): boolean;
   /** False when expiry is already known or sign-in is in flux. */
@@ -109,6 +188,11 @@ export function createSessionHealth(
         if (dependencies.epoch() !== epoch || !dependencies.active()) return;
         const status = httpStatusOf(error);
         const reason = musicKitReasonOf(error);
+        if (status === 401 && (await dependencies.retryDeveloperToken())) {
+          return;
+        }
+        // The token fetch above takes a while; the account may have changed.
+        if (dependencies.epoch() !== epoch || !dependencies.active()) return;
         if (
           status === 401 ||
           status === 403 ||

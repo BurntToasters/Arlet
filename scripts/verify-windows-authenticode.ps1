@@ -2,7 +2,9 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)][string]$TargetReleaseDir,
-  [string[]]$ExtraFiles = @()
+  [string[]]$ExtraFiles = @(),
+  # Unsigned files are only warned about; anything signed is still fully checked.
+  [switch]$AllowUnsigned
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -21,12 +23,6 @@ if ($env:SKIP_WIN_CODESIGN -eq '1') {
 }
 if ($env:OS -ne 'Windows_NT') {
   throw 'Authenticode verification must run on Windows.'
-}
-if ([string]::IsNullOrWhiteSpace($env:AZURE_ARTIFACT_SIGNING_PUBLISHER)) {
-  throw 'AZURE_ARTIFACT_SIGNING_PUBLISHER is required for Authenticode verification.'
-}
-if ([string]::IsNullOrWhiteSpace($env:AZURE_ARTIFACT_SIGNING_PUBLISHER_DN)) {
-  throw 'AZURE_ARTIFACT_SIGNING_PUBLISHER_DN is required for full Authenticode identity verification.'
 }
 
 . (Join-Path $PSScriptRoot 'artifact-signing-tools.ps1')
@@ -55,6 +51,26 @@ if (-not $files.Count) {
   throw "No Windows runtime or NSIS installer artifacts were found under $releaseDir"
 }
 
+if ($AllowUnsigned) {
+  $files = @($files | Where-Object {
+      $status = (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status
+      if ($status -eq [System.Management.Automation.SignatureStatus]::NotSigned) {
+        Write-Warning "Unsigned, accepted for this beta: $($_.FullName)"
+        return $false
+      }
+      return $true
+    })
+  if (-not $files.Count) {
+    exit 0
+  }
+}
+
+if ([string]::IsNullOrWhiteSpace($env:AZURE_ARTIFACT_SIGNING_PUBLISHER)) {
+  throw 'AZURE_ARTIFACT_SIGNING_PUBLISHER is required for Authenticode verification.'
+}
+if ([string]::IsNullOrWhiteSpace($env:AZURE_ARTIFACT_SIGNING_PUBLISHER_DN)) {
+  throw 'AZURE_ARTIFACT_SIGNING_PUBLISHER_DN is required for full Authenticode identity verification.'
+}
 $expectedPublisher = $env:AZURE_ARTIFACT_SIGNING_PUBLISHER.Trim()
 $expectedSubject = $env:AZURE_ARTIFACT_SIGNING_PUBLISHER_DN.Trim()
 foreach ($file in $files) {

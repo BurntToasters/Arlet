@@ -1,6 +1,11 @@
 # MusicKit + Tauri v2 Feasibility Report
 
-> **Status:** PENDING — MusicKit initialized and audible playback was reported in the 2026-09-13 debug run, but protected-track duration, seek, consecutive-track stability, and recovery cases remain unverified.
+> **Status:** closed without a filled-in matrix. Arlet released v0.5.0 as a
+> stable build that plays through MusicKit JS in the main window, and it is in
+> use, so protected playback is no longer a pending gate. The unchecked rows
+> below were never recorded in this report. An unchecked box is neither a pass
+> nor a failure. The environment table and the run evidence describe the early
+> development build of 2026-09-13.
 
 ## Environment
 
@@ -80,6 +85,8 @@ subscriber audio on Apple's own site vs MusicKit JS in the main window.
 - [ ] MusicKit JS path preview-vs-full label in the main window matches what you hear
 
 ## Recommendation
+
+No verdict was recorded here. Development continued on Tauri.
 
 - [ ] **PASS** — Proceed to Milestone 1
 - [ ] **FAIL** — Document in detail, evaluate CastLabs Electron

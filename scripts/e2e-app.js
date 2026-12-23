@@ -20,7 +20,11 @@ import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MUSIC_FIXTURE_SEED, musicFixtureSource } from "./e2e-music-fixture.js";
+import {
+  FIXTURE_CONTROL_DEFAULTS,
+  MUSIC_FIXTURE_SEED,
+  musicFixtureSource,
+} from "./e2e-music-fixture.js";
 import { runLibraryActions } from "./e2e-library-actions.js";
 import { runPlaylistPlayback } from "./e2e-playlist-playback.js";
 import { runFlows } from "./e2e-flows.js";
@@ -219,61 +223,69 @@ if (registeredScenarioNames.join() !== SCENARIO_NAMES.join()) {
 // signed-in invariant for these only.
 const SCENARIOS_ENDING_SIGNED_OUT = new Set(["session-restore"]);
 
-// Fixture request controls and their defaults (reset() in
-// scripts/e2e-music-fixture.js). The isolation guard reports any that a
-// scenario left set, then restores them. delayMs is restored too, but only
-// matters while delayPaths is set, so it is not judged on its own.
-const FIXTURE_CONTROL_DEFAULTS = {
-  holdSetQueue: false,
-  holdSeek: false,
-  hangAuthorize: false,
-  delayPaths: [],
-  bigPlaylistDuplicate: null,
-  delayTerms: {},
-  queueEditDelayMs: 0,
-  rejectPaths: [],
-  failNextLibraryPage: null,
-  failNextPlaylistAdd: null,
-  holdPlaylistAdd: false,
-  rejectQueryKeys: [],
-  rejectMeStatus: 0,
-  rejectAuthorize: false,
-  startUnauthorized: false,
-  otherAccount: false,
-  rejectPlay: false,
-  rejectPlayTimes: 0,
-  repeatPlaylistCursor: false,
-  repeatViewCursor: false,
-  repeatLibraryCursor: false,
-  tenThousandPlaylist: false,
-  pinArtListExpired: false,
-  // Replay shelves answer data (configure({ replay }) in e2e-music-fixture.js).
-  replay: "data",
-  // Live-like: changeToMediaAtIndex and changeToMediaItem stop first.
-  selectStops: true,
-  // "refused" keeps the existing scenarios (no autoplay songs); "ok" models a
-  // live autoplay station with up to 10 upcoming autoplay songs.
-  autoplayStation: "refused",
-  // Live-like: a Music subscription is held, so playback is not preview-only.
-  subscription: true,
-  subscriptionDelayMs: 0,
-  // Live MusicKit starts at STANDARD unless configured; the fixture keeps the
-  // high setting the scenarios expect.
-  startupBitrate: 256,
-  // Apple's explicit-content report (configure({ restricted })) and the songs
-  // the fixture marks explicit or clean in catalog and library results.
-  restricted: false,
-  explicitSongIds: [],
-  cleanSongIds: [],
+// Anything mounted over the shell that would take the next scenario's clicks.
+const OVERLAYS = [
+  ".now-playing",
+  ".playlist-dialog-backdrop",
+  ".update-modal-scrim",
+  ".queue-drawer",
+  ".context-menu",
+  ".sidebar-scrim",
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[role="menu"]',
+  "dialog[open]",
+  "#musickit-dialog",
+];
+
+// The app state every scenario starts from: the runner turns Debug mode on, and
+// the other three are the app's defaults.
+const EXPECTED_MODES = {
+  explicitContent: "auto",
+  debugMode: true,
+  shuffle: false,
+  repeat: 0,
 };
+
+/**
+ * Presses Escape until no overlay is mounted, waiting out close animations.
+ * Returns the selectors of the overlays that stayed.
+ */
+async function closeOverlays(page) {
+  const mounted = () =>
+    page.evaluate(
+      `return ${JSON.stringify(OVERLAYS)}.filter((selector) => document.querySelector(selector));`,
+    );
+  let open = [];
+  // One press closes one layer; a dialog only listens while focus is inside.
+  for (const target of [
+    "document",
+    "(document.activeElement ?? document.body)",
+    "(document.activeElement ?? document.body)",
+    "(document.activeElement ?? document.body)",
+  ]) {
+    await page.evaluate(
+      `${target}.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); return true;`,
+    );
+    const deadline = Date.now() + 1000;
+    open = await mounted();
+    while (open.length && Date.now() < deadline) {
+      await sleep(50);
+      open = await mounted();
+    }
+    if (!open.length) break;
+  }
+  return open;
+}
 
 /**
  * Post-scenario isolation guard. Records one check per scenario that the app
  * is signed in (unless the scenario is in SCENARIOS_ENDING_SIGNED_OUT), on the
- * shell rather than the mini player, and has no fixture hold, delay or
- * rejection left set. It then restores the fixture request controls to
- * defaults, releasing held calls, but does not repair app state: the failing
- * check names the scenario that leaked. Never throws.
+ * shell rather than the mini player, has no overlay that Escape cannot close,
+ * is in EXPECTED_MODES, and has no fixture call held or control changed. It
+ * then restores the fixture request controls to defaults, releasing held calls,
+ * but does not repair app state: the failing check names the scenario that
+ * leaked. Never throws.
  */
 async function checkScenarioIsolation(page, name, check) {
   const checkName = `${name} leaves the app ready for the next scenario`;
@@ -281,51 +293,61 @@ async function checkScenarioIsolation(page, name, check) {
   let detail;
   let passed = false;
   try {
+    const openOverlays = await closeOverlays(page);
     const observed = await page.evaluate(`
-      const fixture = window.__ARLET_E2E_MUSIC__;
-      const snapshot = fixture.snapshot();
+      const snapshot = window.__ARLET_E2E_MUSIC__.snapshot();
+      const saved = await window.__TAURI_INTERNALS__.invoke("load_settings");
+      const settings = typeof saved === "string" ? JSON.parse(saved) : saved;
       return {
         signedInUi: document.querySelector(".titlebar-status")?.textContent.trim() ?? null,
         fixtureAuthorized: snapshot.authorized === true,
         shellVisible: Boolean(document.querySelector(".app-shell")),
         miniPlayerVisible: Boolean(document.querySelector(".mini-player")),
-        setQueueHeld: snapshot.queueEdit.setQueueHeld,
-        seekHeld: snapshot.seekHeld,
-        authorizeHeld: snapshot.authorizeHeld,
+        heldCalls: {
+          setQueue: snapshot.queueEdit.setQueueHeld,
+          seek: snapshot.seekHeld,
+          authorize: snapshot.authorizeHeld,
+          playlistAdd: snapshot.playlistAddHeld,
+          playLater: snapshot.playLaterHeld,
+        },
+        modes: {
+          explicitContent: settings.explicitContent,
+          debugMode: settings.debugMode,
+          shuffle: snapshot.modes.shuffle,
+          repeat: snapshot.modes.repeat,
+        },
         controls: snapshot.controls,
       };`);
+    const { controls = {}, ...state } = observed;
+    // delayMs only matters while delayPaths is set, so it is not judged alone.
     const leftoverControls = Object.fromEntries(
-      Object.entries(FIXTURE_CONTROL_DEFAULTS)
+      Object.keys({ ...FIXTURE_CONTROL_DEFAULTS, ...controls })
         .filter(
-          ([key, value]) =>
-            JSON.stringify(observed.controls?.[key]) !== JSON.stringify(value),
+          (key) =>
+            key !== "delayMs" &&
+            JSON.stringify(controls[key]) !==
+              JSON.stringify(FIXTURE_CONTROL_DEFAULTS[key]),
         )
-        .map(([key]) => [key, observed.controls?.[key]]),
+        // An undefined value would vanish from the report's JSON.
+        .map((key) => [
+          key,
+          controls[key] === undefined ? "undefined" : controls[key],
+        ]),
     );
     const signedIn =
-      observed.signedInUi?.includes("Connected") === true &&
-      observed.fixtureAuthorized;
-    const signedInOk = signedOutAllowed || signedIn;
-    const shellOk = observed.shellVisible && !observed.miniPlayerVisible;
-    const holdsOk =
-      observed.setQueueHeld === 0 &&
-      observed.seekHeld === 0 &&
-      observed.authorizeHeld === 0;
-    const leftoversOk = Object.keys(leftoverControls).length === 0;
-    passed = signedInOk && shellOk && holdsOk && leftoversOk;
-    detail = {
-      signedOutAllowed,
-      signedInUi: observed.signedInUi,
-      fixtureAuthorized: observed.fixtureAuthorized,
-      shellVisible: observed.shellVisible,
-      miniPlayerVisible: observed.miniPlayerVisible,
-      heldCalls: {
-        setQueue: observed.setQueueHeld,
-        seek: observed.seekHeld,
-        authorize: observed.authorizeHeld,
-      },
-      leftoverControls,
-    };
+      state.signedInUi?.includes("Connected") === true &&
+      state.fixtureAuthorized;
+    passed =
+      (signedOutAllowed || signedIn) &&
+      state.shellVisible &&
+      !state.miniPlayerVisible &&
+      openOverlays.length === 0 &&
+      Object.values(state.heldCalls).every((count) => count === 0) &&
+      Object.entries(EXPECTED_MODES).every(
+        ([key, value]) => state.modes[key] === value,
+      ) &&
+      Object.keys(leftoverControls).length === 0;
+    detail = { signedOutAllowed, ...state, openOverlays, leftoverControls };
   } catch (error) {
     detail = { error: String(error?.message ?? error) };
   }
@@ -333,18 +355,25 @@ async function checkScenarioIsolation(page, name, check) {
   try {
     await page.evaluate(`
       const fixture = window.__ARLET_E2E_MUSIC__;
-      fixture.configure(${JSON.stringify({ ...FIXTURE_CONTROL_DEFAULTS, delayMs: 800 })});
+      fixture.configure(${JSON.stringify(FIXTURE_CONTROL_DEFAULTS)});
       fixture.releaseSetQueue();
       fixture.releaseSeek();
       fixture.releaseAuthorize();
+      fixture.releasePlaylistAdd();
       return true;`);
   } catch (error) {
     restoreError = String(error?.message ?? error);
   }
-  check(checkName, passed, {
-    ...detail,
-    ...(restoreError === undefined ? {} : { restoreError }),
-  });
+  // The mark lets the release verifier tell this check from a scenario's own.
+  check(
+    checkName,
+    passed,
+    {
+      ...detail,
+      ...(restoreError === undefined ? {} : { restoreError }),
+    },
+    { runnerIsolation: true },
+  );
 }
 
 function selectScenarios(argv) {
@@ -417,16 +446,25 @@ function selectScenarios(argv) {
         [...available].join(", "),
     };
   }
-  return { selectedScenarios: names, fullSuite: false, error: null };
+  // Registry order, whatever order was asked for: some scenarios rely on what
+  // earlier ones did, and session-restore signs out so it must run last.
+  return {
+    selectedScenarios: SCENARIO_REGISTRY.map(([name]) => name).filter((name) =>
+      names.includes(name),
+    ),
+    fullSuite: false,
+    error: null,
+  };
 }
 
 function fail(message) {
   throw new Error(`[e2e-app] ${message}`);
 }
 
-// Builds WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS from the developer's value plus
-// extra switches. Feature lists are merged into one switch each so no list
-// silently replaces another; other switches are kept once, first-seen order.
+// Builds the WebView2 switches from the developer's
+// WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS plus extra switches. Feature lists are
+// merged into one switch each so no list silently replaces another; other
+// switches are kept once, first-seen order.
 function buildWebView2Args(...extraSwitches) {
   const inherited = (
     process.env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS ?? ""
@@ -658,6 +696,7 @@ function seedCorruptSettings() {
       theme: "light",
       windowEffect: "solid",
       volume: 0.37,
+      autoCheckUpdates: false,
       explicitContent: "allow",
       explicitFix: true,
     }),
@@ -776,12 +815,13 @@ async function openAdvancedSettings(page) {
   );
 }
 
-// Mirrors DEFAULT_SETTINGS in src/state.ts.
+// Mirrors DEFAULT_SETTINGS in src/state.ts, except that startup update checks
+// stay off so a run does not contact the live feed.
 const DEFAULT_SETTINGS_FOR_E2E = {
   schemaVersion: 1,
   theme: "system",
   windowEffect: "acrylic",
-  autoCheckUpdates: true,
+  autoCheckUpdates: false,
   updateChannel: "auto",
   volume: 1,
   autoplay: true,
@@ -789,6 +829,7 @@ const DEFAULT_SETTINGS_FOR_E2E = {
   trayIcon: true,
   launchAtStartup: false,
   debugMode: false,
+  singleKeyShortcuts: true,
 };
 
 /** Polls a condition instead of guessing how long the app needs. */
@@ -871,7 +912,6 @@ function ownedProcessPids() {
 
 // The settings reset restarts Arlet as a new process outside the original
 // child's tree; run() refuses to start while any other Arlet is open.
-/** Removes the test-only Run key; "not found" is expected and ignored. */
 const FOREGROUND = process.argv.includes("--foreground");
 // Read by background_launch.rs. The switches keep a window that sits behind
 // others rendering at full speed, since Chromium throttles occluded windows.
@@ -884,19 +924,23 @@ const BACKGROUND_SWITCHES = FOREGROUND
       "--disable-renderer-backgrounding",
     ];
 
+/**
+ * Removes the test-only Run key if it exists. The key is queried first because
+ * reg's "not found" message is translated on a non-English Windows.
+ */
 function clearE2eRunKey() {
-  const result = spawnSync("reg", ["delete", E2E_REG_ROOT, "/f"], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 5000,
-  });
-  if (result.error) throw result.error;
-  if (
-    result.status !== 0 &&
-    !/unable to find the specified registry key|cannot find the specified registry key/iu.test(
-      `${result.stdout ?? ""}\n${result.stderr ?? ""}`,
-    )
-  ) {
+  const reg = (args) => {
+    const result = spawnSync("reg", args, {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5000,
+    });
+    if (result.error) throw result.error;
+    return result;
+  };
+  if (reg(["query", E2E_REG_ROOT]).status !== 0) return;
+  const result = reg(["delete", E2E_REG_ROOT, "/f"]);
+  if (result.status !== 0) {
     throw new Error(
       `registry cleanup failed (${result.status}): ${(result.stdout ?? result.stderr ?? "").trim()}`,
     );
@@ -1293,10 +1337,23 @@ const HOSTED_TOKEN_CACHE_FILE = "musickit-token.json";
 // Mirrors FAILED_FETCH_RETRY_SECS in hosted_token.rs.
 const HOSTED_RETRY_WINDOW_MS = 10_000;
 
-/** Environment for every isolated launch. The token URL and key are this run's fixture. */
+/**
+ * Environment for every isolated launch. The token URL and key are this run's
+ * fixture. The WebView2 switches go through ARLET_E2E_BROWSER_ARGS, which E2E
+ * builds pass to the WebView2 API: an elevated process (CI) ignores WebView2's
+ * own variable, which is removed so the switches are never applied twice.
+ */
 function appLaunchEnv({ profileRoot, tokenFixture, webview2Args }) {
+  // Windows variable names ignore case, and the spread keeps the typed one.
+  const inherited = Object.entries(process.env).filter(
+    ([name]) =>
+      ![
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        "ARLET_E2E_BROWSER_ARGS",
+      ].includes(name.toUpperCase()),
+  );
   return {
-    ...process.env,
+    ...Object.fromEntries(inherited),
     MUSICKIT_DEVELOPER_TOKEN: RUNTIME_ENV_TOKEN,
     ARLET_E2E_RUN_KEY: E2E_RUN_KEY,
     ARLET_E2E_DATA_ROOT: profileRoot,
@@ -1305,9 +1362,7 @@ function appLaunchEnv({ profileRoot, tokenFixture, webview2Args }) {
     ARLET_E2E_TOKEN_PUBKEY: tokenFixture.publicKey,
     ARLET_E2E_MIN_VERSION_REFRESH_SECS: "1",
     ...BACKGROUND_ENV,
-    ...(webview2Args && {
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: webview2Args,
-    }),
+    ...(webview2Args && { ARLET_E2E_BROWSER_ARGS: webview2Args }),
   };
 }
 
@@ -1315,14 +1370,14 @@ function appLaunchEnv({ profileRoot, tokenFixture, webview2Args }) {
  * Starts one more isolated Arlet on the same profile. The app downloads its
  * token once per process, so each hosted-token case needs its own launch.
  */
-async function launchIsolatedApp({ profileRoot, tokenFixture }) {
+async function launchIsolatedApp({ profileRoot, tokenFixture, args = [] }) {
   const debugPort = await allocateDebugPort();
   const webview2Args = buildWebView2Args(
     `--remote-debugging-port=${debugPort}`,
     "--remote-debugging-address=127.0.0.1",
     ...BACKGROUND_SWITCHES,
   );
-  const child = spawn(EXE, [], {
+  const child = spawn(EXE, args, {
     env: appLaunchEnv({ profileRoot, tokenFixture, webview2Args }),
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
@@ -1354,7 +1409,7 @@ async function launchIsolatedApp({ profileRoot, tokenFixture }) {
     await stop();
     throw error;
   }
-  return { page, stop, pid: child.pid };
+  return { page, stop, pid: child.pid, port: debugPort };
 }
 
 /** Runs `body` against a fresh isolated launch and stops that app afterwards. */
@@ -1377,7 +1432,11 @@ async function withIsolatedApp({ profileRoot, tokenFixture }, body) {
  * restarted process on the same debugging port. A restart is a new process, so
  * the page's DevTools injections are gone until injectMusicFixture runs again.
  */
-async function reconnectAfterRestart({ page: oldPage, pid }) {
+async function reconnectAfterRestart({
+  page: oldPage,
+  pid,
+  port = DEBUG_PORT,
+}) {
   oldPage?.close();
   const exitDeadline = Date.now() + 30_000;
   while (Date.now() < exitDeadline && processAlive(pid)) {
@@ -1385,10 +1444,7 @@ async function reconnectAfterRestart({ page: oldPage, pid }) {
   }
   const exited = !processAlive(pid);
   await sleep(1000);
-  const restarted = await findPageTarget({
-    port: DEBUG_PORT,
-    timeoutMs: 30_000,
-  });
+  const restarted = await findPageTarget({ port, timeoutMs: 30_000 });
   const page = connectCdp(restarted.webSocketDebuggerUrl);
   await page.opened;
   if (!FOREGROUND) {
@@ -1857,7 +1913,7 @@ async function runMandatoryUpdatePlayback({
   }
   await page.evaluate(`
     const button = [...document.querySelectorAll("button")]
-      .find((node) => node.textContent?.trim() === "Play all");
+      .find((node) => node.textContent?.trim() === "Play");
     button?.click();
     return Boolean(button);`);
   const playing = await waitFor(
@@ -1917,9 +1973,11 @@ async function runMandatoryUpdatePlayback({
   // Programmatic activation tests the controller behind the scrim; the
   // Escape and keyboard route exercise the actual blocking modal.
   const hiddenTransportActivated = await page.evaluate(`
-    document.querySelector(".play-button")?.click();
-    document.querySelector('[aria-label="Next track"]')?.click();
-    return true;`);
+    const play = document.querySelector(".play-button");
+    const next = document.querySelector('[aria-label="Next song"]');
+    play?.click();
+    next?.click();
+    return Boolean(play && next);`);
   await sleep(500);
   const afterBlockedControls = await page.evaluate(
     "return window.__ARLET_E2E_MUSIC__.snapshot();",
@@ -2334,6 +2392,367 @@ async function runHostedTokenChecks({
   );
 }
 
+/**
+ * Sends the main window WM_QUERYENDSESSION, the question Windows asks before a
+ * shutdown or sign-out. Nothing is ended: no WM_ENDSESSION follows.
+ */
+function queryEndSession(pid) {
+  const script = `
+Add-Type @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class ArletE2eSession {
+  public delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+  public static string Query(uint processId) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((hwnd, lParam) => {
+      uint owner;
+      GetWindowThreadProcessId(hwnd, out owner);
+      if (owner != processId) return true;
+      var title = new StringBuilder(64);
+      GetWindowText(hwnd, title, title.Capacity);
+      if (title.ToString() != "Arlet") return true;
+      found = hwnd;
+      return false;
+    }, IntPtr.Zero);
+    if (found == IntPtr.Zero) return "0 0 0";
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    IntPtr result;
+    IntPtr sent = SendMessageTimeout(found, 0x0011, IntPtr.Zero, IntPtr.Zero, 0x0002, 10000, out result);
+    return (sent != IntPtr.Zero ? "1 " : "0 ") + result.ToInt64() + " " + watch.ElapsedMilliseconds;
+  }
+}
+"@
+[ArletE2eSession]::Query(${pid})`;
+  const out = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    { encoding: "utf8", windowsHide: true, timeout: 30_000 },
+  ).stdout.trim();
+  const [sent, result, elapsedMs] = out.split(/\s+/u).map(Number);
+  return { answered: sent === 1 && result === 1, elapsedMs };
+}
+
+/** Leaves the page's `quit_ready` unanswered, so native waits its full time. */
+const HOLD_QUIT_READY = `
+  const real = (window.__ARLET_E2E_QUIT_FETCH__ ??= window.fetch);
+  window.fetch = (input, init) =>
+    String(input?.url ?? input).endsWith("/quit_ready")
+      ? new Promise(() => undefined)
+      : real.call(window, input, init);
+  return true;`;
+const RELEASE_QUIT_READY = `
+  if (window.__ARLET_E2E_QUIT_FETCH__) window.fetch = window.__ARLET_E2E_QUIT_FETCH__;
+  delete window.__ARLET_E2E_QUIT_FETCH__;
+  return true;`;
+
+/** Starts a second Arlet on the profile and waits for it to hand over. */
+async function launchSecondInstance({ profileRoot, tokenFixture }) {
+  // The first instance owns the debug port; the handoff must not ask for it.
+  const second = spawn(EXE, [], {
+    env: appLaunchEnv({
+      profileRoot,
+      tokenFixture,
+      webview2Args: buildWebView2Args(...BACKGROUND_SWITCHES),
+    }),
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  if (second.pid) ownedAppPids.add(second.pid);
+  const forget = () => {
+    if (second.pid) ownedAppPids.delete(second.pid);
+  };
+  second.once("exit", forget);
+  second.once("error", forget);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(false), 20_000);
+    second.once("exit", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+    second.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+const APPROVED_KEY = `HKCU\\${E2E_RUN_KEY}\\StartupApproved`;
+
+/** The Arlet value under a test-only key, or null when it is absent. */
+function readTestRegistryValue(key) {
+  const out = spawnSync("reg", ["query", key, "/v", "Arlet"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 5000,
+  });
+  return out.status === 0 ? out.stdout : null;
+}
+
+/** Ends this run's WebView2 browser process, which forces an app restart. */
+function killWebViewBrowser(profileRoot) {
+  const script = `$found = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($env:ARLET_E2E_DATA_ROOT, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -notmatch '--type=' }; $found | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; @($found).Count`;
+  const out = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 30_000,
+      env: { ...process.env, ARLET_E2E_DATA_ROOT: profileRoot },
+    },
+  );
+  return Number(out.stdout.trim());
+}
+
+/**
+ * Relaunch, startup and recovery cases, each on a fresh isolated app. Failure
+ * modes:
+ * - Windows has the startup entry turned off, but Settings shows it on; an
+ *   unrelated save turns it back on; the switch cannot turn it on again.
+ * - A second launch while Arlet quits hands over to the closing process, so
+ *   nothing is left running.
+ * - The fourth renderer crash in a minute leaves a dead page.
+ * - A crash restart after a sign-in launch shows the window that was hidden.
+ * - A reset after a sign-in launch restarts hidden.
+ */
+async function runRelaunchChecks({ check, tokenFixture, profileRoot }) {
+  tokenFixture.setMode("valid");
+  const settingsPath = path.join(dataDirs().data, "settings.json");
+  const writeSettings = (patch) => {
+    fs.rmSync(`${settingsPath}.bak`, { force: true });
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ ...DEFAULT_SETTINGS_FOR_E2E, ...patch }),
+    );
+  };
+  const savedLaunch = () => {
+    try {
+      return JSON.parse(fs.readFileSync(settingsPath, "utf8")).launchAtStartup;
+    } catch {
+      return null;
+    }
+  };
+  const launchToggle = `[...document.querySelectorAll("label.settings-toggle-field")].find((label) => label.textContent.includes("Launch Arlet when Windows starts"))?.querySelector('input[type="checkbox"]')`;
+
+  // The value Task Manager writes when a startup entry is turned off.
+  spawnSync(
+    "reg",
+    [
+      "add",
+      APPROVED_KEY,
+      "/v",
+      "Arlet",
+      "/t",
+      "REG_BINARY",
+      "/d",
+      "030000000000000000000000",
+      "/f",
+    ],
+    { windowsHide: true, timeout: 5000 },
+  );
+  writeSettings({ launchAtStartup: true });
+  let app = await launchIsolatedApp({ profileRoot, tokenFixture });
+  try {
+    await waitForShell(app.page);
+    const loaded = await settle(app.page, "load_settings");
+    const shownByLoad = loaded.ok
+      ? JSON.parse(loaded.value).launchAtStartup
+      : null;
+    await app.page.evaluate('location.hash = "#/settings"; return true;');
+    const toggleShown = await waitFor(app.page, launchToggle, 10_000);
+    const uncheckedInUi = await app.page.evaluate(
+      `return ${launchToggle}?.checked === false;`,
+    );
+    check(
+      "Settings shows launch at startup off while Windows has it turned off",
+      shownByLoad === false && toggleShown && uncheckedInUi,
+      { shownByLoad, toggleShown, uncheckedInUi },
+    );
+
+    const saved = await settle(app.page, "save_settings", {
+      json: JSON.stringify({
+        ...DEFAULT_SETTINGS_FOR_E2E,
+        theme: "light",
+        launchAtStartup: false,
+      }),
+    });
+    const afterSave = readTestRegistryValue(APPROVED_KEY);
+    check(
+      "an unrelated save leaves the Windows startup choice alone",
+      saved.ok && /030000000000000000000000/u.test(afterSave ?? ""),
+      { saved: saved.ok, value: afterSave, stored: savedLaunch() },
+    );
+
+    await app.page.evaluate(`${launchToggle}?.click(); return true;`);
+    const enabled = await waitUntil(
+      () =>
+        savedLaunch() === true &&
+        readTestRegistryValue(APPROVED_KEY) === null &&
+        readTestRegistryValue(`HKCU\\${E2E_RUN_KEY}`) !== null,
+      10_000,
+    );
+    check(
+      "turning launch at startup on in Arlet clears the Windows off choice",
+      enabled,
+      {
+        stored: savedLaunch(),
+        approved: readTestRegistryValue(APPROVED_KEY),
+        run: readTestRegistryValue(`HKCU\\${E2E_RUN_KEY}`),
+      },
+    );
+    await app.page.evaluate(`${launchToggle}?.click(); return true;`);
+    await waitUntil(
+      () =>
+        savedLaunch() === false &&
+        readTestRegistryValue(`HKCU\\${E2E_RUN_KEY}`) === null,
+      10_000,
+    );
+
+    // A second launch while the quit still waits for the page.
+    const quittingPid = app.pid;
+    await app.page.evaluate(HOLD_QUIT_READY);
+    void settle(app.page, "quit_app").catch(() => undefined);
+    await sleep(100);
+    const handedOver = await launchSecondInstance({
+      profileRoot,
+      tokenFixture,
+    });
+    const reopened = await reconnectAfterRestart({
+      page: app.page,
+      pid: quittingPid,
+      port: app.port,
+    });
+    app.page = reopened.page;
+    const reopenedShell = await waitForShell(app.page);
+    let pid = runningArletPid();
+    check(
+      "a second launch during quit leaves Arlet running and visible",
+      handedOver &&
+        reopened.exited &&
+        reopenedShell &&
+        pid !== undefined &&
+        pid !== quittingPid &&
+        visibleArletWindows(pid) === 1,
+      { handedOver, exited: reopened.exited, reopenedShell, quittingPid, pid },
+    );
+
+    // Three crashes reload the page; the fourth restarts the app.
+    let reloads = 0;
+    for (let crash = 0; crash < 3; crash += 1) {
+      void app.page.send("Page.crash").catch(() => undefined);
+      app.page.close();
+      await sleep(3000);
+      const target = await findPageTarget({
+        port: app.port,
+        timeoutMs: 30_000,
+      });
+      app.page = connectCdp(target.webSocketDebuggerUrl);
+      await app.page.opened;
+      if (await waitForShell(app.page)) reloads += 1;
+    }
+    const beforeFourth = runningArletPid();
+    void app.page.send("Page.crash").catch(() => undefined);
+    const restarted = await reconnectAfterRestart({
+      page: app.page,
+      pid: beforeFourth,
+      port: app.port,
+    });
+    app.page = restarted.page;
+    const restartedShell = await waitForShell(app.page);
+    pid = runningArletPid();
+    check(
+      "a fourth renderer crash in a minute restarts Arlet",
+      reloads === 3 &&
+        restarted.exited &&
+        restartedShell &&
+        pid !== undefined &&
+        pid !== beforeFourth,
+      { reloads, exited: restarted.exited, restartedShell, beforeFourth, pid },
+    );
+  } finally {
+    await app.stop();
+  }
+
+  // Two sign-in launches: a restart drops `--autostart`, so the reset has to
+  // start from a process that still has it.
+  const signIn = async () => {
+    writeSettings({ trayIcon: true });
+    const launched = await launchIsolatedApp({
+      profileRoot,
+      tokenFixture,
+      args: ["--autostart"],
+    });
+    await waitForShell(launched.page);
+    await sleep(500);
+    return launched;
+  };
+
+  app = await signIn();
+  try {
+    const hiddenAtSignIn = visibleArletWindows(app.pid) === 0;
+    const killed = killWebViewBrowser(profileRoot);
+    const recovered = await reconnectAfterRestart({
+      page: app.page,
+      pid: app.pid,
+      port: app.port,
+    });
+    app.page = recovered.page;
+    const recoveredShell = await waitForShell(app.page);
+    await sleep(500);
+    const recoveredPid = runningArletPid();
+    check(
+      "a WebView2 crash restart keeps a window in the tray hidden",
+      hiddenAtSignIn &&
+        killed > 0 &&
+        recovered.exited &&
+        recoveredShell &&
+        recoveredPid !== undefined &&
+        visibleArletWindows(recoveredPid) === 0,
+      {
+        hiddenAtSignIn,
+        killed,
+        exited: recovered.exited,
+        recoveredShell,
+        recoveredPid,
+      },
+    );
+  } finally {
+    await app.stop();
+  }
+
+  app = await signIn();
+  try {
+    const hiddenAtSignIn = visibleArletWindows(app.pid) === 0;
+    void settle(app.page, "reset_settings").catch(() => undefined);
+    const reset = await reconnectAfterRestart({
+      page: app.page,
+      pid: app.pid,
+      port: app.port,
+    });
+    app.page = reset.page;
+    const resetShell = await waitForShell(app.page);
+    await sleep(500);
+    const resetPid = runningArletPid();
+    check(
+      "a settings reset after a sign-in launch restarts with the window shown",
+      hiddenAtSignIn &&
+        reset.exited &&
+        resetShell &&
+        resetPid !== undefined &&
+        visibleArletWindows(resetPid) === 1,
+      { hiddenAtSignIn, exited: reset.exited, resetShell, resetPid },
+    );
+  } finally {
+    await app.stop();
+  }
+}
+
 async function run() {
   processVerificationFailed = false;
   const realToken = process.argv.includes("--real-token");
@@ -2346,10 +2765,19 @@ async function run() {
   const checks = [];
   let selectedScenarios = [];
   const completedScenarios = [];
+  // Requests no fixture route answered, with where each was first seen.
+  const unhandledRequests = new Map();
+  const noteUnhandled = (requests, where) => {
+    for (const request of requests ?? []) {
+      if (!unhandledRequests.has(request)) {
+        unhandledRequests.set(request, where);
+      }
+    }
+  };
   let fullSuite = false;
   let scenarioSelectionError = null;
-  const check = (name, passed, detail) => {
-    checks.push({ name, passed: Boolean(passed), detail });
+  const check = (name, passed, detail, mark) => {
+    checks.push({ name, passed: Boolean(passed), detail, ...mark });
     console.log(`[e2e-app] ${passed ? "PASS" : "FAIL"} ${name}`);
     // test:all shows only an output tail, so the reason must be printed too.
     if (!passed && detail !== undefined) {
@@ -2511,9 +2939,9 @@ async function run() {
     // Not clicked: that would open the tester's browser. The URL is fixed in
     // Rust (commands::SUPPORT_URL) and the command takes no input.
     const support = await page.evaluate(
-      `return Boolean(document.querySelector(".sidebar-footer .sidebar-support")?.textContent.includes("Support Me"));`,
+      `return Boolean(document.querySelector(".sidebar-footer .sidebar-support")?.textContent.includes("Support me"));`,
     );
-    check("sidebar shows the Support Me link", support);
+    check("sidebar shows the Support me link", support);
 
     // Failure modes: the saved geometry is ignored, or applied after the
     // window is shown (visible jump). The window starts hidden, so reading
@@ -2813,12 +3241,12 @@ async function run() {
       },
     );
 
-    // Debug Mode: off by default, so startup wrote no log file. Turning it
+    // Debug mode: off by default, so startup wrote no log file. Turning it
     // on in Settings saves it and starts the log at once; the rest of the
     // run relies on the log.
     const logOffBytes = readTestLog().length;
     check(
-      "with Debug Mode off nothing is written to arlet.log",
+      "with Debug mode off nothing is written to arlet.log",
       logOffBytes === 0,
       { logOffBytes },
     );
@@ -2829,7 +3257,7 @@ async function run() {
       let input;
       while (!input && Date.now() < deadline) {
         input = [...document.querySelectorAll("label.settings-toggle-field")]
-          .find((label) => label.textContent.includes("Debug Mode"))
+          .find((label) => label.textContent.includes("Debug mode"))
           ?.querySelector('input[type="checkbox"]');
         if (!input) await new Promise((resolve) => setTimeout(resolve, 100));
       }
@@ -2852,7 +3280,7 @@ async function run() {
       await sleep(200);
     }
     check(
-      "turning Debug Mode on saves it and starts arlet.log without a restart",
+      "turning Debug mode on saves it and starts arlet.log without a restart",
       debugAdvancedOpen &&
         debugToggled &&
         savedDebugMode &&
@@ -2864,7 +3292,7 @@ async function run() {
     const clickDebugToggle = () =>
       page.evaluate(`
         const input = [...document.querySelectorAll("label.settings-toggle-field")]
-          .find((label) => label.textContent.includes("Debug Mode"))
+          .find((label) => label.textContent.includes("Debug mode"))
           ?.querySelector('input[type="checkbox"]');
         input?.click();
         return input?.checked ?? null;`);
@@ -2893,7 +3321,7 @@ async function run() {
     await clickDebugToggle();
     const savedOnAgain = await waitForSavedDebugMode(true);
     check(
-      "turning Debug Mode off stops writing arlet.log at once",
+      "turning Debug mode off stops writing arlet.log at once",
       savedOff && savedOnAgain && !offLog.includes("e2e-debug-off-marker"),
       {
         savedOff,
@@ -3251,7 +3679,7 @@ async function run() {
       30_000,
     );
     check("renderer crash reloads the window", recovered);
-    // The crash is recorded whatever Debug Mode says: nothing else would.
+    // The crash is recorded whatever Debug mode says: nothing else would.
     const crashLogged = await (async () => {
       const deadline = Date.now() + 5000;
       while (Date.now() < deadline) {
@@ -3306,6 +3734,35 @@ async function run() {
       page,
       `document.querySelector("[role=alertdialog]")`,
       5_000,
+    );
+    // Failure modes: a reset clears a setting the dialog leaves out; the Clean
+    // filter going off is not said; what is kept is not said; the list is not
+    // part of the dialog's description.
+    const resetCopy = await page.evaluate(`
+      const dialog = document.querySelector("[role=alertdialog]");
+      const details = document.getElementById(dialog?.getAttribute("aria-describedby"));
+      return details?.textContent.replace(/\\s+/g, " ") ?? "";`);
+    const resetMissing = [
+      "theme",
+      "window material",
+      "volume",
+      "audio quality",
+      "autoplay",
+      "resume",
+      "explicit content",
+      "clean is turned off",
+      "tray icon",
+      "launch at startup",
+      "single-key shortcuts",
+      "debug mode",
+      "update settings",
+      "window size and position",
+      "account, library and pins are kept",
+    ].filter((item) => !resetCopy.toLowerCase().includes(item));
+    check(
+      "the reset dialog names everything a reset clears and what it keeps",
+      resetMissing.length === 0,
+      { resetMissing, resetCopy },
     );
     // Ctrl+Shift+M must not enter mini player: that unmounts Settings and the
     // alertdialog would vanish behind the confirmation.
@@ -3452,25 +3909,51 @@ async function run() {
       Buffer.from(resetShot.data, "base64"),
     );
 
-    // Reset turned Debug Mode off with the other defaults. The scenarios
+    // Reset turned Debug mode off with the other defaults. The scenarios
     // below read arlet.log, so turn it back on the way a user would.
     await page.evaluate('location.hash = "#/settings"; return true;');
     const resetDebugAdvancedOpen = await openAdvancedSettings(page);
     await waitFor(
       page,
-      `[...document.querySelectorAll("label.settings-toggle-field")].some((label) => label.textContent.includes("Debug Mode"))`,
+      `[...document.querySelectorAll("label.settings-toggle-field")].some((label) => label.textContent.includes("Debug mode"))`,
       10_000,
     );
     const debugOffAfterReset = await page.evaluate(`
       return [...document.querySelectorAll("label.settings-toggle-field")]
-        .find((label) => label.textContent.includes("Debug Mode"))
+        .find((label) => label.textContent.includes("Debug mode"))
         ?.querySelector('input[type="checkbox"]')?.checked === false;`);
     await clickDebugToggle();
     const debugOnAfterReset = await waitForSavedDebugMode(true);
     check(
-      "reset turns Debug Mode off, and it can be turned on again",
+      "reset turns Debug mode off, and it can be turned on again",
       resetDebugAdvancedOpen && debugOffAfterReset && debugOnAfterReset,
       { resetDebugAdvancedOpen, debugOffAfterReset, debugOnAfterReset },
+    );
+    // Reset also turned the startup update check back on. Off again, the way a
+    // user would, so later launches do not contact the live feed. The box is
+    // disabled while the check that just started is still running.
+    const updateToggle = `[...document.querySelectorAll("label.settings-toggle-field")].find((label) => label.textContent.includes("Check for updates on startup"))?.querySelector('input[type="checkbox"]')`;
+    await waitFor(page, `${updateToggle}?.disabled === false`, 45_000);
+    await page.evaluate(`
+      const input = ${updateToggle};
+      if (input?.checked) input.click();
+      return true;`);
+    const updateChecksOff = await waitUntil(() => {
+      try {
+        return (
+          JSON.parse(fs.readFileSync(settingsFile, "utf8")).autoCheckUpdates ===
+          false
+        );
+      } catch {
+        return false;
+      }
+    }, 8000);
+    check(
+      "startup update checks are off for the rest of the run",
+      updateChecksOff,
+      {
+        updateChecksOff,
+      },
     );
     await page.evaluate('location.hash = "#/home"; return true;');
 
@@ -3534,9 +4017,7 @@ async function run() {
           // off) must not hand the next scenario the real MusicKit.
           await blockFixtureUrls(page);
           // A menu left open by the previous scenario would intercept clicks.
-          await page.evaluate(
-            'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;',
-          );
+          await closeOverlays(page);
           // The isolated app's own process, so native window helpers never
           // touch another Arlet window open on this desktop.
           let scenarioPid = runningArletPid();
@@ -3604,6 +4085,7 @@ async function run() {
           const trace = await page.evaluate(
             "return window.__ARLET_E2E_MUSIC__.snapshot();",
           );
+          noteUnhandled(trace.unhandledRequests, name);
           // A scenario that wrote its own group trace keeps that file; the
           // fixture snapshot goes to a separate name instead of overwriting it.
           const traceName = fs.existsSync(
@@ -3643,35 +4125,9 @@ async function run() {
       10_000,
     );
     const aliveAfterClose = processAlive(appPid);
-    // The first instance owns the debug port; the handoff relaunch must not
-    // ask for it again.
-    const relaunchWebView2Args = buildWebView2Args(...BACKGROUND_SWITCHES);
-    const relaunch = spawn(EXE, [], {
-      env: appLaunchEnv({
-        profileRoot: profile.root,
-        tokenFixture: hostedTokenFixture,
-        webview2Args: relaunchWebView2Args,
-      }),
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    if (relaunch.pid) ownedAppPids.add(relaunch.pid);
-    relaunch.once("exit", () => {
-      if (relaunch.pid) ownedAppPids.delete(relaunch.pid);
-    });
-    relaunch.once("error", () => {
-      if (relaunch.pid) ownedAppPids.delete(relaunch.pid);
-    });
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(false), 20_000);
-      relaunch.once("exit", () => {
-        clearTimeout(timer);
-        resolve(true);
-      });
-      relaunch.once("error", (error) => {
-        clearTimeout(timer);
-        reject(error);
-      });
+    await launchSecondInstance({
+      profileRoot: profile.root,
+      tokenFixture: hostedTokenFixture,
     });
     const trayDeadline = Date.now() + 15_000;
     let shownAgain = false;
@@ -3731,12 +4187,63 @@ async function run() {
       10_000,
     );
     await sleep(2500);
+    // The last use of the fixture, so its list is complete here. A wrong URL
+    // would otherwise answer an empty page and pass as an empty result.
+    noteUnhandled(
+      await page.evaluate(
+        "return window.__ARLET_E2E_MUSIC__.snapshot().unhandledRequests;",
+      ),
+      "after the scenarios",
+    );
+    check(
+      "the fixture serves every request the run makes",
+      unhandledRequests.size === 0,
+      {
+        unhandled: [...unhandledRequests].map(([request, firstSeen]) => ({
+          request,
+          firstSeen,
+        })),
+      },
+    );
+    const sessionFile = path.join(dataDirs().data, "playback-session.json");
+    const savedPosition = () => {
+      try {
+        return Number(
+          JSON.parse(fs.readFileSync(sessionFile, "utf8")).positionSeconds,
+        );
+      } catch {
+        return null;
+      }
+    };
+    // Windows shutdown or sign-out. Failure modes: the position inside the
+    // save throttle is lost; an unanswered page holds the shutdown up.
+    await page.evaluate(`
+      window.__ARLET_E2E_MUSIC__.emitPlaybackTime(100);
+      window.__ARLET_E2E_MUSIC__.emitPlaybackTime(141);
+      return true;`);
+    await sleep(300);
+    const sessionAnswer = queryEndSession(appPid);
+    const positionAtShutdown = savedPosition();
+    check(
+      "a Windows shutdown question saves the latest queue position",
+      sessionAnswer.answered &&
+        Math.abs(positionAtShutdown - 141) < 1 &&
+        processAlive(appPid),
+      { ...sessionAnswer, positionAtShutdown },
+    );
+    await page.evaluate(HOLD_QUIT_READY);
+    const unanswered = queryEndSession(appPid);
+    await page.evaluate(RELEASE_QUIT_READY);
+    check(
+      "a page that does not answer never holds up a Windows shutdown",
+      unanswered.answered && unanswered.elapsedMs < 4000,
+      unanswered,
+    );
     await page.evaluate(`
       window.__ARLET_E2E_MUSIC__.emitPlaybackTime(100);
       window.__ARLET_E2E_MUSIC__.emitPlaybackTime(123);
       return true;`);
     await sleep(300);
-    const sessionFile = path.join(dataDirs().data, "playback-session.json");
 
     // Resize, then close normally: the new geometry is saved for next launch.
     const resized = await settle(page, "plugin:window|set_size", {
@@ -3745,13 +4252,22 @@ async function run() {
     });
     await sleep(800);
     const beforeClose = nativeWindowGeometry();
+    // Closing from full screen must still save the normal size. Failure mode:
+    // the monitor rectangle is saved and the next launch fills the screen.
+    const f11 = { key: "F11", code: "F11", windowsVirtualKeyCode: 122 };
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", ...f11 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...f11 });
+    await sleep(1500);
+    const fullScreen =
+      (await settle(page, "plugin:window|is_fullscreen", { label: "main" }))
+        .value === true;
     void settle(page, "plugin:window|close", { label: "main" }).catch(
       () => undefined,
     );
     page.close();
     page = undefined;
     const closeDeadline = Date.now() + 15_000;
-    while (Date.now() < closeDeadline && !fs.existsSync(windowStateFile)) {
+    while (Date.now() < closeDeadline && processAlive(appPid)) {
       await sleep(250);
     }
     let savedAfterClose = null;
@@ -3761,8 +4277,9 @@ async function run() {
       // Left null so the check fails with the detail below.
     }
     check(
-      "closing the window saves its size and position",
+      "closing the window in full screen saves its normal size and position",
       resized.ok &&
+        fullScreen &&
         Boolean(savedAfterClose) &&
         savedAfterClose.width === beforeClose.width &&
         savedAfterClose.height === beforeClose.height &&
@@ -3770,7 +4287,7 @@ async function run() {
         beforeClose.height === 740 &&
         savedAfterClose.x === beforeClose.x &&
         savedAfterClose.y === beforeClose.y,
-      { resized: resized.ok, beforeClose, savedAfterClose },
+      { resized: resized.ok, fullScreen, beforeClose, savedAfterClose },
     );
     const exitDeadline = Date.now() + 15_000;
     while (Date.now() < exitDeadline && processAlive(appPid)) {
@@ -3841,6 +4358,11 @@ async function run() {
       tokenFixture: hostedTokenFixture,
       profileRoot: profile.root,
       artifactDir,
+    });
+    await runRelaunchChecks({
+      check,
+      tokenFixture: hostedTokenFixture,
+      profileRoot: profile.root,
     });
   } catch (error) {
     const native = profile

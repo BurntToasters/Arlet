@@ -13,6 +13,10 @@
 .search-form input {
   font-size: 14px;
 }
+/* This form has its own clear button. */
+.search-form input::-webkit-search-cancel-button {
+  display: none;
+}
 .search-source-tabs {
   display: flex;
   gap: 4px;
@@ -29,7 +33,7 @@
   border-radius: 5px;
   background: transparent;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .search-source-tabs button:hover {
   background: var(--surface-active);
@@ -56,6 +60,8 @@
   letter-spacing: -0.02em;
 }
 .clear-search {
+  min-width: 24px;
+  min-height: 24px;
   padding: 0 4px;
   background: transparent;
   color: var(--text-faint);
@@ -69,7 +75,7 @@
   min-height: 30px;
   padding: 0 12px;
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 .search-submit:hover {
   background: color-mix(in srgb, var(--accent) 20%, transparent);
@@ -103,7 +109,7 @@
 .search-suggestions-heading {
   margin: 4px 8px 6px;
   color: var(--text-faint);
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -157,11 +163,15 @@
 }
 .search-suggestion-copy small {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .search-suggestion-remove {
   display: inline-flex;
   flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   padding: 4px;
   border-radius: 4px;
   background: transparent;
@@ -172,17 +182,24 @@
 }
 .search-suggestions-footer {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   margin-top: 4px;
   padding: 4px 4px 0;
   border-top: 1px solid var(--border);
+}
+.search-suggestions-hint {
+  padding: 0 8px;
+  color: var(--text-muted);
+  font-size: 12px;
 }
 .search-suggestions-clear {
   min-height: 28px;
   padding: 0 8px;
   background: transparent;
-  color: var(--accent-strong);
-  font-size: 11px;
+  color: var(--accent-text);
+  font-size: 12px;
 }
 
 /* "See all" on a result group, and the expanded list it opens. */
@@ -190,7 +207,7 @@
   min-height: 28px;
   padding: 0 10px;
   background: transparent;
-  color: var(--accent-strong);
+  color: var(--accent-text);
   font-size: 12px;
 }
 .search-see-all:hover {
@@ -214,7 +231,7 @@
 .search-see-all-end {
   margin: 14px 0 0;
   color: var(--text-faint);
-  font-size: 11px;
+  font-size: 12px;
   text-align: center;
 }
 
@@ -299,10 +316,10 @@ button.search-tile:focus-visible {
 }
 .search-tile-copy small {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .search-tile-kind {
-  color: var(--accent-strong) !important;
+  color: var(--accent-text) !important;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -331,7 +348,7 @@ button.search-tile:focus-visible {
   padding: 0 13px 0 17px;
   border-bottom: 1px solid var(--border);
   color: var(--text-faint);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .search-results-list,
@@ -386,7 +403,7 @@ button.search-row {
 .search-row-number {
   color: var(--text-faint);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   text-align: center;
 }
 .search-row-copy,
@@ -439,11 +456,11 @@ button.search-row {
 }
 .search-row-copy span {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .search-row-duration {
   color: var(--text-faint);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -503,7 +520,7 @@ button.search-row {
 .queue-row-more:hover:not(:disabled),
 .queue-row-more:focus-visible:not(:disabled) {
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .song-row-action:disabled,
@@ -525,7 +542,7 @@ button.search-row {
   border: 1px solid var(--text-faint);
   border-radius: 3px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1;
 }
@@ -534,7 +551,7 @@ button.search-row {
 .song-row-favorite {
   margin-left: 5px;
   vertical-align: -1px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Now playing: shared by every SongRow list (search, library, detail). */
@@ -544,12 +561,16 @@ button.search-row {
   cursor: default;
 }
 
+.song-row-shell > button:focus-visible {
+  outline-offset: -2px;
+}
+
 .song-row-shell.is-current {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
 .song-row-shell.is-current strong {
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .now-playing-bars {
@@ -557,7 +578,7 @@ button.search-row {
   align-items: flex-end;
   gap: 2px;
   height: 12px;
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .now-playing-bars span {

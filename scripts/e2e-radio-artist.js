@@ -1,6 +1,6 @@
 /* Failure modes live in docs/TESTING.md ("Radio and artist pages"). */
 
-import { fixtureCall, waitFor } from "./e2e-helpers.js";
+import { fixtureCall, waitFor, leaveNoParkedQueue } from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const SONG_STATION_URL =
@@ -19,13 +19,13 @@ const EXPECTED_SHORTCUTS = [
   ["Esc", "Close Now Playing"],
   ["F11", "Toggle full screen"],
   ["Ctrl+K", "Search Apple Music"],
-  ["Ctrl+R", "Refresh current data"],
+  ["Ctrl+R", "Refresh this page"],
   ["Alt+←", "Back"],
   ["Alt+→", "Forward"],
   ["Ctrl+/", "Show keyboard shortcuts"],
   ["Ctrl+Shift+M", "Mini player"],
   ["Ctrl+Click / Shift+Click", "Select songs"],
-  ["Ctrl+A", "Select all songs in list"],
+  ["Ctrl+A", "Select all loaded songs in list"],
   ["Esc", "Clear selection"],
 ];
 
@@ -85,10 +85,110 @@ const topSongTitles = (page) =>
       .map((node) => node.textContent.trim());
   `);
 
+const SHUFFLE_BUTTON = `document.querySelector('button[aria-label="Toggle shuffle"]')`;
+const LONG_IDS = [1, 2, 3, 4, 5, 6].map((number) => `long-${number}`);
+
+const shufflePressed = (page) =>
+  page.evaluate(
+    `return ${SHUFFLE_BUTTON}?.getAttribute("aria-pressed") ?? null;`,
+  );
+
+async function setShuffle(page, on) {
+  await waitFor(page, `${SHUFFLE_BUTTON} && !${SHUFFLE_BUTTON}.disabled`);
+  await page.evaluate(`
+    const button = ${SHUFFLE_BUTTON};
+    if (button && (button.getAttribute("aria-pressed") === "true") !== ${on}) button.click();
+    return true;
+  `);
+  return waitFor(
+    page,
+    `${SHUFFLE_BUTTON}?.getAttribute("aria-pressed") === "${on}"`,
+  );
+}
+
+/** Plays a song, sets Shuffle, starts a station, and opens the six-song album. */
+async function stationThenAlbum(page, shuffle) {
+  await fixtureCall(page, "reset");
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await openMenuAndClick(page, "song-e", "play-now");
+  await waitFor(
+    page,
+    `${FIXTURE}.snapshot().transitions.some((item) => item.type === "play")`,
+  );
+  const set = await setShuffle(page, shuffle);
+  await openMenuAndClick(page, "nav-multi", "start-station");
+  const station = await waitFor(page, `${FIXTURE}.snapshot().queue.isStation`);
+  await page.evaluate(`location.hash = "#/album/album-long"; return true;`);
+  const rows = await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Long Album" && document.querySelectorAll(".library-track-row").length === 6`,
+  );
+  await page.evaluate(`
+    for (const button of document.querySelectorAll('.action-toast button[aria-label="Dismiss"]')) {
+      button.click();
+    }
+    return true;
+  `);
+  return set && station && rows;
+}
+
+const albumPlaying = (page) =>
+  waitFor(
+    page,
+    `!${FIXTURE}.snapshot().queue.isStation && String(${FIXTURE}.snapshot().queue.activeId).startsWith("long-") && ${FIXTURE}.snapshot().transitions.at(-1)?.type === "play"`,
+  );
+
+/**
+ * Failure modes: Shuffle on an album during a station reports that shuffle is
+ * unavailable and the station plays on; an album played in order after a
+ * station, with Shuffle on before it, plays shuffled with Shuffle shown off.
+ */
+async function checkShuffleAcrossStations(page, check) {
+  let ready = await stationThenAlbum(page, false);
+  await clickHeroButton(page, "Shuffle");
+  let playing = await albumPlaying(page);
+  let snap = await snapshot(page);
+  let ids = snap.queue.items.map((item) => item.id);
+  const toasts = await page.evaluate(
+    `return [...document.querySelectorAll('.action-toast-message')].map((node) => node.textContent);`,
+  );
+  check(
+    "album Shuffle during a station starts the album shuffled, with Shuffle on",
+    ready &&
+      playing &&
+      snap.modes.shuffle === true &&
+      (await shufflePressed(page)) === "true" &&
+      JSON.stringify([...ids].sort()) === JSON.stringify(LONG_IDS) &&
+      !toasts.some((text) => text.includes("Shuffle")),
+    { ready, playing, ids, modes: snap.modes, toasts },
+  );
+
+  ready = await stationThenAlbum(page, true);
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[3]?.click(); return true;`,
+  );
+  playing = await albumPlaying(page);
+  snap = await snapshot(page);
+  ids = snap.queue.items.map((item) => item.id);
+  const pressed = await shufflePressed(page);
+  check(
+    "Shuffle stays on across a station: the next album shows it and shuffles every song",
+    ready &&
+      playing &&
+      snap.modes.shuffle === true &&
+      pressed === "true" &&
+      snap.queue.activeId === "long-4" &&
+      JSON.stringify([...ids].sort()) === JSON.stringify(LONG_IDS),
+    { ready, playing, ids, active: snap.queue.activeId, pressed },
+  );
+  await setShuffle(page, false);
+  await fixtureCall(page, "reset");
+}
+
 /** Run radio, whole-item queueing, artist page, and shortcut-list checks. */
 export async function runRadioArtist({ page, check }) {
+  await leaveNoParkedQueue(page);
   // Song station: the station URL is queued once, then played.
-  await fixtureCall(page, "reset");
   await fixtureCall(page, "setCurrentTrack", ["song-a"]);
   const clicked = await openMenuAndClick(page, "nav-multi", "start-station");
   await waitFor(
@@ -102,7 +202,7 @@ export async function runRadioArtist({ page, check }) {
   let transitions = await transitionsOf(page);
   let queued = queuesOf(transitions).at(-1);
   check(
-    "Start Station on a song queues its station URL and plays",
+    "Start station on a song queues its station URL and plays",
     clicked &&
       queued?.options?.url === SONG_STATION_URL &&
       transitions.at(-1)?.type === "play",
@@ -127,7 +227,7 @@ export async function runRadioArtist({ page, check }) {
   );
   requests = (await snapshot(page)).requests;
   check(
-    "repeat Start Station on the same song reuses the cached lookup",
+    "repeat Start station on the same song reuses the cached lookup",
     requests.filter(
       (item) =>
         item.path === "/v1/catalog/us/songs/nav-multi" &&
@@ -136,14 +236,30 @@ export async function runRadioArtist({ page, check }) {
     { count: requests.length },
   );
 
-  // A library song without a catalog ID reports and queues nothing.
+  // A library song without a catalog ID has no station to offer. Failure
+  // modes: the menu still has Start station; the menu never opened, so its
+  // absence proves nothing; opening it queues or looks a station up.
   await fixtureCall(page, "reset");
   await fixtureCall(page, "setCurrentTrack", ["song-a"]);
   const sinceMenuClick = (await snapshot(page)).requests.length;
-  await openMenuAndClick(page, "i.library-only", "start-station");
-  const toasted = await waitFor(
+  await fixtureCall(page, "selectContext", ["i.library-only"]);
+  const menuOpen = await waitFor(
     page,
-    `[...document.querySelectorAll('.action-toast-message')].some((node) => node.textContent.includes("No station is available for this song"))`,
+    `document.querySelector('.context-menu [data-menu-item="play-now"]')`,
+  );
+  const items = await page.evaluate(`
+    return [...document.querySelectorAll('.context-menu [data-menu-item]')]
+      .map((node) => node.getAttribute("data-menu-item"));
+  `);
+  await page.evaluate(`
+    document.querySelector('.context-menu')?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    return true;
+  `);
+  const menuClosed = await waitFor(
+    page,
+    `!document.querySelector('.context-menu')`,
   );
   transitions = await transitionsOf(page);
   requests = (await snapshot(page)).requests;
@@ -159,12 +275,16 @@ export async function runRadioArtist({ page, check }) {
     (item.path.includes("/v1/catalog/") ||
       String(item.query?.include ?? "").includes("station"));
   check(
-    "library song without a catalog ID reports no station and never queues",
-    toasted &&
+    "a library song without a catalog ID is not offered Start station and queues nothing",
+    menuOpen &&
+      !items.includes("start-station") &&
+      menuClosed &&
       queuesOf(transitions).length === 0 &&
       !requests.some(stationOrCatalogLookup),
     {
-      toasted,
+      menuOpen,
+      items,
+      menuClosed,
       transitions,
       requestsSinceMenuClick: requests.slice(sinceMenuClick).map((item) => ({
         path: item.path,
@@ -450,5 +570,6 @@ export async function runRadioArtist({ page, check }) {
     JSON.stringify(keys) === JSON.stringify(EXPECTED_SHORTCUTS),
     { keys },
   );
+  await checkShuffleAcrossStations(page, check);
   await page.evaluate(`location.hash = "#/home"; return true;`);
 }

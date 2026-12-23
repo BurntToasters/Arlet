@@ -1,5 +1,5 @@
 import { AlertCircle, LoaderCircle, Search as SearchIcon } from "lucide-preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { JSX, TargetedEvent } from "preact";
 import {
   useAppController,
@@ -9,7 +9,9 @@ import {
 import { SearchSuggestions } from "../components/SearchSuggestions.tsx";
 import { SearchTile } from "../components/SearchCards.tsx";
 import { EmptyState } from "./EmptyState.tsx";
+import { OfflineState, useOffline } from "./CatalogPage.tsx";
 import { reportActionError } from "../components/action-errors.ts";
+import { parseRoute } from "../routing/router.ts";
 import {
   SEARCH_GROUP_KINDS,
   type PagedSearchGroupKind,
@@ -18,6 +20,7 @@ import {
 import {
   addRecentSearch,
   clearRecentSearches,
+  getState,
   removeRecentSearch,
 } from "../state.ts";
 import {
@@ -31,7 +34,7 @@ import type { SearchGroupsContext } from "./search-view-groups.tsx";
 import {
   groupSection,
   overviewSection,
-  seeAllView,
+  SeeAllView,
 } from "./search-view-sections.tsx";
 import { SearchSourceTabs } from "./search-view-tabs.tsx";
 
@@ -42,17 +45,25 @@ export function SearchView(): JSX.Element {
   const state = useAppSlices("auth", "initialization", "navigation", "search");
   const controller = useAppController();
   const router = useAppRouter();
-  const routeQuery =
-    state.navigation.kind === "search" ? state.navigation.query : "";
+  const route =
+    state.navigation.kind === "search" ? state.navigation : undefined;
+  const routeQuery = route?.query ?? "";
+  const expanded = route?.all;
+  const unreachable = useOffline();
   const [term, setTerm] = useState(routeQuery);
   const [popupOpen, setPopupOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
-  const [expanded, setExpanded] = useState<PagedSearchGroupKind | undefined>();
   const debounceTimer = useRef<number | undefined>(undefined);
   const suggestTimer = useRef<number | undefined>(undefined);
   // The term the last search ran for, so picking a suggestion does not
   // schedule the same search again after the debounce.
   const lastSearched = useRef("");
+  // The route query this view wrote or last showed. Any other one came from
+  // Back, Forward or a link, and replaces the typed text.
+  const ownQuery = useRef(routeQuery);
+  const routeSeen = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const source = state.search.activeSource;
   const groups =
@@ -86,14 +97,41 @@ export function SearchView(): JSX.Element {
     setTerm(trimmed);
     setPopupOpen(false);
     setActiveIndex(-1);
-    setExpanded(undefined);
     if (trimmed) addRecentSearch(trimmed);
-    router.navigate({ kind: "search", query: trimmed });
     if (debounceTimer.current !== undefined) {
       window.clearTimeout(debounceTimer.current);
     }
-    void controller.search(trimmed);
+    // The debounce may have run this search already.
+    const held = getState().search;
+    const repeat =
+      trimmed !== "" &&
+      held.query === trimmed &&
+      held.status !== "error" &&
+      held.catalog.status !== "error" &&
+      held.library.status !== "error";
+    ownQuery.current = trimmed;
+    // An empty Search entry is replaced, as typing replaces it.
+    router.navigate(
+      { kind: "search", query: trimmed },
+      !routeQuery || !trimmed,
+    );
+    if (!repeat) void controller.search(trimmed);
   };
+
+  const showInRoute = useCallback(
+    (value: string): void => {
+      // A late timer must not overwrite the address of another page.
+      if (
+        ownQuery.current === value ||
+        parseRoute(window.location.hash).kind !== "search"
+      ) {
+        return;
+      }
+      ownQuery.current = value;
+      router.navigate({ kind: "search", query: value }, true);
+    },
+    [router],
+  );
 
   const playItem = (item: SearchItem): (() => void) | undefined => {
     if (!canPlay) return undefined;
@@ -229,28 +267,47 @@ export function SearchView(): JSX.Element {
   const popupVisible = popupOpen && popupOptions.length > 0;
   const activeOption = popupVisible ? popupOptions[activeIndex] : undefined;
 
+  // Declared before the debounce, which must see what this searched.
   useEffect(() => {
-    setTerm(routeQuery);
-    setExpanded(undefined);
-  }, [routeQuery]);
+    const external = routeQuery !== ownQuery.current;
+    if (routeSeen.current && !external) return;
+    routeSeen.current = true;
+    if (external) {
+      // A pending search of the old text would overwrite this entry.
+      window.clearTimeout(debounceTimer.current);
+      ownQuery.current = routeQuery;
+      setTerm(routeQuery);
+      setPopupOpen(false);
+      setActiveIndex(-1);
+    }
+    if (!routeQuery) return;
+    lastSearched.current = routeQuery;
+    // Results the store still holds are shown without asking again.
+    const held = getState().search;
+    if (held.query !== routeQuery || held.status === "error") {
+      void controller.search(routeQuery);
+    }
+  }, [routeQuery, controller]);
 
   useEffect(() => {
     const value = term.trim();
     if (!value) {
       lastSearched.current = "";
+      showInRoute("");
       return undefined;
     }
     if (value === lastSearched.current) return undefined;
     debounceTimer.current = window.setTimeout(() => {
       lastSearched.current = value;
       void controller.search(value);
+      showInRoute(value);
     }, SEARCH_DELAY_MS);
     return () => {
       if (debounceTimer.current !== undefined) {
         window.clearTimeout(debounceTimer.current);
       }
     };
-  }, [term, controller]);
+  }, [term, controller, showInRoute]);
 
   useEffect(() => {
     if (
@@ -338,7 +395,10 @@ export function SearchView(): JSX.Element {
   };
 
   const openSeeAll = (kind: PagedSearchGroupKind): void => {
-    setExpanded(kind);
+    // The entry left behind must show the results this list comes from.
+    const { query } = state.search;
+    showInRoute(query);
+    router.navigate({ kind: "search", query, all: kind });
     if (groups.paging[kind]?.status === "idle") {
       void controller.loadMoreSearch(kind);
     }
@@ -346,6 +406,16 @@ export function SearchView(): JSX.Element {
 
   const top = source === "catalog" ? groups.top : undefined;
   const topDisplay = top ? displayFor(top) : undefined;
+  const authorized = state.auth.status === "authorized";
+  const offline = !authorized && unreachable;
+  const countLabel = `${total} ${total === 1 ? "result" : "results"}`;
+  // Cleared while loading, so an unchanged count is announced again.
+  const announcement =
+    authorized && state.search.status === "success" && state.search.query
+      ? total
+        ? countLabel
+        : "No results"
+      : "";
 
   return (
     <>
@@ -354,19 +424,54 @@ export function SearchView(): JSX.Element {
           <span className="eyebrow">
             {source === "library" ? "Your Library" : "Apple Music"}
           </span>
-          <h1 tabIndex={-1}>Search</h1>
+          <h1 ref={headingRef} tabIndex={-1}>
+            Search
+          </h1>
         </div>
-        {total ? <span className="search-count">{total} results</span> : null}
+        {total ? <span className="search-count">{countLabel}</span> : null}
       </div>
-      <form className="search-form" role="search" onSubmit={submit}>
+      <p className="sr-only" role="status" data-search-count-status>
+        {announcement}
+      </p>
+      {/* Named apart from the sidebar's search landmark. */}
+      <form
+        className="search-form"
+        role="search"
+        aria-label="Search page"
+        onSubmit={submit}
+        // The popup stays open while focus moves to its buttons.
+        onFocusOut={(event) => {
+          const next = event.relatedTarget;
+          if (next instanceof Node && event.currentTarget.contains(next))
+            return;
+          setPopupOpen(false);
+          setActiveIndex(-1);
+        }}
+        onKeyDown={(event) => {
+          // The field handles its own Escape.
+          if (event.key !== "Escape" || event.target === inputRef.current) {
+            return;
+          }
+          event.preventDefault();
+          inputRef.current?.focus();
+          setPopupOpen(false);
+        }}
+      >
         <SearchIcon aria-hidden="true" size={20} />
         <input
+          ref={inputRef}
           aria-label={`Search ${source === "library" ? "your library" : "Apple Music"}`}
           role="combobox"
           // Preact types a combobox input as needing `list`; no datalist is used.
           list={undefined}
           aria-autocomplete="list"
           aria-controls="search-suggestions-list"
+          // Says how to remove a recent search: its button is not in Tab order.
+          aria-describedby={
+            popupVisible && suggesting && !trimmedTerm
+              ? "search-suggestions-list-hint"
+              : undefined
+          }
           aria-expanded={popupVisible}
           aria-activedescendant={activeOption?.id}
           type="search"
@@ -374,10 +479,6 @@ export function SearchView(): JSX.Element {
           placeholder="Artists, albums, songs, and more"
           onInput={(event) => onTermInput(event.currentTarget.value)}
           onFocus={() => setPopupOpen(true)}
-          onBlur={() => {
-            setPopupOpen(false);
-            setActiveIndex(-1);
-          }}
           onKeyDown={onSearchKeyDown}
         />
         {term ? (
@@ -389,8 +490,9 @@ export function SearchView(): JSX.Element {
               lastSearched.current = "";
               setTerm("");
               setActiveIndex(-1);
-              router.navigate({ kind: "search", query: "" });
+              showInRoute("");
               void controller.search("");
+              inputRef.current?.focus();
             }}
           >
             ×
@@ -407,18 +509,25 @@ export function SearchView(): JSX.Element {
           activeIndex={activeIndex}
           stale={suggestionsStale}
           onSelect={(index) => popupOptions[index]?.run()}
-          onRemoveRecent={(recent) => removeRecentSearch(recent)}
+          onRemoveRecent={(recent) => {
+            removeRecentSearch(recent);
+            setActiveIndex(-1);
+            inputRef.current?.focus();
+          }}
           onClearRecent={
             suggesting && !trimmedTerm
               ? () => {
                   clearRecentSearches();
                   setActiveIndex(-1);
+                  inputRef.current?.focus();
                 }
               : undefined
           }
         />
       </form>
-      {state.auth.status !== "authorized" ? (
+      {offline ? (
+        <OfflineState headingLevel={2} />
+      ) : !authorized ? (
         <EmptyState
           icon={SearchIcon}
           title="Sign in to search Apple Music"
@@ -463,7 +572,11 @@ export function SearchView(): JSX.Element {
                   <button
                     className="secondary-button"
                     type="button"
-                    onClick={() => void controller.search(term)}
+                    onClick={() => {
+                      // The button goes away, so focus moves to the heading.
+                      headingRef.current?.focus({ preventScroll: true });
+                      void controller.search(term);
+                    }}
                   >
                     Try again
                   </button>
@@ -471,29 +584,45 @@ export function SearchView(): JSX.Element {
               />
             ) : state.search.status === "loading" ? (
               <div className="search-feedback" role="status">
-                <LoaderCircle className="spin" size={22} /> Searching Apple
-                Music…
+                <LoaderCircle className="spin" size={22} />{" "}
+                {source === "library"
+                  ? "Searching your library…"
+                  : "Searching Apple Music…"}
               </div>
             ) : total === 0 ? (
               <EmptyState
                 icon={SearchIcon}
-                title={term ? "No matches" : "Search Apple Music"}
+                // Only a search that ran can have no matches.
+                title={
+                  state.search.query
+                    ? "No matches"
+                    : source === "library"
+                      ? "Search your library"
+                      : "Search Apple Music"
+                }
                 description={
-                  term
+                  state.search.query
                     ? `We couldn't find anything for “${state.search.query}”. Try another search.`
                     : "Find a song, artist, album, or playlist."
                 }
                 compact
               />
             ) : expanded && source === "catalog" ? (
-              seeAllView(groupsContext, expanded, () => setExpanded(undefined))
+              <SeeAllView
+                key={expanded}
+                ctx={groupsContext}
+                kind={expanded}
+                onBack={() =>
+                  router.backTo({ kind: "search", query: routeQuery })
+                }
+              />
             ) : (
               <div className="search-groups">
                 {groupError ? (
                   <p className="library-stale-note" role="status">
-                    Some {source === "library" ? "library" : "Apple Music"}{" "}
-                    results could not be refreshed:{" "}
-                    {groups.error ?? "Try again in a moment."}
+                    Refresh failed. Some{" "}
+                    {source === "library" ? "library" : "Apple Music"} results
+                    show saved data. {groups.error ?? "Try again in a moment."}
                   </p>
                 ) : null}
                 {top && topDisplay ? (

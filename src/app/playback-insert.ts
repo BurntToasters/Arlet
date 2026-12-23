@@ -68,7 +68,7 @@ function keptInsertedSongs(
 
 /** Shown when a station is playing; MusicKit has no queue to insert into. */
 export const STATION_INSERT_MESSAGE =
-  "Play Next and Play Later aren't available while a station is playing.";
+  "Play next and Play later aren't available while a station is playing.";
 
 /**
  * Play Next and Play Later. Built on the shared playback context; an empty
@@ -76,10 +76,13 @@ export const STATION_INSERT_MESSAGE =
  */
 export function createQueueInsert(
   context: PlaybackContext,
-  deps: { playTracks: (tracks: readonly Track[]) => Promise<unknown> },
+  deps: {
+    playTracks: (tracks: readonly Track[]) => Promise<unknown>;
+    playLast: (tracks: readonly Track[]) => boolean;
+  },
 ) {
   const { requireMusic, log } = context;
-  const { playTracks } = deps;
+  const { playTracks, playLast } = deps;
 
   /**
    * Play Next / Play Later. The local snapshot is captured before crossing
@@ -99,7 +102,7 @@ export function createQueueInsert(
     const isCurrent =
       options.isCurrent ?? (() => context.session.playIntent === playIntent);
     const ids = trackIds(tracks);
-    if (ids.length === 0) throw new Error("At least one track is required.");
+    if (ids.length === 0) throw new Error("At least one song is required.");
     if (!isCurrent()) return [];
     // A station's MusicKit queue refuses inserts, so none is sent. Background
     // refills stop quietly; a user's request gets the toast.
@@ -160,6 +163,17 @@ export function createQueueInsert(
     // A restored queue has no MusicKit queue until Play, so only the saved
     // snapshot changes. Provider calls would otherwise hit an empty queue.
     const restoring = getState().playback.pendingRestore !== undefined;
+    // A user's Play Later goes after songs still waiting to be queued. Refills
+    // and shuffle pass `quiet`, and add to MusicKit's queue.
+    if (
+      method === "playLater" &&
+      !options.quiet &&
+      !restoring &&
+      typeof tracks[0] !== "string" &&
+      playLast(requestedTracks)
+    ) {
+      return requestedTracks;
+    }
     const instance = restoring
       ? undefined
       : (requireMusic() as unknown as Record<string, unknown>);
@@ -167,8 +181,8 @@ export function createQueueInsert(
     if (instance && typeof insert !== "function") {
       throw new Error(
         method === "playNext"
-          ? "Play Next is not available in this MusicKit runtime."
-          : "Play Later is not available in this MusicKit runtime.",
+          ? "Play next is not available right now."
+          : "Play later is not available right now.",
       );
     }
     const byId = typeof tracks[0] === "string";

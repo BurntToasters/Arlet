@@ -718,7 +718,13 @@ test("secrets never reach logs, errors, or child output", async () => {
 });
 
 test("children never inherit stdio and only the signer receives the signing key", async () => {
-  const fx = fixture();
+  const unrelated = {
+    GPG_PASSPHRASE: "secret",
+    AZURE_CLIENT_SECRET: "secret",
+    GH_TOKEN: "secret",
+    MUSICKIT_P8_PATH: "secret",
+  };
+  const fx = fixture({ env: unrelated });
   try {
     await publishMusicKitToken(fx.publishOptions);
     const runs = fx.world.events.filter((event) => event.type === "run");
@@ -728,6 +734,9 @@ test("children never inherit stdio and only the signer receives the signing key"
       assert.equal(run.opts.stdio.includes("inherit"), false, run.cmd);
       assert.equal(run.opts.env.ARLET_TOKEN_SPACES_SECRET, undefined, run.cmd);
       assert.equal(run.opts.env.MUSICKIT_DEVELOPER_TOKEN, undefined, run.cmd);
+      for (const name of Object.keys(unrelated)) {
+        assert.equal(run.opts.env[name], undefined, `${run.cmd} ${name}`);
+      }
     }
     const signer = runs.find((run) => run.args.includes("signer"));
     assert.equal(signer.cmd, process.execPath);

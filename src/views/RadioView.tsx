@@ -12,6 +12,7 @@ import { Artwork } from "../components/Artwork.tsx";
 import { CardActions, CardShell } from "../components/CardActions.tsx";
 import { SkeletonCardGrid, SkeletonStatus } from "../components/Skeleton.tsx";
 import { EmptyState } from "./EmptyState.tsx";
+import { OfflineState, useOffline } from "./CatalogPage.tsx";
 import type { Track } from "../domain/music.ts";
 import type { RadioSectionState } from "../state.ts";
 import { reportActionError } from "../components/action-errors.ts";
@@ -35,7 +36,8 @@ function StationCard({
       </p>
     );
   }
-  if (!section.items.length && section.status === "loading") return null;
+  const pending = section.status === "loading" || section.status === "idle";
+  if (!section.items.length && pending) return null;
   if (!section.items.length && omitWhenEmpty) return null;
   return (
     <section className="home-feed-section" aria-labelledby={headingId}>
@@ -49,7 +51,7 @@ function StationCard({
         ) : null}
       </div>
       {section.items.length ? (
-        <div className="home-discovery-grid">
+        <div className="home-discovery-grid" role="list">
           {section.items.map((station) => {
             const track: Track = {
               id: station.id,
@@ -58,7 +60,7 @@ function StationCard({
               artwork: station.artwork,
             };
             return (
-              <CardShell key={station.id}>
+              <CardShell key={station.id} listItem>
                 <button
                   className="home-discovery-card"
                   type="button"
@@ -75,7 +77,7 @@ function StationCard({
                     <strong>{station.name}</strong>
                     <small>
                       {station.description ??
-                        (station.isLive ? "Live radio" : "Personal station")}
+                        (station.isLive ? "Live radio" : "Station")}
                     </small>
                   </span>
                   <span className="home-discovery-source">
@@ -105,11 +107,13 @@ function StationCard({
 }
 
 export function RadioView(): JSX.Element {
-  const state = useAppSlices("auth", "radio");
+  const state = useAppSlices("auth", "radio", "initialization");
   const controller = useAppController();
   const radio = state.radio;
   const authorized = state.auth.status === "authorized";
   const loading = radio.status === "loading" || radio.status === "refreshing";
+  // "idle" is a load that has not started yet, not an empty result.
+  const waiting = loading || radio.status === "idle";
   const hasStations =
     radio.personal.items.length > 0 ||
     radio.live.items.length > 0 ||
@@ -122,6 +126,8 @@ export function RadioView(): JSX.Element {
   const pending = state.auth.pending;
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
+  const pageHeading = useRef<HTMLHeadingElement>(null);
+  const offline = useOffline();
   useEffect(() => {
     if (authorized && !pending && !loadingRef.current) {
       void Promise.resolve(controller.loadRadio()).catch(() => undefined);
@@ -129,8 +135,11 @@ export function RadioView(): JSX.Element {
   }, [authorized, pending, idle, controller]);
 
   if (!authorized) {
+    if (offline) return <OfflineState />;
+    const ready = state.initialization.status === "ready";
     return (
       <EmptyState
+        headingLevel={1}
         icon={RadioIcon}
         title="Sign in to listen to Radio"
         description="Connect your Apple Music account to play stations."
@@ -138,41 +147,29 @@ export function RadioView(): JSX.Element {
           <button
             className="primary-button"
             type="button"
+            disabled={!ready || pending}
             onClick={() => void controller.authorize().catch(reportActionError)}
           >
-            Sign in
+            {pending ? "Signing in…" : "Sign in"}
           </button>
         }
       />
     );
   }
-  if (
-    radio.status === "error" &&
-    !radio.personal.items.length &&
-    !radio.live.items.length &&
-    !radio.recent.items.length
-  ) {
-    return (
-      <EmptyState
-        icon={AlertCircle}
-        title="Radio could not be loaded"
-        description={radio.error ?? "Try again in a moment."}
-        action={
-          <button
-            className="secondary-button"
-            type="button"
-            onClick={() =>
-              void Promise.resolve(
-                controller.loadRadio({ refresh: true }),
-              ).catch(() => undefined)
-            }
-          >
-            Try again
-          </button>
-        }
-      />
+  const failed = radio.status === "error" && !hasStations;
+  const refresh = (): void => {
+    void Promise.resolve(controller.loadRadio({ refresh: true })).catch(
+      () => undefined,
     );
-  }
+  };
+  // A shelf with nothing to show says so itself; the note covers the others.
+  const staleErrors = [
+    ...new Set(
+      [radio.personal, radio.live, radio.recent].flatMap((section) =>
+        section.error && section.items.length ? [section.error] : [],
+      ),
+    ),
+  ].join("; ");
 
   const stations = [
     ...radio.personal.items,
@@ -201,33 +198,55 @@ export function RadioView(): JSX.Element {
       <div className="page-heading">
         <div>
           <span className="eyebrow">Stations</span>
-          <h1 tabIndex={-1}>Radio</h1>
+          <h1 ref={pageHeading} tabIndex={-1}>
+            Radio
+          </h1>
         </div>
         <button
           className="icon-button"
           type="button"
           aria-label="Refresh Radio"
-          disabled={loading}
-          onClick={() =>
-            void Promise.resolve(controller.loadRadio({ refresh: true })).catch(
-              () => undefined,
-            )
-          }
+          aria-disabled={loading || undefined}
+          onClick={() => {
+            if (!loading) refresh();
+          }}
         >
           <RefreshCw size={16} className={loading ? "spin" : ""} />
         </button>
       </div>
-      {radio.error ? (
+      {staleErrors ? (
         <p className="library-stale-note" role="status">
-          Some stations could not be refreshed: {radio.error}
+          Refresh failed.{" "}
+          {radio.status === "error"
+            ? "Showing saved stations."
+            : "Some stations show saved data."}{" "}
+          {staleErrors}
         </p>
       ) : null}
-      {loading && !hasStations ? (
+      {failed ? (
+        <EmptyState
+          icon={AlertCircle}
+          title="Radio could not be loaded"
+          description={radio.error ?? "Try again in a moment."}
+          action={
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={() => {
+                pageHeading.current?.focus();
+                refresh();
+              }}
+            >
+              Try again
+            </button>
+          }
+        />
+      ) : waiting && !hasStations ? (
         <SkeletonStatus label="Loading Radio…">
           <SkeletonCardGrid count={4} />
         </SkeletonStatus>
       ) : (
-        <>
+        <div className="radio-feed">
           {radio.genres.length ? (
             <section
               className="home-feed-section"
@@ -288,7 +307,7 @@ export function RadioView(): JSX.Element {
             onPlay={play}
             omitWhenEmpty
           />
-        </>
+        </div>
       )}
     </>
   );

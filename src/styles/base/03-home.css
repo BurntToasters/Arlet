@@ -30,7 +30,7 @@
   align-items: center;
   gap: 8px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -111,11 +111,37 @@
 .quiet-button {
   padding: 0 6px;
   background: transparent;
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .quiet-button:hover:not(:disabled) {
-  color: var(--accent);
+  color: color-mix(in srgb, var(--accent-text) 75%, var(--text));
+}
+
+/* Busy buttons stay focusable, so they take the disabled look this way. */
+.icon-button[aria-disabled="true"],
+.secondary-button[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
+.icon-button[aria-disabled="true"]:hover {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.secondary-button[aria-disabled="true"]:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+}
+
+@media (forced-colors: active) {
+  .icon-button[aria-disabled="true"],
+  .secondary-button[aria-disabled="true"] {
+    border-color: GrayText;
+    color: GrayText;
+    opacity: 1;
+  }
 }
 
 .welcome-art {
@@ -249,7 +275,7 @@
   align-items: center;
   justify-content: center;
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .home-discovery-copy {
@@ -273,7 +299,7 @@
 .home-discovery-copy small,
 .home-discovery-source {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .home-discovery-source {
@@ -332,7 +358,7 @@
 .home-section-stale {
   margin: 12px 0 0;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .home-feed-search {

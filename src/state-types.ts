@@ -64,6 +64,8 @@ export interface AppSettings {
   /** Write the app log to disk (`arlet.log`). Off by default. */
   debugMode: boolean;
   explicitContent: ExplicitContentPreference;
+  /** M (mute) and ? (shortcut list) work without a modifier key. */
+  singleKeyShortcuts: boolean;
   /** Reserved for forward-compatible settings owned by other versions. */
   [key: string]: unknown;
 }
@@ -334,8 +336,8 @@ export interface WindowEffectState {
 export interface UpdateState {
   status: UpdateStatus;
   channel: UpdateChannel;
-  /** The concrete feed selected by the channel preference and installed version. */
-  resolvedChannel: "stable" | "beta";
+  /** The feed the last check resolved; unset until then and after a channel change. */
+  resolvedChannel?: "stable" | "beta";
   target?: string;
   version?: string;
   progress?: number;
@@ -380,6 +382,8 @@ export interface RuntimeAppState extends AppState {
   initialization: InitializationState;
   /** Embedded MusicKit developer token expiry (epoch ms), when known. */
   developerTokenExpiresAt?: number;
+  /** Bumped when a refresh read a curator page again. */
+  curatorRevision?: number;
   navigation: Route;
   search: SearchState;
   settings: AppSettings;

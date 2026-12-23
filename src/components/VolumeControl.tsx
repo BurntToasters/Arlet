@@ -17,10 +17,9 @@ export function VolumeControl(): JSX.Element {
   return (
     <div className="volume-control">
       <button
-        className="volume-mute-button"
+        className={`volume-mute-button${muted ? " is-active" : ""}`}
         type="button"
         aria-label={muted ? "Unmute" : "Mute"}
-        aria-pressed={muted}
         onClick={() => controller.toggleMute()}
       >
         {muted || playback.volume === 0 ? (

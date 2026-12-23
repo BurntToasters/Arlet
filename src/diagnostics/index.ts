@@ -7,7 +7,6 @@ export {
 export {
   createTauriDiagnosticsAdapter,
   createTauriEnvironmentAdapter,
-  createMusicDiagnosticAdapter,
 } from "./native.ts";
 export {
   captureDiagnosticsEnvironment,

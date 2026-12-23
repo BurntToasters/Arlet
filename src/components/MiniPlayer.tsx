@@ -8,20 +8,24 @@ import {
   SkipForward,
 } from "lucide-preact";
 import type { JSX, TargetedMouseEvent } from "preact";
-import { useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   useAppController,
+  useAppSelector,
   usePlaybackPosition,
   useAppSlices,
 } from "../app/context.tsx";
 import { exitMiniPlayer } from "../app/mini-player.ts";
 import { setMiniPlayerOnTop } from "../platform/mini-player.ts";
-import { startWindowDrag } from "../platform/window.ts";
+import { beginWindowDragOnMove } from "../platform/window.ts";
 import {
   ARTWORK_BACKDROP_BUCKET,
   normalizeArtworkUrl,
 } from "../musickit/normalize.ts";
 import { Artwork } from "./Artwork.tsx";
+import { PlayerError } from "./PlayerBar.tsx";
+import { reopenPreviewNotice } from "./PreviewNotice.tsx";
+import { formatTime } from "./TransportControls.tsx";
 import { reportActionError } from "./action-errors.ts";
 
 /**
@@ -42,6 +46,7 @@ function MiniProgress(): JSX.Element {
       aria-valuemin={0}
       aria-valuemax={Math.max(0, Math.round(durationSeconds))}
       aria-valuenow={Math.round(positionSeconds)}
+      aria-valuetext={`${formatTime(positionSeconds)} of ${formatTime(durationSeconds)}`}
     >
       <span style={{ width: `${progress}%` }} />
     </div>
@@ -63,6 +68,23 @@ export function MiniPlayer(): JSX.Element {
     state.initialization.status === "ready" && Boolean(current);
   // Always on top is the default each time mini mode starts (native side).
   const [onTop, setOnTop] = useState(true);
+  // The update dialog waits for the normal shell, so only hint at it here.
+  const updateReady = useAppSelector(
+    (store) => store.updates.status === "ready",
+  );
+  const expandRef = useRef<HTMLButtonElement>(null);
+
+  // The control that opened the mini player is gone with the shell.
+  useLayoutEffect(() => {
+    expandRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  // The app menu is not mounted here, and WebView2's own offers Refresh.
+  useLayoutEffect(() => {
+    const cancel = (event: Event): void => event.preventDefault();
+    document.addEventListener("contextmenu", cancel);
+    return () => document.removeEventListener("contextmenu", cancel);
+  }, []);
   // A blurred copy of the cover radiates from the artwork on the left.
   const backdropUrl = current?.artwork?.url
     ? normalizeArtworkUrl(current.artwork.url, ARTWORK_BACKDROP_BUCKET)
@@ -88,7 +110,7 @@ export function MiniPlayer(): JSX.Element {
     const target = event.target;
     if (!(target instanceof Element)) return;
     if (target.closest("[data-no-drag], button, input")) return;
-    void startWindowDrag().catch(() => undefined);
+    beginWindowDragOnMove(event);
   };
 
   return (
@@ -116,7 +138,18 @@ export function MiniPlayer(): JSX.Element {
       <div className="mini-player-head">
         <div className="mini-player-copy" title={current?.title}>
           <strong>{current?.title ?? "Not playing"}</strong>
-          <span>{current?.artistName ?? ""}</span>
+          {playback.error ? (
+            <PlayerError
+              error={playback.error}
+              // The notice it reopens is only in the normal shell.
+              onSubscription={() => {
+                reopenPreviewNotice();
+                run(exitMiniPlayer);
+              }}
+            />
+          ) : (
+            <span>{current?.artistName ?? ""}</span>
+          )}
         </div>
         <button
           className={`mini-player-button${onTop ? " is-active" : ""}`}
@@ -131,23 +164,35 @@ export function MiniPlayer(): JSX.Element {
           <Pin aria-hidden="true" size={15} strokeWidth={1.9} />
         </button>
         <button
+          ref={expandRef}
           className="mini-player-button"
           type="button"
           data-mini-expand
           data-no-drag
           aria-label="Exit mini player"
-          title="Exit mini player"
+          aria-describedby={updateReady ? "mini-update-ready" : undefined}
+          title={
+            updateReady ? "Exit mini player (update ready)" : "Exit mini player"
+          }
           onClick={() => run(exitMiniPlayer)}
         >
           <Maximize2 aria-hidden="true" size={15} strokeWidth={1.9} />
+          {updateReady ? (
+            <span className="mini-player-update-dot" aria-hidden="true" />
+          ) : null}
         </button>
+        {updateReady ? (
+          <span className="sr-only" id="mini-update-ready">
+            Update ready to install
+          </span>
+        ) : null}
       </div>
       <div className="mini-player-controls">
         <button
           className="mini-player-button"
           type="button"
           data-no-drag
-          aria-label="Previous track"
+          aria-label="Previous song"
           disabled={!canControl}
           onClick={() => run(controller.previous)}
         >
@@ -178,7 +223,7 @@ export function MiniPlayer(): JSX.Element {
           className="mini-player-button"
           type="button"
           data-no-drag
-          aria-label="Next track"
+          aria-label="Next song"
           disabled={!canControl}
           onClick={() => run(controller.next)}
         >

@@ -20,6 +20,8 @@ import { CardActions, CardShell } from "../components/CardActions.tsx";
 import { SkeletonCardGrid, SkeletonStatus } from "../components/Skeleton.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { toResource, toTrack, type ResourceLike } from "./LibraryView.tsx";
+import { OfflineState } from "./CatalogPage.tsx";
+import { reloadAfterDownload } from "../app/controller-support.ts";
 import { AlbumCardGrid, shelfResources } from "./AlbumShelves.tsx";
 import { detailContext } from "./detail-context.ts";
 import { reportActionError } from "../components/action-errors.ts";
@@ -103,9 +105,7 @@ function readHome(state: Pick<RuntimeAppState, "home">): HomeModelLike {
         ? home.status
         : items.length
           ? "success"
-          : home.status === "error"
-            ? "error"
-            : "idle",
+          : home.status,
   });
   const recommendationGroups = home.recommendations.map(
     (group): RecommendationGroupLike => ({
@@ -212,7 +212,7 @@ function StationCardView({ station }: { station: Station }): JSX.Element {
     );
   };
   return (
-    <CardShell>
+    <CardShell listItem>
       <button
         className="home-discovery-card"
         type="button"
@@ -228,8 +228,7 @@ function StationCardView({ station }: { station: Station }): JSX.Element {
         <span className="home-discovery-copy">
           <strong title={station.name}>{station.name}</strong>
           <small>
-            {station.description ??
-              (station.isLive ? "Live radio" : "Personal station")}
+            {station.description ?? (station.isLive ? "Live radio" : "Station")}
           </small>
         </span>
         <span className="home-discovery-source">Apple Music</span>
@@ -258,6 +257,7 @@ function DiscoveryCardView({
   const Icon = card.kind === "playlist" ? ListMusic : Disc3;
   return (
     <CardShell
+      listItem
       contextData={{
         "data-context-kind": card.kind,
         "data-context-id": card.id,
@@ -321,7 +321,8 @@ function SectionMessage({
   emptyDescription: string;
   onRetry: () => void;
 }): JSX.Element | null {
-  if ((status === "loading" || status === "refreshing") && !error) {
+  // "idle" is a load that has not started yet, not an empty shelf.
+  if (status !== "success" && status !== "error" && !error) {
     return (
       <SkeletonStatus label={loadingLabel}>
         <SkeletonCardGrid count={6} />
@@ -333,23 +334,30 @@ function SectionMessage({
       <div className="home-section-feedback home-section-error" role="alert">
         <AlertCircle aria-hidden="true" size={18} />
         <span>{error}</span>
-        <button className="quiet-button" type="button" onClick={onRetry}>
+        <button
+          className="quiet-button"
+          type="button"
+          onClick={(event) => retryFrom(event.currentTarget, onRetry)}
+        >
           Try again
         </button>
       </div>
     );
   }
-  if (status !== "loading") {
-    return (
-      <EmptyState
-        icon={ListMusic}
-        title={emptyTitle}
-        description={emptyDescription}
-        compact
-      />
-    );
-  }
-  return null;
+  return (
+    <EmptyState
+      icon={ListMusic}
+      title={emptyTitle}
+      description={emptyDescription}
+      compact
+    />
+  );
+}
+
+/** A retry replaces its own button, so focus moves to the section's heading. */
+function retryFrom(button: HTMLElement, onRetry: () => void): void {
+  button.closest("section")?.querySelector<HTMLElement>("h2, h3")?.focus();
+  onRetry();
 }
 
 function DiscoverySection({
@@ -380,19 +388,22 @@ function DiscoverySection({
       <div className="section-heading">
         <div>
           <span className="eyebrow">{eyebrow}</span>
-          <h2 id={`${id}-heading`}>{title}</h2>
+          <h2 id={`${id}-heading`} tabIndex={-1}>
+            {title}
+          </h2>
           <p className="home-feed-description">{description}</p>
         </div>
         {section.status === "refreshing" ? (
           <LoaderCircle
             className="home-section-refresh spin"
+            role="img"
             aria-label={`Refreshing ${title}`}
             size={16}
           />
         ) : null}
       </div>
       {cards.length ? (
-        <div className="home-discovery-grid">
+        <div className="home-discovery-grid" role="list">
           {cards.map((card) => (
             <DiscoveryCardView
               key={`${card.source}:${card.kind}:${card.id}`}
@@ -413,7 +424,7 @@ function DiscoverySection({
       )}
       {section.error && cards.length ? (
         <p className="home-section-stale" role="status">
-          Showing saved data. Refresh failed: {section.error}
+          Refresh failed. Showing saved data. {section.error}
         </p>
       ) : null}
     </section>
@@ -438,18 +449,21 @@ function RecommendationSection({
       <div className="section-heading">
         <div>
           <span className="eyebrow">Recommendations</span>
-          <h3 id={`${group.id}-heading`}>{group.title}</h3>
+          <h3 id={`${group.id}-heading`} tabIndex={-1}>
+            {group.title}
+          </h3>
         </div>
         {group.status === "refreshing" ? (
           <LoaderCircle
             className="home-section-refresh spin"
+            role="img"
             aria-label={`Refreshing ${group.title}`}
             size={16}
           />
         ) : null}
       </div>
       {cards.length ? (
-        <div className="home-discovery-grid">
+        <div className="home-discovery-grid" role="list">
           {cards.map((card) => (
             <DiscoveryCardView
               key={`${card.source}:${card.kind}:${card.id}`}
@@ -568,7 +582,7 @@ function ReplayAlbums({
           <h2 id="replay-albums-heading">{title}</h2>
         </div>
       </div>
-      <AlbumCardGrid albums={cards} label={title} fallbackSource="catalog" />
+      <AlbumCardGrid albums={cards} fallbackSource="catalog" />
     </section>
   );
 }
@@ -578,6 +592,7 @@ function ReplayArtistCard({ artist }: { artist: ResourceLike }): JSX.Element {
   const router = useAppRouter();
   return (
     <CardShell
+      listItem
       contextData={detailContext(artist, "artist")}
       catalogUrl={artist.catalogUrl}
     >
@@ -626,7 +641,7 @@ function ReplayArtists({
           <h2 id="replay-artists-heading">{title}</h2>
         </div>
       </div>
-      <div className="library-card-grid" aria-label={title}>
+      <div className="library-card-grid" role="list" aria-label={title}>
         {cards.map((artist) => (
           <ReplayArtistCard key={artist.id} artist={artist} />
         ))}
@@ -663,6 +678,9 @@ export function HomeView(): JSX.Element {
   const router = useAppRouter();
   const authorized = state.auth.status === "authorized";
   const authorizationPending = state.auth.pending === true;
+  // Signed in, with MusicKit out of reach: the sign-in welcome would be wrong.
+  const offline = !authorized && state.library.offline;
+  const pageHeading = useRef<HTMLHeadingElement>(null);
   const home = readHome(state);
   // readHome rebuilds its sections each render, so the cards are keyed on the
   // state arrays, which keep their identity between renders.
@@ -737,7 +755,9 @@ export function HomeView(): JSX.Element {
       <div className="page-heading home-heading">
         <div>
           <span className="eyebrow">Your music, your space</span>
-          <h1 tabIndex={-1}>Home</h1>
+          <h1 ref={pageHeading} tabIndex={-1}>
+            Home
+          </h1>
         </div>
         <div className="home-heading-actions">
           <span className="home-date">
@@ -752,8 +772,10 @@ export function HomeView(): JSX.Element {
               className="icon-button"
               type="button"
               aria-label="Refresh Home"
-              disabled={loading}
-              onClick={refresh}
+              aria-disabled={loading || undefined}
+              onClick={() => {
+                if (!loading) refresh();
+              }}
             >
               <RefreshCw
                 aria-hidden="true"
@@ -768,7 +790,9 @@ export function HomeView(): JSX.Element {
         {announcement}
       </p>
 
-      {!authorized ? (
+      {offline ? (
+        <OfflineState headingLevel={2} reconnect={false} />
+      ) : !authorized ? (
         <>
           <section className="welcome-card">
             <div className="welcome-copy">
@@ -788,7 +812,7 @@ export function HomeView(): JSX.Element {
                   <button
                     className="primary-button"
                     type="button"
-                    onClick={() => window.location.reload()}
+                    onClick={reloadAfterDownload}
                   >
                     <RefreshCw aria-hidden="true" size={17} strokeWidth={2} />
                     Try again
@@ -865,7 +889,9 @@ export function HomeView(): JSX.Element {
             <div className="section-heading">
               <div>
                 <span className="eyebrow">For you</span>
-                <h2 id="recommendations-heading">Recommendations</h2>
+                <h2 id="recommendations-heading" tabIndex={-1}>
+                  Recommendations
+                </h2>
                 <p className="home-feed-description">
                   Albums, playlists and stations chosen from your Apple Music
                   listening.
@@ -883,18 +909,11 @@ export function HomeView(): JSX.Element {
                   />
                 ))}
               </div>
-            ) : home.status === "loading" || home.status === "refreshing" ? (
-              <SectionMessage
-                status={home.status}
-                loadingLabel="Loading recommendations…"
-                emptyTitle="No recommendations yet"
-                emptyDescription="Apple Music will show recommendations after you listen to more music."
-                onRetry={refresh}
-              />
             ) : (
               <SectionMessage
-                status={home.error ? "error" : "success"}
-                error={home.error}
+                // A failed load with no error of its own reads as empty.
+                status={home.status === "error" ? "success" : home.status}
+                error={loading ? undefined : home.error}
                 loadingLabel="Loading recommendations…"
                 emptyTitle="No recommendations yet"
                 emptyDescription="Apple Music will show recommendations after you listen to more music."
@@ -919,8 +938,16 @@ export function HomeView(): JSX.Element {
           ) : null}
           {home.stale ? (
             <p className="home-section-stale" role="status">
-              Some Home sections could not be refreshed.{" "}
-              <button className="quiet-button" type="button" onClick={refresh}>
+              Refresh failed. Some Home sections show saved data.{" "}
+              {Object.values(state.home.errors).find(Boolean)}{" "}
+              <button
+                className="quiet-button"
+                type="button"
+                onClick={() => {
+                  pageHeading.current?.focus();
+                  refresh();
+                }}
+              >
                 Try again
               </button>
             </p>

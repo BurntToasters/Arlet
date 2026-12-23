@@ -96,11 +96,11 @@ export async function runSeek({ page, check }) {
   `);
   const albumReady = await waitFor(
     page,
-    `document.querySelectorAll(".library-track-row").length >= 2 && [...document.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Play all")`,
+    `document.querySelectorAll(".library-track-row").length >= 2 && [...document.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Play")`,
     10_000,
   );
   await page.evaluate(`
-    [...document.querySelectorAll("button")].find((item) => item.textContent?.trim() === "Play all")?.click();
+    [...document.querySelectorAll("button")].find((item) => item.textContent?.trim() === "Play")?.click();
     return true;
   `);
   const started = await waitFor(
@@ -122,6 +122,25 @@ export async function runSeek({ page, check }) {
   if (!ready) return;
 
   try {
+    // Failure mode: an hour or more reads as minutes, such as "62:05". Checked
+    // before any seek, because a pending seek ignores ticks away from it.
+    const readTimes = `(() => {
+      const input = document.querySelector(${JSON.stringify(SLIDER)});
+      const labels = [...input.closest(".player-progress").querySelectorAll("span")].map((node) => node.textContent);
+      return { labels, spoken: input.getAttribute("aria-valuetext") };
+    })()`;
+    await fixtureCall(page, "emitPlaybackTime", [3725, 5400]);
+    await waitFor(page, `${VALUE} === "3725"`);
+    const long = await page.evaluate(`return ${readTimes};`);
+    check(
+      "times of an hour or more read as h:mm:ss",
+      long.labels.join(" ") === "1:02:05 1:30:00" &&
+        long.spoken === "1:02:05 of 1:30:00",
+      long,
+    );
+    await tick(page, 120);
+    await waitFor(page, `${VALUE} === "120"`);
+
     // 1. A tick between press and release, on a click behind the playhead.
     let before = await snapshot(page);
     const back = await pointAt(page, 0.25);

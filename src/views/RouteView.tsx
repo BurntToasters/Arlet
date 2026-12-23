@@ -4,11 +4,10 @@ import { AlertCircle } from "lucide-preact";
 import type { Route } from "../routing/router.ts";
 import { serializeRoute } from "../routing/router.ts";
 import { HomeView } from "./HomeView.tsx";
-import { PlaceholderView } from "./PlaceholderView.tsx";
 import { SearchView } from "./SearchView.tsx";
 import { LibraryView } from "./LibraryView.tsx";
 import { LibraryDetailView } from "./LibraryDetailView.tsx";
-import { useOptionalAppController } from "../app/context.tsx";
+import { useAppController, useAppRouter } from "../app/context.tsx";
 import { safeErrorMessage } from "../app/controller-support.ts";
 import { ErrorBoundary } from "../components/ErrorBoundary.tsx";
 import { lazyView } from "../components/lazy.tsx";
@@ -18,6 +17,7 @@ import {
   SkeletonStatus,
 } from "../components/Skeleton.tsx";
 import { EmptyState } from "./EmptyState.tsx";
+import { usePageScroll } from "./page-scroll.ts";
 
 type DetailSource = "library" | "catalog";
 
@@ -98,13 +98,18 @@ function routeSource(route: Route): DetailSource | undefined {
 
 export function RouteView({ route }: { route: Route }): JSX.Element {
   const page = useRef<HTMLElement>(null);
-  const controller = useOptionalAppController();
-  const hasAppProvider = Boolean(controller);
+  const controller = useAppController();
+  const router = useAppRouter();
   const hasMounted = useRef(false);
   const focusPending = useRef(false);
   const [loadedCount, setLoadedCount] = useState(0);
   const routeKey = serializeRoute(route);
   const onViewReady = (): void => setLoadedCount((count) => count + 1);
+  const entry = router.getEntry();
+  // Typing in Search rewrites the address without leaving the page.
+  const pageKey =
+    route.kind === "search" ? `search:${route.all ?? ""}` : routeKey;
+  usePageScroll(page, router, entry, pageKey);
 
   const focusPage = (): void => {
     // A shortcut such as Ctrl+K may already have focused a field on the new page.
@@ -122,7 +127,8 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
       page.current?.querySelector<HTMLElement>("h1") ??
       page.current?.querySelector<HTMLElement>(".empty-state h2") ??
       page.current;
-    target?.focus();
+    // The scroll position belongs to usePageScroll.
+    target?.focus({ preventScroll: true });
   };
 
   useEffect(() => {
@@ -132,7 +138,7 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
     }
     focusPending.current = true;
     focusPage();
-  }, [routeKey]);
+  }, [entry, pageKey]);
 
   // A lazy view renders after the navigation focus, so its h1 is focused once
   // it loads. Initial load never sets focusPending, so startup keeps focus.
@@ -145,25 +151,11 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
       case "home":
         return <HomeView />;
       case "browse":
-        return hasAppProvider ? (
-          <BrowseRoute onReady={onViewReady} />
-        ) : (
-          <PlaceholderView route={route} />
-        );
+      // Old URLs go through the replacement Browse experience.
       case "new":
-        // Keep legacy direct callers renderable outside AppProvider while
-        // sending old URLs through the replacement Browse experience.
-        return hasAppProvider ? (
-          <BrowseRoute onReady={onViewReady} />
-        ) : (
-          <PlaceholderView route={route} />
-        );
+        return <BrowseRoute onReady={onViewReady} />;
       case "radio":
-        return hasAppProvider ? (
-          <RadioRoute onReady={onViewReady} />
-        ) : (
-          <PlaceholderView route={route} />
-        );
+        return <RadioRoute onReady={onViewReady} />;
       case "search":
         return <SearchView />;
       case "curator":
@@ -206,8 +198,6 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
             source={routeSource(route)}
           />
         );
-      default:
-        return <PlaceholderView route={route} />;
     }
   })();
 
@@ -219,14 +209,15 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
       tabIndex={-1}
     >
       <div className="content-scroll">
-        {/* Keyed by route: navigating away always clears a failed page. */}
+        {/* Keyed by route: navigating away always clears a failed page.
+            Search keeps one key so typing never remounts its field. */}
         <ErrorBoundary
-          key={routeKey}
-          onError={(error) => {
-            const message = `Page failed to render (${route.kind}): ${safeErrorMessage(error)}`;
-            if (controller) controller.log(message);
-            else console.error(message);
-          }}
+          key={route.kind === "search" ? "search" : routeKey}
+          onError={(error) =>
+            controller.log(
+              `Page failed to render (${route.kind}): ${safeErrorMessage(error)}`,
+            )
+          }
           fallback={(retry) => (
             <EmptyState
               icon={AlertCircle}
@@ -236,7 +227,11 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
                 <button
                   className="secondary-button"
                   type="button"
-                  onClick={retry}
+                  onClick={() => {
+                    // The button goes away, so focus moves to the page.
+                    page.current?.focus({ preventScroll: true });
+                    retry();
+                  }}
                 >
                   Try again
                 </button>

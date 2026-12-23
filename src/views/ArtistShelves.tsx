@@ -95,7 +95,7 @@ function AlbumShelf({
   if (albums.length === 0) return null;
   return (
     <Shelf id={id} title={title}>
-      <AlbumCardGrid albums={albums} label={title} fallbackSource="catalog" />
+      <AlbumCardGrid albums={albums} fallbackSource="catalog" />
     </Shelf>
   );
 }
@@ -188,6 +188,7 @@ function PlaylistCard({ playlist }: { playlist: ResourceLike }): JSX.Element {
       : undefined;
   return (
     <CardShell
+      listItem
       contextData={detailContext(playlist, "playlist")}
       catalogUrl={playlist.catalogUrl}
     >
@@ -227,6 +228,7 @@ function SimilarArtistCard({ artist }: { artist: ResourceLike }): JSX.Element {
   const source = resourceSource(artist) ?? "catalog";
   return (
     <CardShell
+      listItem
       contextData={detailContext(artist, "artist")}
       catalogUrl={artist.catalogUrl}
     >
@@ -290,11 +292,7 @@ export function ArtistShelves({
       ) : null}
       {albums.length ? (
         <Shelf id="artist-albums" title="Albums" className="artist-albums">
-          <AlbumCardGrid
-            albums={albums}
-            label="Artist albums"
-            fallbackSource={playbackSource}
-          />
+          <AlbumCardGrid albums={albums} fallbackSource={playbackSource} />
         </Shelf>
       ) : null}
       <AlbumShelf
@@ -319,7 +317,7 @@ export function ArtistShelves({
       />
       {playlists.length ? (
         <Shelf id="artist-essentials" title="Essentials">
-          <div className="library-card-grid" aria-label="Essentials">
+          <div className="library-card-grid" role="list">
             {playlists.map((playlist) => (
               <PlaylistCard key={playlist.id} playlist={playlist} />
             ))}
@@ -328,7 +326,7 @@ export function ArtistShelves({
       ) : null}
       {similar.length ? (
         <Shelf id="artist-similar" title="Similar Artists">
-          <div className="library-card-grid" aria-label="Similar artists">
+          <div className="library-card-grid" role="list">
             {similar.map((artist) => (
               <SimilarArtistCard key={artist.id} artist={artist} />
             ))}

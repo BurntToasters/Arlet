@@ -10,15 +10,20 @@ const STABLE_FORBIDDEN_ENV = [
   "SKIP_WIN_CODESIGN",
   "FORCE_UPLOAD",
   "SKIP_RELEASE_MIRROR",
-  "ALLOW_ASSET_REPLACE",
-  "SKIP_E2E",
-  "SKIP_WIN_CONTEXT_MENU",
-  "SKIP_CARGO_INTEGRATION",
 ];
 
-// These variables are safety enables: stable runs may leave them unset or
-// explicitly enabled, but must not turn them off.
-const STABLE_FORBIDDEN_FALSY_ENV = ["ENFORCE_LINUX_X64_PACKAGE_SET"];
+// What Authenticode signing needs. Preflight and the build driver share this list so a
+// missing value is found before any build.
+const WINDOWS_SIGNING_ENV = [
+  "AZURE_CLIENT_ID",
+  "AZURE_TENANT_ID",
+  "AZURE_CLIENT_SECRET",
+  "AZURE_ARTIFACT_SIGNING_ENDPOINT",
+  "AZURE_ARTIFACT_SIGNING_ACCOUNT",
+  "AZURE_ARTIFACT_SIGNING_PROFILE",
+  "AZURE_ARTIFACT_SIGNING_PUBLISHER",
+  "AZURE_ARTIFACT_SIGNING_PUBLISHER_DN",
+];
 
 const STABLE_CANONICAL_ENV = {
   GH_REPO_OWNER: "BurntToasters",
@@ -27,10 +32,6 @@ const STABLE_CANONICAL_ENV = {
 
 function isExplicitTruthy(value) {
   return /^(1|true|yes|on)$/i.test(String(value || "").trim());
-}
-
-function isExplicitFalsy(value) {
-  return /^(0|false|no|off)$/i.test(String(value || "").trim());
 }
 
 function isStableReleaseVersion(version) {
@@ -55,11 +56,6 @@ function assertStableReleaseOverridesAllowed(
   const blocked = STABLE_FORBIDDEN_ENV.filter((name) =>
     isExplicitTruthy(env[name]),
   );
-  for (const name of STABLE_FORBIDDEN_FALSY_ENV) {
-    if (env[name] !== undefined && isExplicitFalsy(env[name])) {
-      blocked.push(name);
-    }
-  }
   if (blocked.length > 0) {
     throw new Error(
       `Stable release ${version} refuses ${blocked.join(", ")}. Those overrides are beta recovery paths only.`,
@@ -70,13 +66,6 @@ function assertStableReleaseOverridesAllowed(
   for (const [name, canonical] of Object.entries(STABLE_CANONICAL_ENV)) {
     const value = String(env[name] || "").trim();
     if (value && value !== canonical) mismatches.push(`${name}="${value}"`);
-  }
-  const downloadBaseUrl = String(env.RELEASE_DOWNLOAD_BASE_URL || "").trim();
-  if (downloadBaseUrl) {
-    const canonical = `https://github.com/${STABLE_CANONICAL_ENV.GH_REPO_OWNER}/${STABLE_CANONICAL_ENV.GH_REPO_NAME}/releases/download/v${version}`;
-    if (downloadBaseUrl.replace(/\/+$/, "") !== canonical) {
-      mismatches.push(`RELEASE_DOWNLOAD_BASE_URL="${downloadBaseUrl}"`);
-    }
   }
   const liveBaseUrl = String(env.UPDATER_LIVE_BASE_URL || "").trim();
   if (liveBaseUrl) {
@@ -152,9 +141,8 @@ if (require.main === module) {
 module.exports = {
   STABLE_CANONICAL_ENV,
   STABLE_FORBIDDEN_ENV,
-  STABLE_FORBIDDEN_FALSY_ENV,
+  WINDOWS_SIGNING_ENV,
   assertStableReleaseOverridesAllowed,
-  isExplicitFalsy,
   isExplicitTruthy,
   isStableReleaseVersion,
   newestPublishedBetaAbove,

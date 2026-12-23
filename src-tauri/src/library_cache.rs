@@ -3,7 +3,9 @@
 //!
 //! Failure modes: a failed section replacement must leave the previous cache
 //! exactly as it was; a page write must not re-scan the whole section; an
-//! interrupted schema upgrade must roll back and be safe to retry.
+//! interrupted schema upgrade must roll back and be safe to retry; damage past
+//! the header must not survive a restart or block sign-out; signed-out data
+//! must not stay readable in free pages or the write-ahead log.
 
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -61,7 +63,14 @@ pub const MAX_SECTION_BYTES: i64 = 64 * 1024 * 1024;
 /// whole database is capped too. Past it, a write evicts the oldest pages in
 /// any section or scope (never the page just written).
 pub const MAX_DATABASE_BYTES: i64 = 512 * 1024 * 1024;
+/// One scope is in use; this bounds rows that page eviction never removes.
+pub const MAX_META_ROWS: i64 = 64;
 pub const DATABASE_FILE: &str = "arlet-library.db";
+
+/// The shape of cached rows, kept in the header's `application_id`. Raise it
+/// when stored items change shape, and the cached library is fetched again.
+/// A file that records none was written before the number existed, as 1.
+const ROW_FORMAT: i64 = 1;
 
 /// Version 1 matches the tables the former SQL plugin created, so an
 /// existing cache migrates in place. Add later versions as new steps.
@@ -106,6 +115,13 @@ UPDATE music_pages SET item_bytes = COALESCE((
     AND i.cursor = music_pages.cursor), 0);
 ";
 
+const CACHE_TABLES: [&str; 4] = [
+    "music_page_items",
+    "music_pages",
+    "music_resources",
+    "cache_meta",
+];
+
 /// Deletes a resource once no page links to it.
 const DELETE_IF_ORPHAN: &str = "DELETE FROM music_resources
   WHERE scope = ?1 AND resource_type = ?2 AND resource_id = ?3
@@ -115,7 +131,16 @@ const DELETE_IF_ORPHAN: &str = "DELETE FROM music_resources
 /// Free pages above this share of the file trigger a VACUUM on open.
 const VACUUM_FREE_RATIO: f64 = 0.25;
 
+std::thread_local! {
+    /// Set when a statement on this thread reports a damaged file. Errors are
+    /// plain strings from here on, so the result code would otherwise be lost.
+    static CORRUPTION_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn sql_error(error: rusqlite::Error) -> String {
+    if is_corruption(&error) {
+        CORRUPTION_SEEN.set(true);
+    }
     format!("Library cache error: {error}")
 }
 
@@ -135,6 +160,14 @@ pub fn migrate(conn: &mut Connection) -> Result<(), String> {
             "Library cache schema {version} is newer than this build ({SCHEMA_VERSION})"
         ));
     }
+    let recorded: i64 = conn
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(sql_error)?;
+    let same_rows = recorded == ROW_FORMAT || (recorded == 0 && ROW_FORMAT == 1);
+    // An up-to-date cache must stay readable on a full or read-only disk.
+    if version == SCHEMA_VERSION && same_rows {
+        return Ok(());
+    }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
@@ -147,7 +180,15 @@ pub fn migrate(conn: &mut Connection) -> Result<(), String> {
     if version < 3 {
         tx.execute_batch(SCHEMA_V3).map_err(sql_error)?;
     }
+    if !same_rows {
+        for table in CACHE_TABLES {
+            tx.execute(&format!("DELETE FROM {table}"), [])
+                .map_err(sql_error)?;
+        }
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(sql_error)?;
+    tx.pragma_update(None, "application_id", ROW_FORMAT)
         .map_err(sql_error)?;
     tx.commit().map_err(sql_error)
 }
@@ -206,7 +247,8 @@ fn open_and_migrate(path: &std::path::Path) -> Result<Connection, OpenError> {
 /// WAL keeps readers from waiting on the writer, and NORMAL sync cannot corrupt
 /// a WAL database (a power loss may drop the last commits). If WAL cannot be
 /// enabled the rollback journal still works, so this logs and continues.
-/// Synchronous is per connection, so it is set on every open.
+/// Synchronous and secure_delete are per connection, so they are set on every
+/// open. secure_delete zeroes removed rows, which hold account library data.
 fn tune_journal(conn: &Connection) {
     match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
         row.get::<_, String>(0)
@@ -217,6 +259,20 @@ fn tune_journal(conn: &Connection) {
     }
     if let Err(error) = conn.pragma_update(None, "synchronous", "NORMAL") {
         eprintln!("Library cache synchronous setting failed: {error}");
+    }
+    if let Err(error) = conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(())) {
+        eprintln!("Library cache secure delete setting failed: {error}");
+    }
+}
+
+/// Removed rows stay readable in the write-ahead log until it is truncated.
+fn truncate_wal(conn: &Connection) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(0) => {}
+        Ok(_) => eprintln!("Library cache checkpoint was blocked"),
+        Err(error) => eprintln!("Library cache checkpoint failed: {error}"),
     }
 }
 
@@ -251,17 +307,32 @@ fn database_files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Side files go first: a leftover WAL would be replayed onto the next
+/// database and bring the deleted rows back.
+fn delete_database_files(path: &std::path::Path) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for file in database_files(path).into_iter().rev() {
+        if let Err(error) = std::fs::remove_file(file) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                failures.push(error.to_string());
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
 /// The cache is disposable: a corrupt file or one from a newer build is
 /// deleted and recreated instead of blocking the library.
 pub fn open_at(path: &std::path::Path) -> Result<Connection, String> {
     match open_and_migrate(path) {
         Ok(conn) => Ok(conn),
         Err(first) if first.disposable => {
-            // Side files go first: a leftover WAL would be replayed onto the
-            // fresh database and bring the deleted rows back.
-            for file in database_files(path).into_iter().rev() {
-                let _ = std::fs::remove_file(file);
-            }
+            // A file that could not be deleted fails the reopen below.
+            let _ = delete_database_files(path);
             open_and_migrate(path)
                 .map_err(|second| format!("{}; reset failed: {}", first.message, second.message))
         }
@@ -547,6 +618,15 @@ fn database_used_bytes(conn: &Connection) -> Result<i64, String> {
     Ok(used_pages.saturating_mul(pragma("page_size")?))
 }
 
+/// Eviction cannot shrink what it has to keep, so a write that is still over
+/// the cap afterwards is refused and rolled back.
+fn check_database_cap(conn: &Connection, cap: i64) -> Result<(), String> {
+    if database_used_bytes(conn)? > cap {
+        return Err(format!("Library cache would exceed {cap} bytes"));
+    }
+    Ok(())
+}
+
 /// Evicts the oldest pages in any scope or section until the database is
 /// inside `cap`. The page just written, or the whole section a replacement
 /// wrote when `keep_cursor` is none, is kept; if those pages alone exceed the
@@ -686,6 +766,9 @@ fn write_page_rows(
     .execute([scope, section, cursor])
     .map_err(sql_error)?;
     let mut payload_bytes = 0usize;
+    // Keys take space in the rows and indexes too, so the section cap counts them.
+    let key_bytes = scope.len() + section.len() + cursor.len();
+    let mut stored_bytes = key_bytes + page.next.as_deref().map_or(0, str::len);
     {
         let mut upsert = tx
             .prepare_cached(
@@ -713,6 +796,13 @@ fn write_page_rows(
             if payload_bytes > MAX_PAGE_BYTES {
                 return Err(format!(
                     "Library cache page exceeds {MAX_PAGE_BYTES} bytes of item data"
+                ));
+            }
+            stored_bytes =
+                stored_bytes.saturating_add(key_bytes + kind.len() + id.len() + payload.len());
+            if stored_bytes as i64 > MAX_SECTION_BYTES {
+                return Err(format!(
+                    "Library cache page exceeds the section cap of {MAX_SECTION_BYTES} bytes"
                 ));
             }
             upsert
@@ -743,7 +833,7 @@ fn write_page_rows(
         cursor,
         page.next,
         page.updated_at,
-        payload_bytes as i64
+        stored_bytes as i64
     ])
     .map_err(sql_error)?;
     delete_orphans(tx, scope, &previous)
@@ -772,6 +862,7 @@ fn write_page_capped(
     write_page_rows(&tx, scope, section, page)?;
     evict_section_overflow(&tx, scope, section, cursor)?;
     evict_database_overflow(&tx, scope, section, Some(cursor), database_cap)?;
+    check_database_cap(&tx, database_cap)?;
     tx.commit().map_err(sql_error)
 }
 
@@ -798,16 +889,19 @@ pub fn replace_section(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     clear_section_rows(&tx, scope, section)?;
+    // Both caps are checked after every page, so a refused replacement never
+    // grows the write-ahead log far past them.
     for page in pages {
         write_page_rows(&tx, scope, section, page)?;
+        let (page_count, bytes) = section_usage(&tx, scope, section)?;
+        if page_count > MAX_SECTION_PAGES || bytes > MAX_SECTION_BYTES {
+            return Err(format!(
+                "Library cache section exceeds its caps ({page_count} pages, {bytes} bytes)"
+            ));
+        }
+        evict_database_overflow(&tx, scope, section, None, MAX_DATABASE_BYTES)?;
+        check_database_cap(&tx, MAX_DATABASE_BYTES)?;
     }
-    let (page_count, bytes) = section_usage(&tx, scope, section)?;
-    if page_count > MAX_SECTION_PAGES || bytes > MAX_SECTION_BYTES {
-        return Err(format!(
-            "Library cache section exceeds its caps ({page_count} pages, {bytes} bytes)"
-        ));
-    }
-    evict_database_overflow(&tx, scope, section, None, MAX_DATABASE_BYTES)?;
     tx.commit().map_err(sql_error)
 }
 
@@ -882,7 +976,8 @@ pub fn set_meta(conn: &Connection, meta: &CacheMeta) -> Result<(), String> {
     if let Some(storefront) = meta.storefront.as_deref() {
         check_key("storefront", storefront)?;
     }
-    conn.prepare_cached(
+    let tx = conn.unchecked_transaction().map_err(sql_error)?;
+    tx.prepare_cached(
         "INSERT INTO cache_meta(scope, storefront, last_refresh_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(scope) DO UPDATE SET
            storefront = excluded.storefront, last_refresh_at = excluded.last_refresh_at",
@@ -894,8 +989,15 @@ pub fn set_meta(conn: &Connection, meta: &CacheMeta) -> Result<(), String> {
             meta.last_refresh_at
         ])
     })
-    .map(|_| ())
-    .map_err(sql_error)
+    .map_err(sql_error)?;
+    // The row just written stays; of the others, the newest ones do.
+    tx.prepare_cached(
+        "DELETE FROM cache_meta WHERE scope <> ?1 AND rowid NOT IN (
+           SELECT rowid FROM cache_meta WHERE scope <> ?1 ORDER BY rowid DESC LIMIT ?2)",
+    )
+    .and_then(|mut statement| statement.execute(rusqlite::params![meta.scope, MAX_META_ROWS - 1]))
+    .map_err(sql_error)?;
+    tx.commit().map_err(sql_error)
 }
 
 pub fn get_meta(conn: &Connection, scope: &str) -> Result<Option<CacheMeta>, String> {
@@ -925,18 +1027,15 @@ pub fn clear(conn: &mut Connection, scope: &str) -> Result<(), String> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
-    for table in [
-        "music_page_items",
-        "music_pages",
-        "music_resources",
-        "cache_meta",
-    ] {
+    for table in CACHE_TABLES {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE scope = ?1"))
             .map_err(sql_error)?
             .execute([scope])
             .map_err(sql_error)?;
     }
-    tx.commit().map_err(sql_error)
+    tx.commit().map_err(sql_error)?;
+    truncate_wal(conn);
+    Ok(())
 }
 
 /// Lazily opened connection in the local app data dir; a cache in the former
@@ -951,6 +1050,16 @@ pub struct LibraryCacheState {
     ready: std::sync::atomic::AtomicBool,
     /// Set once the deferred VACUUM check is queued, so it runs once per launch.
     compaction_queued: std::sync::atomic::AtomicBool,
+    /// Held while the VACUUM connection is open, which would block a delete.
+    compaction: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Counts discards, so commands failing on one damaged file delete it once.
+    generation: std::sync::atomic::AtomicU64,
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
+    mutex
+        .lock()
+        .map_err(|_| "Library cache lock poisoned".to_string())
 }
 
 fn database_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -958,16 +1067,62 @@ fn database_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(dir.join(DATABASE_FILE))
 }
 
+/// Closes both connections and deletes the database; the next command creates
+/// a new one. With `damaged` set, nothing happens if that file is already gone.
+fn discard_database(app: &tauri::AppHandle, damaged: Option<u64>) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    use tauri::Manager;
+    let state = app.state::<LibraryCacheState>();
+    let mut connection = lock(&state.connection)?;
+    if damaged.is_some_and(|generation| generation != state.generation.load(Ordering::Acquire)) {
+        return Ok(());
+    }
+    let mut reader = lock(&state.reader)?;
+    let _compaction = lock(&state.compaction)?;
+    state.ready.store(false, Ordering::Release);
+    *reader = None;
+    *connection = None;
+    delete_database_files(&database_path(app)?)?;
+    state.generation.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+}
+
+/// Runs a command, and once more on a new file when it reports a damaged one.
+/// Opening only catches damage in the header.
+fn recovering<T>(app: &tauri::AppHandle, run: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    use tauri::Manager;
+    let generation = app
+        .state::<LibraryCacheState>()
+        .generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    CORRUPTION_SEEN.set(false);
+    let result = run();
+    if result.is_ok() || !CORRUPTION_SEEN.replace(false) {
+        return result;
+    }
+    match discard_database(app, Some(generation)) {
+        Ok(()) => run(),
+        Err(error) => {
+            eprintln!("Unable to delete the damaged library cache: {error}");
+            result
+        }
+    }
+}
+
 fn with_conn<T>(
+    app: &tauri::AppHandle,
+    run: impl Fn(&mut Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    recovering(app, || with_conn_once(app, &run))
+}
+
+fn with_conn_once<T>(
     app: &tauri::AppHandle,
     run: impl FnOnce(&mut Connection) -> Result<T, String>,
 ) -> Result<T, String> {
     use tauri::Manager;
     let state = app.state::<LibraryCacheState>();
-    let mut guard = state
-        .connection
-        .lock()
-        .map_err(|_| "Library cache lock poisoned".to_string())?;
+    let mut guard = lock(&state.connection)?;
     if guard.is_none() {
         let dir = crate::app_paths::local_data_dir(app)?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -992,10 +1147,7 @@ fn with_conn<T>(
             move_legacy_cache(&legacy_path, &path);
         }
         // A reader must never outlive the file it was opened on.
-        *state
-            .reader
-            .lock()
-            .map_err(|_| "Library cache lock poisoned".to_string())? = None;
+        *lock(&state.reader)? = None;
         *guard = Some(open_at(&path)?);
         state
             .ready
@@ -1008,7 +1160,12 @@ fn with_conn<T>(
             .swap(true, std::sync::atomic::Ordering::AcqRel)
     {
         if let Ok(path) = database_path(app) {
-            std::thread::spawn(move || compact_if_sparse(&path));
+            let compaction = state.compaction.clone();
+            std::thread::spawn(move || {
+                if let Ok(_held) = compaction.lock() {
+                    compact_if_sparse(&path);
+                }
+            });
         }
     }
     result
@@ -1029,18 +1186,29 @@ fn open_read_only(path: &std::path::Path) -> Result<Connection, String> {
 /// read cannot mix pages from before and after a concurrent write.
 fn with_read_conn<T>(
     app: &tauri::AppHandle,
+    run: impl Fn(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    recovering(app, || with_read_conn_once(app, &run))
+}
+
+fn with_read_conn_once<T>(
+    app: &tauri::AppHandle,
     run: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<T, String> {
     use tauri::Manager;
     let state = app.state::<LibraryCacheState>();
-    if !state.ready.load(std::sync::atomic::Ordering::Acquire) {
-        // The first command opens and migrates the file on the write path.
-        with_conn(app, |_| Ok(()))?;
-    }
-    let mut guard = state
-        .reader
-        .lock()
-        .map_err(|_| "Library cache lock poisoned".to_string())?;
+    let ready = || state.ready.load(std::sync::atomic::Ordering::Acquire);
+    let mut guard = loop {
+        if !ready() {
+            // The first command opens and migrates the file on the write path.
+            with_conn_once(app, |_| Ok(()))?;
+        }
+        let guard = lock(&state.reader)?;
+        // A discard may have removed the file in between.
+        if ready() {
+            break guard;
+        }
+    };
     if guard.is_none() {
         *guard = Some(open_read_only(&database_path(app)?)?);
     }
@@ -1049,74 +1217,97 @@ fn with_read_conn<T>(
     run(&tx)
 }
 
-#[tauri::command(async)]
-pub fn library_cache_read_page(
+/// The bodies block on SQLite, up to the whole busy wait, so they stay off the
+/// async runtime threads. Each command still resolves only once its work is done.
+async fn off_runtime<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(run)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn library_cache_read_page(
     app: tauri::AppHandle,
     scope: String,
     section: String,
     cursor: Option<String>,
 ) -> Result<Option<CachedPageView>, String> {
-    with_read_conn(&app, |conn| {
-        read_page(conn, &scope, &section, cursor.as_deref())
+    off_runtime(move || {
+        with_read_conn(&app, |conn| {
+            read_page(conn, &scope, &section, cursor.as_deref())
+        })
     })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn library_cache_read_section(
+#[tauri::command]
+pub async fn library_cache_read_section(
     app: tauri::AppHandle,
     scope: String,
     section: String,
 ) -> Result<Option<CachedPageView>, String> {
-    with_read_conn(&app, |conn| read_section(conn, &scope, &section))
+    off_runtime(move || with_read_conn(&app, |conn| read_section(conn, &scope, &section))).await
 }
 
-#[tauri::command(async)]
-pub fn library_cache_write_page(
+#[tauri::command]
+pub async fn library_cache_write_page(
     app: tauri::AppHandle,
     scope: String,
     section: String,
     page: CachedPage,
 ) -> Result<(), String> {
-    with_conn(&app, |conn| write_page(conn, &scope, &section, &page))
+    off_runtime(move || with_conn(&app, |conn| write_page(conn, &scope, &section, &page))).await
 }
 
-#[tauri::command(async)]
-pub fn library_cache_replace_section(
+#[tauri::command]
+pub async fn library_cache_replace_section(
     app: tauri::AppHandle,
     scope: String,
     section: String,
     pages: Vec<CachedPage>,
 ) -> Result<(), String> {
-    with_conn(&app, |conn| replace_section(conn, &scope, &section, &pages))
+    off_runtime(move || with_conn(&app, |conn| replace_section(conn, &scope, &section, &pages)))
+        .await
 }
 
-#[tauri::command(async)]
-pub fn library_cache_clear_section(
+#[tauri::command]
+pub async fn library_cache_clear_section(
     app: tauri::AppHandle,
     scope: String,
     section: String,
 ) -> Result<(), String> {
-    with_conn(&app, |conn| clear_section(conn, &scope, &section))
+    off_runtime(move || with_conn(&app, |conn| clear_section(conn, &scope, &section))).await
 }
 
-#[tauri::command(async)]
-pub fn library_cache_set_meta(app: tauri::AppHandle, meta: CacheMeta) -> Result<(), String> {
-    with_conn(&app, |conn| set_meta(conn, &meta))
+#[tauri::command]
+pub async fn library_cache_set_meta(app: tauri::AppHandle, meta: CacheMeta) -> Result<(), String> {
+    off_runtime(move || with_conn(&app, |conn| set_meta(conn, &meta))).await
 }
 
-#[tauri::command(async)]
-pub fn library_cache_get_meta(
+#[tauri::command]
+pub async fn library_cache_get_meta(
     app: tauri::AppHandle,
     scope: String,
 ) -> Result<Option<CacheMeta>, String> {
-    with_read_conn(&app, |conn| get_meta(conn, &scope))
+    off_runtime(move || with_read_conn(&app, |conn| get_meta(conn, &scope))).await
 }
 
-#[tauri::command(async)]
-pub fn library_cache_clear(app: tauri::AppHandle, scope: String) -> Result<(), String> {
-    crate::app_paths::run_account_data_clear(&app, "library_cache_clear", || {
-        with_conn(&app, |conn| clear(conn, &scope))
+#[tauri::command]
+pub async fn library_cache_clear(app: tauri::AppHandle, scope: String) -> Result<(), String> {
+    off_runtime(move || {
+        crate::app_paths::run_account_data_clear(&app, "library_cache_clear", || {
+            check_key("scope", &scope)?;
+            // Sign-out must not stay stuck on a cache that cannot be cleared,
+            // and the whole file is disposable.
+            with_conn(&app, |conn| clear(conn, &scope)).or_else(|error| {
+                discard_database(&app, None)
+                    .map_err(|delete| format!("{error}; delete failed: {delete}"))
+            })
+        })
     })
+    .await
 }
 
 #[cfg(test)]

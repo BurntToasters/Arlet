@@ -89,14 +89,11 @@ export function serializePins(pins: readonly PinnedPlaylist[]): string {
   });
 }
 
+/** Rejects when the file cannot be read, which is not the same as no pins. */
 export async function loadPins(
   invokeFn: InvokeFunction = invoke as InvokeFunction,
 ): Promise<PinnedPlaylist[]> {
-  try {
-    return parsePins(await loadPinsPayload(invokeFn));
-  } catch {
-    return [];
-  }
+  return parsePins(await loadPinsPayload(invokeFn));
 }
 
 export async function savePins(

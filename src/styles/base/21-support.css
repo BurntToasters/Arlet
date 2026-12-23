@@ -28,6 +28,9 @@
   cursor: pointer;
   list-style: none;
 }
+.licenses-entry summary:focus-visible {
+  outline-offset: -2px;
+}
 .licenses-entry summary:hover {
   background: var(--surface-hover);
 }
@@ -35,7 +38,7 @@
   flex: none;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
 }
 .licenses-entry pre {
   max-height: 260px;
@@ -45,6 +48,6 @@
   border-radius: var(--radius-sm);
   background: var(--surface-subtle);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   white-space: pre-wrap;
 }

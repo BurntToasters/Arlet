@@ -21,7 +21,8 @@ export type InvokeFn = <T>(
   args?: Record<string, unknown>,
 ) => Promise<T>;
 
-const TOKEN_UNAVAILABLE_MESSAGE = "MusicKit developer token is not available.";
+const TOKEN_UNAVAILABLE_MESSAGE =
+  "Arlet couldn't get its Apple Music access token.";
 
 /**
  * The native command rejects with `{ code, message }` (hosted_token.rs,
@@ -71,13 +72,9 @@ export function createNativeTokenProvider(
         throw Object.assign(new Error(message), { code });
       }
       if (typeof token !== "string" || !token.trim()) {
-        throw Object.assign(
-          new Error(
-            "MUSICKIT_DEVELOPER_TOKEN is not set. " +
-              "Copy .env.example to .env and set your Apple Music developer token.",
-          ),
-          { code: "MUSICKIT_INIT_FAILED" satisfies AppErrorCode },
-        );
+        throw Object.assign(new Error(TOKEN_UNAVAILABLE_MESSAGE), {
+          code: "MUSICKIT_INIT_FAILED" satisfies AppErrorCode,
+        });
       }
       return { token, source: "env" };
     },

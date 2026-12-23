@@ -172,7 +172,14 @@ export function LicensesDialog({
                   <strong>{entry.name.replace(/^cargo:/u, "")}</strong>
                   <small>{entry.licenses}</small>
                 </summary>
-                <pre>{entry.licenseText ?? entry.licenses}</pre>
+                {/* Focusable, so long text scrolls with the arrow keys. */}
+                <pre
+                  tabIndex={0}
+                  role="group"
+                  aria-label={`License text for ${entry.name.replace(/^cargo:/u, "")}`}
+                >
+                  {entry.licenseText ?? entry.licenses}
+                </pre>
               </details>
             ))
           )}

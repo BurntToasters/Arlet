@@ -3,7 +3,7 @@
 /* Catalog extras against the MusicKit fixture (docs/TESTING.md "Catalog
  * extras"): Replay shelves on Home with data and with none, a record label
  * page and the album link to it, an activity page capped at 10 playlists, the
- * record label and activity Search groups, the song Get Info dialog as plain
+ * record label and activity Search groups, the song Get info dialog as plain
  * text, a playlist created inside a fixture folder, and the Edit in Apple Music
  * context-menu item: shown on an editable library playlist in the sidebar, the
  * playlist list, and the playlist page, and absent from every other area. Its
@@ -65,8 +65,15 @@ const CHECKS = {
   albumLink:
     "an album's More section lines up with its header, and its record label opens its label page",
   activity: "an activity page lists its playlists",
+  back: "Back to a label, activity, or curator page shows it without reading it again",
+  retry: "Try again on a catalog page moves focus to the new heading",
+  loadMore:
+    "Load more on a curator page keeps focus, reads once, and moves to the new playlist",
+  backMore:
+    "Back to a curator page keeps its further playlists without reading again",
+  curatorRefresh: "a refresh shows the curator page read again",
   search: "Search shows record labels and activities",
-  info: "Get Info shows the song's composer, ISRC, and label as plain text",
+  info: "Get info shows the song's composer, ISRC, and label as plain text",
   folder: "New playlist can be created inside a folder",
   editShown:
     "Edit in Apple Music shows for an editable library playlist in the sidebar, the playlist list, and the playlist page, and opens its music.apple.com library link once",
@@ -198,7 +205,7 @@ async function saveScreenshot(page, file) {
 
 // The Refresh Home button is enabled once no Home load is in flight.
 const REFRESH_HOME = `document.querySelector('button[aria-label="Refresh Home"]')`;
-const REFRESH_HOME_IDLE = `(() => { const button = ${REFRESH_HOME}; return Boolean(button) && !button.disabled; })()`;
+const REFRESH_HOME_IDLE = `(() => { const button = ${REFRESH_HOME}; return Boolean(button) && !button.disabled && button.getAttribute("aria-disabled") !== "true"; })()`;
 
 /** Refreshes Home once it is idle, so Replay is read again, not kept. */
 async function refreshHome(page) {
@@ -495,6 +502,11 @@ async function checkActivityPage(page, check, artifactDir) {
     page,
     `return [...document.querySelectorAll('[aria-label="Activity playlists"] .library-card strong')].map((node) => node.textContent.trim());`,
   );
+  const list = await readPage(
+    page,
+    `const grid = document.querySelector('[aria-label="Activity playlists"]');
+     return grid?.getAttribute("role") === "list" && [...grid.children].every((child) => child.getAttribute("role") === "listitem");`,
+  );
   await saveScreenshot(
     page,
     join(artifactDir, "screenshot-catalog-activity.png"),
@@ -519,17 +531,315 @@ async function checkActivityPage(page, check, artifactDir) {
   check(
     CHECKS.activity,
     shown &&
+      list &&
       fetched &&
       sameList(names, expectedNames) &&
       followedNext.length === 0 &&
       withOffset.length === 0,
     {
       shown,
+      list,
       count: names.length,
       names,
       requests: requests.map(summarize),
     },
   );
+}
+
+// Counts painted frames that show a skeleton while `hash` is the route.
+const watchSkeleton = (page, hash) =>
+  page.evaluate(`
+    const seen = (window.__ARLET_E2E_FRAMES__ = { total: 0, skeleton: 0 });
+    const tick = () => {
+      if (window.__ARLET_E2E_FRAMES__ !== seen) return;
+      seen.total += 1;
+      if (location.hash === ${q(hash)} && document.querySelector(".content-scroll .skeleton-status")) seen.skeleton += 1;
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    return true;`);
+
+async function seenSkeleton(page) {
+  await waitFor(page, "window.__ARLET_E2E_FRAMES__?.total > 2", 3000);
+  return readPage(
+    page,
+    `const seen = window.__ARLET_E2E_FRAMES__; delete window.__ARLET_E2E_FRAMES__; return seen ?? null;`,
+  );
+}
+
+/**
+ * Back to pages already read. Failure modes: Back reads the page again or
+ * paints the skeleton; another page's content is kept under this ID; a curator
+ * page reads its playlists again.
+ */
+async function checkBackKeepsPages(page, check) {
+  await closeOverlays(page);
+  const pages = [
+    // Another label or activity takes the store before Back.
+    {
+      hash: `#/label/${LABEL_1.id}`,
+      title: LABEL_1.name,
+      away: `#/label/${LABEL_2.id}`,
+    },
+    {
+      hash: `#/activity/${ACTIVITY_ID}`,
+      title: null,
+      away: "#/activity/act-fixture-2",
+    },
+    {
+      hash: "#/curator/cur.discovery-fixture?kind=curator",
+      title: "Discovery Curator",
+      away: "#/home",
+    },
+  ];
+  const heading = `document.querySelector(".curator-page h1")?.textContent.trim()`;
+  const results = [];
+  for (const { hash, title, away } of pages) {
+    await go(page, hash);
+    const first = await waitFor(
+      page,
+      title ? `${heading} === ${q(title)}` : `Boolean(${heading})`,
+      15_000,
+    );
+    const shownFirst = await readPage(page, `return ${heading} ?? null;`);
+    await go(page, away);
+    await waitFor(
+      page,
+      away === "#/home"
+        ? `!document.querySelector(".curator-page")`
+        : `Boolean(${heading}) && ${heading} !== ${q(shownFirst)}`,
+      8000,
+    );
+    const at = await mark(page);
+    await watchSkeleton(page, hash);
+    await page.evaluate(`history.back(); return true;`);
+    const back = await waitFor(
+      page,
+      `location.hash === ${q(hash)} && ${heading} === ${q(shownFirst)}`,
+      8000,
+    );
+    await sleep(500);
+    const reads = (await rawSince(page, at))
+      .map(pathOf)
+      .filter((path) =>
+        /^\/v1\/catalog\/us\/(record-labels|activities|(apple-)?curators|playlists)(\/|$)/u.test(
+          path,
+        ),
+      );
+    const frames = await seenSkeleton(page);
+    results.push({ hash, first, title: shownFirst, back, reads, frames });
+  }
+  check(
+    CHECKS.back,
+    results.every(
+      (item) =>
+        item.first &&
+        item.back &&
+        item.reads.length === 0 &&
+        item.frames?.total > 0 &&
+        item.frames.skeleton === 0,
+    ),
+    { results },
+  );
+}
+
+/** A fresh document, so no catalog page is still kept from an earlier visit. */
+async function reloadForCatalog(page) {
+  await go(page, "#/home");
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1000);
+  await waitFor(
+    page,
+    `Boolean(window.__ARLET_E2E_MUSIC__) && document.querySelector(".titlebar-status")?.textContent.includes("Connected") === true`,
+    30_000,
+  );
+}
+
+/**
+ * "Try again" on a catalog page. Failure modes: the error state has no h1; the
+ * button goes away and focus drops to the body, or the loading heading is
+ * replaced by the page's heading without focus.
+ */
+async function checkRetryFocus(page, check) {
+  await reloadForCatalog(page);
+  try {
+    await fixtureCall(page, "configure", [
+      // Twice: a read answered 500 is sent once more.
+      {
+        failPaths: [
+          { path: `/record-labels/${LABEL_2.id}`, status: 500, times: 2 },
+        ],
+      },
+    ]);
+    await go(page, `#/label/${LABEL_2.id}`);
+    const failed = await waitFor(
+      page,
+      `document.querySelector(".content-scroll h1")?.textContent === "Record label could not be loaded"`,
+      15_000,
+    );
+    await page.evaluate(
+      `const button = document.querySelector(".content-scroll .empty-action button"); button?.focus(); button?.click(); return true;`,
+    );
+    const loaded = await waitFor(
+      page,
+      `document.querySelector(".record-label-page h1")?.textContent.trim() === ${q(LABEL_2.name)}`,
+      15_000,
+    );
+    const focused = await waitFor(
+      page,
+      `document.activeElement === document.querySelector(".record-label-page h1")`,
+      3000,
+    );
+    check(CHECKS.retry, failed && loaded && focused, {
+      failed,
+      loaded,
+      focused,
+    });
+  } finally {
+    await fixtureCall(page, "reset");
+  }
+}
+
+/**
+ * A curator with a second page of playlists (added to the fixture's answer
+ * here). Failure modes: "Load more" is disabled while busy and drops focus; a
+ * second press reads again; the last page removes the button and drops focus;
+ * Back reads a kept page again or paints the skeleton; a refresh leaves the old
+ * page on screen or replaces it with the skeleton; the grid is not a list.
+ */
+async function checkCuratorMore(page, check) {
+  const hash = "#/curator/cur.discovery-fixture?kind=curator";
+  const path = "/v1/catalog/us/curators/cur.discovery-fixture";
+  const cards = `document.querySelectorAll('[data-curator-shelf="playlists"] .library-card')`;
+  const button = `document.querySelector(".curator-load-more")`;
+  const heading = `document.querySelector(".curator-page h1")?.textContent.trim()`;
+  await reloadForCatalog(page);
+  try {
+    await page.evaluate(`
+      const api = window.MusicKit.getInstance().api;
+      const real = api.music;
+      const held = (window.__ARLET_E2E_CURATOR__ = { pages: 0, reads: 0 });
+      held.restore = () => { api.music = real; };
+      api.music = async (path, query, options) => {
+        if (String(path).startsWith(${q(`${path}/playlists`)})) {
+          held.pages += 1;
+          await new Promise((resolve) => { held.release = resolve; });
+          return { data: { data: [{ id: "pl.discovery-apple-1", type: "playlists" }] } };
+        }
+        const response = await real.call(api, path, query, options);
+        if (String(path) !== ${q(path)}) return response;
+        held.reads += 1;
+        const data = JSON.parse(JSON.stringify(response.data));
+        data.data[0].relationships.playlists.next = ${q(`${path}/playlists?offset=3`)};
+        if (held.name) data.data[0].attributes.name = held.name;
+        return { ...response, data };
+      };
+      return true;`);
+    await go(page, hash);
+    const first = await waitFor(
+      page,
+      `${cards}.length === 3 && Boolean(${button})`,
+      15_000,
+    );
+    await page.evaluate(`${button}.focus(); ${button}.click(); return true;`);
+    await waitFor(
+      page,
+      `Boolean(window.__ARLET_E2E_CURATOR__.release) && ${button}?.getAttribute("aria-disabled") === "true"`,
+      8000,
+    );
+    const busy = await readPage(
+      page,
+      `const node = ${button};
+       node?.click();
+       return { focused: document.activeElement === node, disabled: node?.disabled ?? null, ariaDisabled: node?.getAttribute("aria-disabled") ?? null };`,
+    );
+    // Nothing to wait for: a second read would have started by now.
+    await sleep(300);
+    const pages = await readPage(
+      page,
+      `return window.__ARLET_E2E_CURATOR__.pages;`,
+    );
+    await page.evaluate(`window.__ARLET_E2E_CURATOR__.release(); return true;`);
+    const appended = await waitFor(
+      page,
+      `${cards}.length === 4 && !${button}`,
+      10_000,
+    );
+    const onNewCard = await waitFor(
+      page,
+      `document.activeElement === ${cards}[3]`,
+      3000,
+    );
+    const list = await readPage(
+      page,
+      `const grid = document.querySelector(".curator-card-grid");
+       return grid?.getAttribute("role") === "list" && [...grid.children].every((child) => child.getAttribute("role") === "listitem");`,
+    );
+    check(
+      CHECKS.loadMore,
+      first &&
+        busy.focused &&
+        busy.disabled === false &&
+        busy.ariaDisabled === "true" &&
+        pages === 1 &&
+        appended &&
+        onNewCard &&
+        list,
+      { first, busy, pages, appended, onNewCard, list },
+    );
+
+    await go(page, "#/home");
+    await waitFor(page, `!document.querySelector(".curator-page")`, 8000);
+    const at = await mark(page);
+    await watchSkeleton(page, hash);
+    await page.evaluate(`history.back(); return true;`);
+    const back = await waitFor(page, `${cards}.length === 4`, 8000);
+    // Long enough for a repeated read to reach the fixture.
+    await sleep(500);
+    const frames = await seenSkeleton(page);
+    const reread = await readPage(
+      page,
+      `const held = window.__ARLET_E2E_CURATOR__; return { pages: held.pages, reads: held.reads };`,
+    );
+    const requests = (await rawSince(page, at))
+      .map(pathOf)
+      .filter((item) => item === path || item === "/v1/catalog/us/playlists");
+    check(
+      CHECKS.backMore,
+      back &&
+        reread.pages === 1 &&
+        reread.reads === 1 &&
+        requests.length === 0 &&
+        frames?.total > 0 &&
+        frames.skeleton === 0,
+      { back, reread, requests, frames },
+    );
+
+    const renamed = "Discovery Curator, read again";
+    await watchSkeleton(page, hash);
+    await page.evaluate(`
+      window.__ARLET_E2E_CURATOR__.name = ${q(renamed)};
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "r", ctrlKey: true, bubbles: true, cancelable: true }));
+      return true;`);
+    const refreshed = await waitFor(
+      page,
+      `${heading} === ${q(renamed)}`,
+      10_000,
+    );
+    const refreshFrames = await seenSkeleton(page);
+    check(CHECKS.curatorRefresh, refreshed && refreshFrames?.skeleton === 0, {
+      refreshed,
+      frames: refreshFrames,
+    });
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_CURATOR__?.release?.();
+      window.__ARLET_E2E_CURATOR__?.restore?.();
+      delete window.__ARLET_E2E_CURATOR__;
+      delete window.__ARLET_E2E_FRAMES__;
+      return true;`);
+    await fixtureCall(page, "reset");
+  }
 }
 
 /** Waits until the fixture has answered a catalog search for term since at. */
@@ -677,7 +987,7 @@ async function checkGetInfo(page, check, artifactDir) {
       info.title === SONG_TITLE &&
       valueOf("Composer") === "Composer A" &&
       valueOf("ISRC") === SONG_ISRC &&
-      valueOf("Label") === LABEL_1.name &&
+      valueOf("Record label") === LABEL_1.name &&
       valueOf("Copyright") === "℗ 2026 Fixture Records" &&
       info.links === 0 &&
       info.bold === 0,
@@ -1202,6 +1512,9 @@ export async function runCatalogExtras({
     await tracked(page, check, traces, "activity", CHECKS.activity, () =>
       checkActivityPage(page, check, artifactDir),
     );
+    await tracked(page, check, traces, "back", CHECKS.back, () =>
+      checkBackKeepsPages(page, check),
+    );
     await tracked(page, check, traces, "search", CHECKS.search, () =>
       checkSearchGroups(page, check),
     );
@@ -1217,6 +1530,13 @@ export async function runCatalogExtras({
     await tracked(page, check, traces, "editAbsent", CHECKS.editAbsent, () =>
       checkEditAbsent(page, check, profileRoot),
     );
+    // Last: these reload the app to start without kept pages.
+    await tracked(page, check, traces, "retry", CHECKS.retry, () =>
+      checkRetryFocus(page, check),
+    );
+    await tracked(page, check, traces, "loadMore", CHECKS.loadMore, () =>
+      checkCuratorMore(page, check),
+    );
   } finally {
     await writeFile(
       join(artifactDir, "catalog-extras-groups.json"),
@@ -1224,5 +1544,15 @@ export async function runCatalogExtras({
     );
     await closeOverlays(page);
     await fixtureCall(page, "reset");
+    // The app keeps the catalog pages opened here for Back; a reload drops
+    // them, so later scenarios read the label page from Apple again.
+    await go(page, "#/home");
+    await page.send("Page.reload", { ignoreCache: true });
+    await sleep(1000);
+    await waitFor(
+      page,
+      `Boolean(window.__ARLET_E2E_MUSIC__) && document.querySelector(".titlebar-status")?.textContent.includes("Connected") === true`,
+      30_000,
+    );
   }
 }

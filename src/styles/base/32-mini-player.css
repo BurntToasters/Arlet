@@ -130,7 +130,9 @@
 }
 
 .mini-player .mini-player-button.is-active {
-  color: var(--accent);
+  color: var(--accent-text);
+  /* A rim, so "on" does not rest on colour; an underline bends on a circle. */
+  border-color: currentColor;
 }
 
 .mini-player .mini-player-play {
@@ -146,7 +148,7 @@
 }
 
 .mini-player .mini-player-button:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -167,19 +169,60 @@
   transition: width var(--duration-normal) linear;
 }
 
-/* Action toasts stay mounted beside the mini player. The normal shell's
-   placement sits above a 106 px player bar, which is off-window at 132 px, so
-   they sit at the bottom of the window and span its width. */
-.mini-player ~ .action-toasts {
-  right: 12px;
-  bottom: 10px;
-  left: 12px;
+.mini-player-copy .player-error span {
+  color: inherit;
+  white-space: normal;
+}
+
+@media (max-width: 330px) {
+  .mini-player-copy .player-error svg {
+    display: none;
+  }
+}
+
+.mini-player:has(.player-error) {
+  row-gap: 4px;
+}
+
+.mini-player .mini-player-button[data-mini-expand] {
+  position: relative;
+}
+
+.mini-player-update-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* In the 132 px window a toast covers only the cover and song text, never a
+   control, so only the newest one shows. */
+body:has(.mini-player) .action-toasts {
+  top: 6px;
+  right: 80px;
+  bottom: auto;
+  left: 6px;
   width: auto;
 }
 
-.mini-player ~ .action-toasts .action-toast-message {
-  overflow-wrap: anywhere;
-  white-space: normal;
+body:has(.mini-player) .action-toast {
+  padding: 5px 6px 5px 8px;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+body:has(.mini-player) .action-toast:not(:last-child) {
+  display: none;
+}
+
+body:has(.mini-player) .action-toast-message {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 @media (forced-colors: active) {
@@ -206,6 +249,10 @@
     background: Highlight;
     border-color: Highlight;
     color: HighlightText;
+  }
+  .mini-player-update-dot {
+    background: Highlight;
+    forced-color-adjust: none;
   }
   .mini-player-progress {
     border: 1px solid CanvasText;

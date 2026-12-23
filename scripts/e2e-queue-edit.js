@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 
-import { fixtureCall, waitFor as pollFor } from "./e2e-helpers.js";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  fixtureCall,
+  leaveNoParkedQueue,
+  openQueueDrawer,
+  sleep,
+  waitFor as pollFor,
+} from "./e2e-helpers.js";
 
 const PLAYLIST_ID = "playlist-1";
 const PLAYER_TITLE = `document.querySelector(".player-bar .player-track-copy strong")?.textContent`;
@@ -40,43 +48,16 @@ function rebuildSettled(mark) {
   return `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark}).some((item) => item.type === "play")`;
 }
 
-/**
- * Makes sure the drawer shows `rowCount` rows, reopening it when it is closed.
- * The drawer has closed between phases in some runs with no edit made, so each
- * drawer-dependent step checks it and reopens it, and reports how often.
- */
-async function ensureDrawer(page, rowCount) {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (
-      await waitFor(
-        page,
-        `document.querySelectorAll(".queue-drawer .queue-list > li").length === ${rowCount}`,
-        1500,
-      )
-    ) {
-      return attempt;
-    }
-    await page.evaluate(`
-      if (!document.querySelector(".queue-drawer .queue-list")) {
-        document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-      }
-      return true;
-    `);
-  }
-  await waitFor(
-    page,
-    `document.querySelectorAll(".queue-drawer .queue-list > li").length === ${rowCount}`,
+/** Opens the drawer and waits until it shows `rowCount` rows. */
+async function showDrawerRows(page, rowCount) {
+  const open = await openQueueDrawer(page);
+  return (
+    open &&
+    (await waitFor(
+      page,
+      `document.querySelectorAll(".queue-drawer .queue-list > li").length === ${rowCount}`,
+    ))
   );
-  return 3;
-}
-
-async function openDrawer(page) {
-  await page.evaluate(`
-    if (!document.querySelector(".queue-drawer")) {
-      document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-    }
-    return true;
-  `);
 }
 
 /** Drawer song IDs in drawer order (MusicKit's order), history rows included. */
@@ -122,7 +103,7 @@ const DESCRIBE_NODE = `(node) => {
 }`;
 
 /** Exercises queue edits through the real drawer against the MusicKit fixture. */
-export async function runQueueEdit({ page, check }) {
+export async function runQueueEdit({ page, check, dataDir }) {
   await page.evaluate(`
     window.__ARLET_E2E_MUSIC__.reset();
     location.hash = "#/playlist/${PLAYLIST_ID}";
@@ -142,7 +123,7 @@ export async function runQueueEdit({ page, check }) {
     return true;
   `);
   const started = await waitFor(page, `${PLAYER_TITLE} === "Track A"`);
-  await openDrawer(page);
+  await openQueueDrawer(page);
   const drawerReady = await waitFor(page, `${DRAWER_ROWS}.length === 6`);
   check(
     "queue-edit drawer shows the full playlist queue",
@@ -201,7 +182,7 @@ export async function runQueueEdit({ page, check }) {
     page,
     `${SHUFFLE_BUTTON}?.getAttribute("aria-pressed") === "true"`,
   );
-  const drawerReopens2 = await ensureDrawer(page, 5);
+  await showDrawerRows(page, 5);
   const beforeShuffleRemove = await snapshotOf(page);
   const shuffledDrawer = await drawerIds(page);
   const mark2 = beforeShuffleRemove.transitions.length;
@@ -252,7 +233,7 @@ export async function runQueueEdit({ page, check }) {
     window.__ARLET_E2E_MUSIC__.configure({ nativeQueueEdit: true });
     return true;
   `);
-  const drawerReopens3 = await ensureDrawer(page, 4);
+  await showDrawerRows(page, 4);
   const beforeMove = await snapshotOf(page);
   const mark3 = beforeMove.transitions.length;
   const movedId = ids(beforeMove).at(-1);
@@ -286,7 +267,7 @@ export async function runQueueEdit({ page, check }) {
     window.__ARLET_E2E_MUSIC__.configure({ queueEditDelayMs: 400 });
     return true;
   `);
-  const drawerReopens4 = await ensureDrawer(page, 4);
+  await showDrawerRows(page, 4);
   const beforeAbort = await snapshotOf(page);
   const drawerBeforeAbort = await page.evaluate(
     `return Boolean(document.querySelector(".queue-drawer"));`,
@@ -388,12 +369,8 @@ export async function runQueueEdit({ page, check }) {
   // Phase 5, rebuild tier: history and the current song are locked, and Clear
   // keeps the current song playing. Native edits are off, so Clear rebuilds the
   // queue as history plus the current song.
-  // The drawer can close during the native edit above, so reopen it for the
-  // rebuild-tier checks and record that it was closed.
-  const drawerClosedBeforePhase5 = !(await page.evaluate(
-    `return Boolean(document.querySelector(".queue-drawer"));`,
-  ));
-  await openDrawer(page);
+  // The drawer can close during the native edit above, so open it again.
+  await openQueueDrawer(page);
   await waitFor(
     page,
     `${DRAWER_ROWS}.length === ${ids(await snapshotOf(page)).length}`,
@@ -412,7 +389,7 @@ export async function runQueueEdit({ page, check }) {
   const keptAfterClear = ids(beforeClear).slice(0, currentAtClear + 1);
   const mark5 = beforeClear.transitions.length;
   const cleared = await page.evaluate(`
-    const button = document.querySelector('button[aria-label="Clear up next"]');
+    const button = document.querySelector('button[aria-label="Clear Playing Next"]');
     if (!button || button.disabled) return false;
     button.click();
     return true;
@@ -440,14 +417,7 @@ export async function runQueueEdit({ page, check }) {
         beforeClear.queue.items[currentAtClear]?.title &&
       !sinceClear.some((item) => item.type === "pause") &&
       sinceClear.at(-1)?.type === "play",
-    {
-      keptAfterClear,
-      sinceClear,
-      drawerClosedBeforePhase5,
-      drawerReopens2,
-      drawerReopens3,
-      drawerReopens4,
-    },
+    { keptAfterClear, sinceClear },
   );
 
   // Phase 6: a pause during setQueue keeps the edit but does not resume audio.
@@ -791,4 +761,469 @@ export async function runQueueEdit({ page, check }) {
       setQueueDelayMs: 0,
     },
   ]);
+
+  await checkAutoplayEdits(page, check);
+  await checkClearAfterHandoff(page, check);
+  await checkClearOnRestoredQueue(page, check, dataDir);
+  await checkPlayLaterOnLongPlaylist(page, check);
+  await checkRemoveFocus(page, check);
+  await checkUnplayableRows(page, check, dataDir);
+}
+
+/** The queue position of the row whose Remove button has focus, or "heading". */
+const FOCUSED_REMOVE = `(() => {
+  const active = document.activeElement;
+  if (active?.matches(".queue-drawer h2")) return "heading";
+  if (active?.dataset?.queueAction !== "remove") return null;
+  return Number(active.closest(".queue-row-shell").getAttribute("data-context-queue-index"));
+})()`;
+
+/** Presses Remove with focus on it, as a keyboard or pointer press leaves it. */
+const removeAt = (page, index) =>
+  page.evaluate(`
+    const button = document.querySelector('.queue-drawer .queue-row-shell[data-context-queue-index="${index}"] [data-queue-action="remove"]');
+    button?.focus();
+    button?.click();
+    return Boolean(button);`);
+
+/**
+ * Failure modes: Remove drops focus to the page; focus lands on the wrong row;
+ * removing the last song leaves focus nowhere.
+ */
+async function checkRemoveFocus(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  const playing = await playFirstRow(page);
+  const opened = await showDrawerRows(page, 6);
+  const steps = [];
+  // Rows 1 to 5 are upcoming: a middle one, the last one, then the rest.
+  for (const [index, expected, rows] of [
+    [2, 2, 5],
+    [4, 3, 4],
+    [3, 2, 3],
+    [1, 1, 2],
+    [1, "heading", 1],
+  ]) {
+    const pressed = await removeAt(page, index);
+    const focused = await waitFor(
+      page,
+      `${DRAWER_ROWS}.length === ${rows} && ${FOCUSED_REMOVE} === ${JSON.stringify(expected)}`,
+    );
+    steps.push({
+      index,
+      expected,
+      pressed,
+      focused,
+      got: await page.evaluate(`return ${FOCUSED_REMOVE};`),
+    });
+    if (!focused) break;
+  }
+  check(
+    "Remove moves focus to the next row, else the previous one, else the drawer",
+    playing &&
+      opened &&
+      steps.length === 5 &&
+      steps.every((step) => step.pressed && step.focused),
+    steps,
+  );
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Close Playing Next"]')?.click(); return true;`,
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** Failure mode: a row for a song that cannot play is not marked as such. */
+async function checkUnplayableRows(page, check, dataDir) {
+  const file = path.join(dataDir, "playback-session.json");
+  try {
+    await fixtureCall(page, "reset");
+    // A save still waiting on its delay must not overwrite the seeded file.
+    await sleep(1500);
+    const item = (id, title, extra) => ({
+      id,
+      title,
+      artistName: "Fixture Artist",
+      resourceType: "library-songs",
+      durationMs: 180_000,
+      ...extra,
+    });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        schemaVersion: 1,
+        items: [
+          item("song-a", "Track A"),
+          item("song-c", "Track C", { playable: false }),
+          item("song-e", "Track E"),
+        ],
+        index: 0,
+        positionSeconds: 0,
+        savedAt: Date.now() - 60_000,
+      }),
+    );
+    await page.send("Page.reload", { ignoreCache: true });
+    const restored = await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__ && window.MusicKit?.getInstance?.()?.isAuthorized === true && ${PLAYER_TITLE} === "Track A"`,
+      30_000,
+    );
+    const opened = restored && (await showDrawerRows(page, 3));
+    const drawer = await page.evaluate(
+      `return [...document.querySelectorAll(".queue-drawer .queue-row-shell")].map((node) => node.getAttribute("data-context-playable"));`,
+    );
+    await page.evaluate(`
+      document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+      document.querySelector(".player-artwork-button")?.click();
+      return true;`);
+    await waitFor(
+      page,
+      `document.querySelectorAll(".now-playing-queue button").length === 2`,
+    );
+    const upNext = await page.evaluate(
+      `return [...document.querySelectorAll(".now-playing-queue button")].map((node) => node.getAttribute("data-context-playable"));`,
+    );
+    check(
+      "queue and Playing Next rows of a song that cannot play are marked",
+      opened &&
+        JSON.stringify(drawer) === JSON.stringify([null, "false", null]) &&
+        JSON.stringify(upNext) === JSON.stringify(["false", null]),
+      { restored, drawer, upNext },
+    );
+  } finally {
+    await page.evaluate(`
+      document.querySelector('.now-playing button[aria-label="Close Now Playing"]')?.click();
+      return true;`);
+    await leaveNoParkedQueue(page);
+  }
+}
+
+const CLEAR_BUTTON = `document.querySelector('button[aria-label="Clear Playing Next"]')`;
+const RELEASE_DELAY_MS = 60_000;
+
+const toastsOf = (page) =>
+  page.evaluate(
+    `return [...document.querySelectorAll(".action-toast-message")].map((node) => node.textContent ?? "");`,
+  );
+
+const dismissToasts = (page) =>
+  page.evaluate(`
+    for (const button of document.querySelectorAll('.action-toast button[aria-label="Dismiss"]')) {
+      button.click();
+    }
+    return true;
+  `);
+
+const editFailed = (toasts) =>
+  toasts.some((text) => /changed|reloaded|unavailable|queue/iu.test(text));
+
+const clickClear = (page) =>
+  page.evaluate(`
+    const button = ${CLEAR_BUTTON};
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  `);
+
+/** Plays playlist-1 from its first row. */
+async function playFirstRow(page) {
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await page.evaluate(
+    `location.hash = "#/playlist/${PLAYLIST_ID}"; return true;`,
+  );
+  await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero") && document.querySelectorAll(".library-track-row").length >= 6 && document.querySelector(".library-track-row")?.textContent.includes("Track A")`,
+  );
+  await page.evaluate(`
+    document.querySelectorAll(".library-track-row")[0]?.click();
+    return true;
+  `);
+  return waitFor(
+    page,
+    `${PLAYER_TITLE} === "Track A" && ${PLAY_LABEL} === "Pause"`,
+  );
+}
+
+/**
+ * Failure modes: Move down on the last user song swaps it into the Autoplay
+ * section, or Move up pulls a song out of it; a native Clear keeps the upcoming
+ * user songs, drops the Autoplay songs, or reports an edit that worked as failed.
+ */
+async function checkAutoplayEdits(page, check) {
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    { autoplayStation: "ok", nativeQueueEdit: true },
+  ]);
+  const autoplayBefore = await page.evaluate(`
+    const instance = window.MusicKit.getInstance();
+    const before = instance.autoplayEnabled === true;
+    instance.autoplayEnabled = true;
+    return before;
+  `);
+  const playing = await playFirstRow(page);
+  await openQueueDrawer(page);
+  const autoplayShown = await waitFor(
+    page,
+    `document.querySelectorAll(".queue-autoplay-list > li").length > 0 && ${DRAWER_ROWS}.length === 6`,
+  );
+  const disabledAt = (index, action) =>
+    page.evaluate(
+      `return document.querySelectorAll(".queue-drawer .queue-list > li")[${index}]?.querySelector('[data-queue-action="${action}"]')?.disabled ?? null;`,
+    );
+  const lastDown = await disabledAt(5, "down");
+  const beforeLastDown = await disabledAt(4, "down");
+  check(
+    "Move down is disabled on the last user song before the Autoplay songs",
+    playing && autoplayShown && lastDown === true && beforeLastDown === false,
+    { playing, autoplayShown, lastDown, beforeLastDown },
+  );
+
+  // A user song after the Autoplay songs, which only a queue splice can make.
+  await page.evaluate(`
+    const instance = window.MusicKit.getInstance();
+    const moved = instance.queue.splice(1, 1);
+    instance.queue.splice(instance.queueItems.length, 0, moved);
+    return true;
+  `);
+  const movedRow = await waitFor(
+    page,
+    `Number(document.querySelectorAll(".queue-drawer .queue-list > li")[5]?.querySelector(".queue-row-shell")?.getAttribute("data-context-queue-index")) > 6`,
+  );
+  const afterAutoplayUp = await disabledAt(5, "up");
+  check(
+    "Move up is disabled on a song that follows an upcoming Autoplay song",
+    movedRow && afterAutoplayUp === true,
+    { movedRow, afterAutoplayUp },
+  );
+
+  await dismissToasts(page);
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Next song"]')?.click(); return true;`,
+  );
+  await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.index === 1`,
+  );
+  const before = await snapshotOf(page);
+  const autoplayIds = new Set(before.queue.autoplay.ids);
+  const expected = ids(before).filter(
+    (id, index) => index <= before.queue.index || autoplayIds.has(id),
+  );
+  const mark = before.transitions.length;
+  const clicked = await clickClear(page);
+  const cleared = await waitFor(
+    page,
+    `JSON.stringify(window.__ARLET_E2E_MUSIC__.snapshot().queue.items.map((item) => item.id)) === ${JSON.stringify(JSON.stringify(expected))}`,
+  );
+  await sleep(500);
+  const after = await snapshotOf(page);
+  const toasts = await toastsOf(page);
+  check(
+    "a native Clear keeps history, the current song and Autoplay songs without an error",
+    clicked &&
+      cleared &&
+      autoplayIds.size > 0 &&
+      after.queue.index === before.queue.index &&
+      after.queue.autoplay.ids.length === autoplayIds.size &&
+      !after.transitions.slice(mark).some((item) => item.type === "setQueue") &&
+      !editFailed(toasts),
+    { expected, ids: ids(after), toasts },
+  );
+  await page.evaluate(
+    `window.MusicKit.getInstance().autoplayEnabled = ${autoplayBefore}; return true;`,
+  );
+  await fixtureCall(page, "configure", [
+    { autoplayStation: "refused", nativeQueueEdit: false },
+  ]);
+}
+
+/**
+ * Failure mode: Clear on a queue handed off after a pause reports success and
+ * removes nothing, so Play brings the upcoming songs back.
+ */
+async function checkClearAfterHandoff(page, check) {
+  await fixtureCall(page, "reset");
+  const playing = await playFirstRow(page);
+  const mark = (await snapshotOf(page)).transitions.length;
+  await page.evaluate(`
+    const native = window.setTimeout;
+    window.__ARLET_QUEUE_EDIT_SET_TIMEOUT__ = native;
+    window.setTimeout = (callback, delay, ...rest) =>
+      native(callback, delay === ${RELEASE_DELAY_MS} ? 50 : delay, ...rest);
+    document.querySelector(".play-button")?.click();
+    return true;
+  `);
+  const handedOff = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark}).some((item) => item.type === "stop")`,
+  );
+  await page.evaluate(`
+    window.setTimeout = window.__ARLET_QUEUE_EDIT_SET_TIMEOUT__;
+    delete window.__ARLET_QUEUE_EDIT_SET_TIMEOUT__;
+    return true;
+  `);
+  await dismissToasts(page);
+  const opened = await showDrawerRows(page, 6);
+  const clicked = await clickClear(page);
+  const cleared = await waitFor(page, `${DRAWER_ROWS}.length === 1`);
+  const resumeMark = (await snapshotOf(page)).transitions.length;
+  await page.evaluate(
+    `document.querySelector(".play-button")?.click(); return true;`,
+  );
+  const resumed = await waitFor(page, rebuildSettled(resumeMark));
+  const after = await snapshotOf(page);
+  const toasts = await toastsOf(page);
+  check(
+    "Clear on a handed-off queue removes the upcoming songs for good",
+    playing &&
+      handedOff &&
+      opened &&
+      clicked &&
+      cleared &&
+      resumed &&
+      sameIds(ids(after), ["song-a"]) &&
+      !editFailed(toasts),
+    { handedOff, cleared, ids: ids(after), toasts },
+  );
+}
+
+/** Failure mode: Clear on a queue restored at start-up leaves it as it was. */
+async function checkClearOnRestoredQueue(page, check, dataDir) {
+  await fixtureCall(page, "reset");
+  // A save still waiting on its delay must not overwrite the seeded file.
+  await sleep(1500);
+  const item = (id, title) => ({
+    id,
+    title,
+    artistName: "Fixture Artist",
+    resourceType: "library-songs",
+    durationMs: 180_000,
+  });
+  fs.writeFileSync(
+    path.join(dataDir, "playback-session.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      items: [
+        item("song-a", "Track A"),
+        item("song-c", "Track C"),
+        item("song-e", "Track E"),
+      ],
+      index: 1,
+      positionSeconds: 0,
+      savedAt: Date.now() - 60_000,
+    }),
+  );
+  await page.send("Page.reload", { ignoreCache: true });
+  const restored = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__ && window.MusicKit?.getInstance?.()?.isAuthorized === true && ${PLAYER_TITLE} === "Track C"`,
+    30_000,
+  );
+  const opened = restored && (await showDrawerRows(page, 3));
+  const clicked = opened && (await clickClear(page));
+  const cleared =
+    clicked && (await waitFor(page, `${DRAWER_ROWS}.length === 2`));
+  await page.evaluate(
+    `document.querySelector(".play-button")?.click(); return true;`,
+  );
+  const resumed = cleared && (await waitFor(page, rebuildSettled(0)));
+  const after = await snapshotOf(page);
+  check(
+    "Clear on a queue restored at start-up drops the upcoming songs",
+    restored &&
+      opened &&
+      cleared &&
+      resumed &&
+      sameIds(ids(after), ["song-c"]) &&
+      !editFailed(await toastsOf(page)),
+    { restored, cleared, ids: ids(after) },
+  );
+}
+
+const REST_NOTE = `(document.querySelector(".queue-rest-note")?.textContent ?? "")`;
+
+/**
+ * Failure modes: Play later on a playlist still loading its songs puts the song
+ * after the ones already queued, or ahead of pages that arrive afterwards.
+ */
+async function checkPlayLaterOnLongPlaylist(page, check) {
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    { delayPaths: ["playlist-big/tracks?offset="], delayMs: 1500 },
+  ]);
+  // The menu reads the playlist page by page; a visited detail page would hand
+  // Play every song at once.
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await fixtureCall(page, "selectContext", [
+    { id: "playlist-big", kind: "playlist", source: "library" },
+  ]);
+  await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="play-now"]:not(:disabled)')`,
+  );
+  await page.evaluate(
+    `document.querySelector('.context-menu [data-menu-item="play-now"]')?.click(); return true;`,
+  );
+  await openQueueDrawer(page);
+  // 16 less big-0001, which cannot stream, plus the first refill of 100.
+  const firstRefill = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length === 115`,
+    15_000,
+  );
+  await fixtureCall(page, "selectContext", ["song-e"]);
+  await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="play-later"]:not(:disabled)')`,
+  );
+  await page.evaluate(
+    `document.querySelector('.context-menu [data-menu-item="play-later"]')?.click(); return true;`,
+  );
+  await sleep(300);
+  const queuedEarly = ids(await snapshotOf(page)).includes("song-e");
+  // 1,200 songs less the dropped one and the 115 queued, plus the added one.
+  const pagesIn = await waitFor(
+    page,
+    `${REST_NOTE}.includes("1,085 more songs")`,
+    20_000,
+  );
+  // Selecting near the end of the queue makes it add the next 100 songs.
+  for (let round = 0; round < 14; round += 1) {
+    const length = await page.evaluate(`
+      const instance = window.MusicKit.getInstance();
+      const length = instance.queueItems.length;
+      await instance.changeToMediaAtIndex(length - 10);
+      return length;
+    `);
+    if (length >= 1200) break;
+    await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length > ${length}`,
+    );
+  }
+  const drained = await snapshotOf(page);
+  const order = ids(drained);
+  check(
+    "Play later on a long playlist adds the song after the whole playlist",
+    firstRefill &&
+      !queuedEarly &&
+      pagesIn &&
+      order.length === 1200 &&
+      order.at(-1) === "song-e" &&
+      order.at(-2) === "big-1199",
+    {
+      firstRefill,
+      queuedEarly,
+      pagesIn,
+      total: order.length,
+      end: order.slice(-3),
+    },
+  );
+  await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+  await fixtureCall(page, "reset");
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    location.hash = "#/home";
+    return true;
+  `);
 }

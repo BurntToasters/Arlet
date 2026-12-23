@@ -53,9 +53,3 @@ export function createTauriEnvironmentAdapter(
 ): () => Promise<NativeDiagnosticsInfo> {
   return () => call<NativeDiagnosticsInfo>("get_app_info");
 }
-
-export function createMusicDiagnosticAdapter(
-  call: DiagnosticsInvoke = invoke,
-): () => Promise<string> {
-  return () => call<string>("open_music_diagnostic");
-}

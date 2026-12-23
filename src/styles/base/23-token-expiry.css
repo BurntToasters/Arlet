@@ -36,8 +36,8 @@
 .token-expiry-notice > button[aria-label="Dismiss"] {
   display: grid;
   flex: none;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-xs);

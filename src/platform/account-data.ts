@@ -9,8 +9,8 @@ const FENCE_VERSION = 1;
 let memoryBlocked = new Set<AccountDataCategory>();
 let storageFailedClosed = false;
 let fenceRevision = 0;
-/** Categories blocked before the oldest outstanding lease, restored when all cancel. */
-let baselineBlocked: Set<AccountDataCategory> | undefined;
+/** The fence before the oldest outstanding lease, restored when all cancel. */
+let baseline: Fence | undefined;
 /** Outstanding popup leases that may still cancel back to the baseline. */
 const outstandingLeases = new Set<number>();
 let nextLeaseId = 0;
@@ -20,8 +20,17 @@ export interface AccountDataInvalidation {
   readonly id: number;
 }
 
-interface StoredFence {
+interface Fence {
   blocked: Set<AccountDataCategory>;
+  /**
+   * The part of `blocked` that only a still-open sign-in window fenced. No
+   * account change is known for it, so a restart decides it instead of
+   * clearing it.
+   */
+  pending: Set<AccountDataCategory>;
+}
+
+interface StoredFence extends Fence {
   valid: boolean;
 }
 
@@ -38,7 +47,14 @@ function storage(): Storage {
 
 function readStoredFence(): StoredFence {
   const raw = storage().getItem(FENCE_KEY);
-  if (raw === null) return { blocked: new Set(), valid: true };
+  const unreadable = (): StoredFence => ({
+    blocked: allCategories(),
+    pending: new Set(),
+    valid: false,
+  });
+  if (raw === null) {
+    return { blocked: new Set(), pending: new Set(), valid: true };
+  }
   try {
     const value: unknown = JSON.parse(raw);
     if (
@@ -52,24 +68,37 @@ function readStoredFence(): StoredFence {
         ACCOUNT_DATA_CATEGORIES.some((category) => category === item),
       )
     ) {
-      return { blocked: allCategories(), valid: false };
+      return unreadable();
     }
+    const blocked = new Set(value.blocked as AccountDataCategory[]);
+    // Anything odd in `pending` counts as committed, which clears the data.
+    const pending: unknown = "pending" in value ? value.pending : undefined;
     return {
-      blocked: new Set(value.blocked as AccountDataCategory[]),
+      blocked,
+      pending: new Set(
+        Array.isArray(pending)
+          ? [...blocked].filter((category) => pending.includes(category))
+          : [],
+      ),
       valid: true,
     };
   } catch {
-    return { blocked: allCategories(), valid: false };
+    return unreadable();
   }
 }
 
-function writeFence(blocked: ReadonlySet<AccountDataCategory>): void {
+function writeFence(
+  blocked: ReadonlySet<AccountDataCategory>,
+  pending: ReadonlySet<AccountDataCategory> = new Set(),
+): void {
   const ordered = ACCOUNT_DATA_CATEGORIES.filter((category) =>
     blocked.has(category),
   );
+  const waiting = ordered.filter((category) => pending.has(category));
   const serialized = JSON.stringify({
     version: FENCE_VERSION,
     blocked: ordered,
+    ...(waiting.length > 0 ? { pending: waiting } : {}),
   });
   try {
     const store = storage();
@@ -115,11 +144,22 @@ export function beginAccountDataInvalidation(
   const previous = stored.valid
     ? unionCategories(stored.blocked, memoryBlocked)
     : allCategories();
+  const committed = new Set(
+    [...previous].filter(
+      (category) => !stored.valid || !stored.pending.has(category),
+    ),
+  );
   const blocked = unionCategories(previous, new Set(categories));
   const lease: AccountDataInvalidation = { id: ++nextLeaseId };
-  writeFence(blocked);
+  writeFence(
+    blocked,
+    new Set([...blocked].filter((category) => !committed.has(category))),
+  );
   if (outstandingLeases.size === 0) {
-    baselineBlocked = new Set(previous);
+    baseline = {
+      blocked: new Set(previous),
+      pending: new Set(stored.pending),
+    };
   }
   outstandingLeases.add(lease.id);
   return lease;
@@ -135,21 +175,61 @@ export function cancelAccountDataInvalidation(
 ): void {
   if (!outstandingLeases.delete(invalidation.id)) return;
   if (outstandingLeases.size > 0) return;
-  const baseline = baselineBlocked;
-  baselineBlocked = undefined;
+  const restored = baseline;
+  baseline = undefined;
   if (storageFailedClosed) return;
-  writeFence(new Set(baseline ?? allCategories()));
+  writeFence(restored?.blocked ?? allCategories(), restored?.pending);
 }
 
 /**
  * Drops every outstanding lease without unblocking anything. Called once
  * authorization succeeds or explicit sign-out starts, so a late failure from
  * an older popup cannot restore an earlier fence; only a successful
- * completeAccountDataClear may unblock afterwards.
+ * completeAccountDataClear may unblock afterwards. Nothing stays pending: a
+ * restart now clears what is still fenced.
  */
 export function commitAccountDataInvalidation(): void {
   outstandingLeases.clear();
-  baselineBlocked = undefined;
+  baseline = undefined;
+  if (storageFailedClosed) return;
+  let stored: StoredFence;
+  try {
+    stored = readStoredFence();
+  } catch {
+    memoryBlocked = allCategories();
+    storageFailedClosed = true;
+    throw new Error("Account data fence could not be read reliably.");
+  }
+  if (stored.valid && stored.pending.size > 0) writeFence(stored.blocked);
+}
+
+/**
+ * Decides a fence left pending by a process that stopped with a sign-in window
+ * open. `unchanged` restores the state from before the window; otherwise the
+ * categories become committed and the caller must clear them. Returns the
+ * categories decided.
+ */
+export function settlePendingAccountData(
+  unchanged: boolean,
+): AccountDataCategory[] {
+  if (storageFailedClosed || outstandingLeases.size > 0) return [];
+  let stored: StoredFence;
+  try {
+    stored = readStoredFence();
+  } catch {
+    return [];
+  }
+  if (!stored.valid || stored.pending.size === 0) return [];
+  writeFence(
+    new Set(
+      [...stored.blocked].filter(
+        (category) => !unchanged || !stored.pending.has(category),
+      ),
+    ),
+  );
+  return ACCOUNT_DATA_CATEGORIES.filter((category) =>
+    stored.pending.has(category),
+  );
 }
 
 /**
@@ -181,8 +261,9 @@ export function completeAccountDataClear(category: AccountDataCategory): void {
   }
   const blocked = new Set(stored.blocked);
   blocked.delete(category);
-  writeFence(blocked);
-  baselineBlocked?.delete(category);
+  writeFence(blocked, stored.pending);
+  baseline?.blocked.delete(category);
+  baseline?.pending.delete(category);
 }
 
 /** Returns true on malformed, unavailable, or outstanding fences. */
@@ -208,9 +289,10 @@ export function isAccountDataBlocked(category: AccountDataCategory): boolean {
 }
 
 /**
- * Lists the categories a readable, valid stored fence still blocks. An
- * unreadable, malformed, or failed-closed fence lists none, so a caller never
- * releases data on a guess. Read-only.
+ * Lists the categories a readable, valid stored fence blocks for a committed
+ * account change; pending ones are left out. An unreadable, malformed, or
+ * failed-closed fence lists none, so a caller never releases data on a guess.
+ * Read-only.
  */
 export function storedBlockedAccountData(): AccountDataCategory[] {
   if (storageFailedClosed) return [];
@@ -226,8 +308,8 @@ export function storedBlockedAccountData(): AccountDataCategory[] {
   ) {
     return [];
   }
-  return ACCOUNT_DATA_CATEGORIES.filter((category) =>
-    stored.blocked.has(category),
+  return ACCOUNT_DATA_CATEGORIES.filter(
+    (category) => stored.blocked.has(category) && !stored.pending.has(category),
   );
 }
 

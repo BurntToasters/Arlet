@@ -2,8 +2,71 @@
 export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
 
 /**
- * Live MusicKit surface (MusicKit JS v3 3.2526.0; docs/TESTING.md "MusicKit
- *   parity"). window.MusicKit.PlayerRepeatMode is { none: 0, one: 1, all: 2 }
+ * Every request control with the value reset() leaves it at. snapshot().controls has the same keys, and the runner
+ * compares the two whole objects after each scenario, so add each new control to both.
+ */
+export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
+  albumCatalogTwin: false,
+  artworkGrid: false,
+  artworkTemplate: "",
+  autoplayStation: "refused",
+  bigPlaylistDuplicate: null,
+  cleanSongIds: [],
+  delayMs: 800,
+  delayPaths: [],
+  delayTerms: {},
+  detailsSkipLookup: false,
+  emptyTracks404: false,
+  explicitSongIds: [],
+  failNextLibraryPage: null,
+  failNextPlaylistAdd: null,
+  failPaths: [],
+  genreStationPageSize: 0,
+  hangAuthorize: false,
+  hideQueueSplice: false,
+  holdPlayLater: false,
+  holdPlaylistAdd: false,
+  holdSeek: false,
+  holdSetQueue: false,
+  librarySize: 0,
+  libraryView: false,
+  longLabelDescription: false,
+  nativeQueueEdit: false,
+  otherAccount: false,
+  pinArtListExpired: false,
+  playlistPrepended: false,
+  queueEditDelayMs: 0,
+  ratings: {},
+  rejectAuthorize: false,
+  rejectMeStatus: 0,
+  rejectPaths: [],
+  rejectPlay: false,
+  rejectPlayLater: 0,
+  rejectPlayTimes: 0,
+  rejectQueryKeys: [],
+  rejectSetQueue: false,
+  rejectSkip: false,
+  repeatLibraryCursor: false,
+  repeatPlaylistCursor: false,
+  repeatViewCursor: false,
+  replay: "data",
+  restricted: false,
+  selectStops: true,
+  setQueueDelayMs: 0,
+  startUnauthorized: false,
+  startupBitrate: 256,
+  subscription: true,
+  subscriptionDelayMs: 0,
+  tenThousandPlaylist: false,
+  unplayableIds: [],
+  unratedIds: [],
+  unresolvedIds: [],
+});
+
+/**
+ * Live MusicKit surface (MusicKit JS v3 3.2646.0 for queue removal and shuffle,
+ *   3.2526.0 for the rest; docs/TESTING.md "MusicKit parity").
+ *   window.MusicKit.PlayerRepeatMode is { none: 0, one: 1, all: 2 }
  *   with the reverse names too. PlayerShuffleMode is { off: 0, songs: 1 } with
  *   reverse names, and PlaybackBitrate is { STANDARD: 64, HIGH: 256 } with
  *   reverse names. PlaybackStates holds live numbers: none 0, loading 1,
@@ -29,10 +92,14 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   Setting shuffleMode to a new value records the add order in
  *   queue.unshuffledIds, shuffles or unshuffles the queue, moves the position
  *   to the playing song, then emits queueItemsDidChange, queuePositionDidChange
- *   (only when the position moved) and shuffleModeDidChange. shuffle = true or
- *   false is a write-only alias for shuffleMode 1 or 0. Native splice, playNext
- *   and playLater keep unshuffledIds in step; a splice does not move the queue
- *   index or refuse the playing song, as live spliceQueueItems does.
+ *   (only when the position moved) and shuffleModeDidChange. Turning shuffle on
+ *   with 0 or 1 user songs reorders nothing and emits only shuffleModeDidChange
+ *   (live shuffleQueue returns early). shuffle = true or false is a write-only
+ *   alias for shuffleMode 1 or 0. Native splice, playNext and playLater keep
+ *   unshuffledIds in step. A splice that removes a song drops every copy of its
+ *   ID from unshuffledIds, then inserts the added IDs at start (live
+ *   queueModifiedHandler). A splice does not move the queue index or refuse the
+ *   playing song, as live spliceQueueItems does.
  *   While shuffle is on, Next, Previous and a finished song walk the queue in
  *   order (honouring repeat). Shuffles draw from a PRNG seeded with
  *   MUSIC_FIXTURE_SEED and re-seeded by reset(). Duplicate IDs follow
@@ -184,6 +251,8 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   per genre: no genre gets chart-song (30), genre 14 pop-chart (12) and
  *   genre 21 rock-chart (3). Only the no-genre and 14 charts carry the
  *   cityCharts and dailyGlobalTopCharts shelves; 21 never does.
+ * configure({ genreStationPageSize: n }) pages a genre's stations n at a time
+ * with `next`; 0 (the default) sends them all at once.
  * Station genres sg-pop (ra.genre-pop-1 with url, ra.genre-pop-2 without)
  *   and sg-rock (ra.genre-rock-1).
  * cur.discovery-fixture (curators) and apple.discovery-fixture
@@ -191,9 +260,10 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  * pl.discovery-curated-1, -curated-2, pl.discovery-apple-1, and the
  *   featured playlists: 2 songs each, with a curator relationship.
  * Request controls: configure({ delayTerms: { pol: 1200 } }) delays a
- *   suggestions term; configure({ rejectQueryKeys: ["views"] }) rejects any
- *   request carrying that query key; configure({ repeatViewCursor: true })
- *   makes every page after the first point at itself. configure({
+ *   suggestions term; configure({ rejectQueryKeys: ["views"] }) refuses any
+ *   request carrying that query key as Apple refuses a query: an MKError with
+ *   status 400, the shape failPaths throws; configure({ repeatViewCursor:
+ *   true }) makes every page after the first point at itself. configure({
  *   failNextLibraryPage: { path: "playlist-big/tracks?offset=300" } }) fails
  *   the next GET whose path contains `path` (once unless once is false).
  *   configure({ rejectSkip: true }) rejects every skipToNextItem() call until
@@ -278,6 +348,7 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   configure({ libraryView: true }) pages 120 library songs (titles, album
  *   and artist names, dateAdded, contentRating on some), serves six playlists
  *   (two named "Sunday Drive") and a "Road Trip" folder holding two of them.
+ *   Each of the six opens with two songs, so the app can re-read one it changed.
  *   configure({ ratings: { "library-albums:<id>": 1 } }) replaces the rating
  *   map; reset() clears it and libraryView.
  *   configure({ repeatLibraryCursor: true }) makes every library list page
@@ -347,11 +418,41 @@ export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
  *   with no parent the entry is unchanged. GET
  *   /v1/me/library/playlist-folders/{id}/children lists the items created under
  *   that parent in this session, after the seed children.
+ *
+ * Failures and holds (all cleared by reset()):
+ *   configure({ failPaths: [{ path, status, retryAfter, times, method }] })
+ *   replaces the list. A request whose path contains path (and whose method
+ *   matches, when given) rejects with an MKError: errorCode, data.status and
+ *   data.headers.get("Retry-After") (retryAfter in seconds). It fails times
+ *   times (default 1), then answers as usual. The song lookup inside setQueue,
+ *   playNext and playLater matches as GET /v1/catalog/us/songs?ids=a,b, which
+ *   the app's own catalog reads never send (they pass ids as a query object).
+ *   snapshot().failPathHits lists each hit as { path, method, status, at }.
+ *   configure({ rejectPlayLater: n }) rejects the next n playLater() calls
+ *   (transition playLaterRejected). configure({ holdPlayLater: true }) leaves
+ *   playLater() pending until it is set false; snapshot().playLaterHeld counts
+ *   them, and reset() drops them without touching the new queue.
+ *   configure({ emptyTracks404: true }) answers GET .../playlists/{id}/tracks
+ *   of a playlist with no songs with Apple's 404 (error code 40403). The
+ *   include=tracks detail read still answers an empty page.
+ *   A rejected sign-in (configure({ rejectAuthorize: true })) puts up
+ *   #musickit-dialog unless MusicKit was configured with suppressErrorDialog,
+ *   as live does; reset() removes it.
+ *   configure({ unratedIds }) removes contentRating from those songs in every
+ *   response and queue item, and GET /v1/catalog/us/songs?ids= returns them.
+ *
+ * Storefront: GET /v1/storefronts/us lists supportedLanguageTags and
+ *   defaultLanguageTag, so the app adds l= to catalog reads.
+ *
+ * Unhandled requests: a request no route answers gets { data: [] } and is
+ *   recorded in snapshot().unhandledRequests as "METHOD path". The list is kept
+ *   in localStorage across reset() and reloads, and the runner fails the run on
+ *   any entry. EMPTY_ROUTES names the routes allowed to answer empty, and why.
  */
 
 // The page receives this function as text, so the seed is passed in as an
 // argument (see musicFixtureSource) rather than read from module scope.
-function installMusicKitFixture(fixtureSeed) {
+function installMusicKitFixture(fixtureSeed, controlNames) {
   if (window.__ARLET_E2E_MUSIC__) return;
 
   const PLAYING = 2;
@@ -530,7 +631,7 @@ function installMusicKitFixture(fixtureSeed) {
   const trackWithoutArtwork = track("song-no-art", "Track Without Artwork");
   delete trackWithoutArtwork.attributes.artwork;
 
-  // Library song for Get Info. Its catalog twin is numeric, so the app reads it
+  // Library song for Get info. Its catalog twin is numeric, so the app reads it
   // through the catalog route; it is served by id only, not in any list.
   const getInfoSong = track("get-info-song", "Info Track", "Fixture Album");
   getInfoSong.attributes.playParams = {
@@ -734,6 +835,18 @@ function installMusicKitFixture(fixtureSeed) {
     setQueueDelayMs: 0,
     // Test-only: serves playlist-big row `to` under row `from`'s ID.
     bigPlaylistDuplicate: null,
+    // Failure and hold controls (header comment).
+    failPaths: [],
+    failPathHits: [],
+    rejectPlayLater: 0,
+    holdPlayLater: false,
+    playLaterReleases: [],
+    // Bumped by reset(), so a held call released by it leaves the new queue alone.
+    generation: 0,
+    emptyTracks404: false,
+    genreStationPageSize: 0,
+    unratedIds: [],
+    unhandled: [],
     holdSetQueue: false,
     setQueueReleases: [],
     // Cumulative setQueue() entries; a delayed call is observable from here.
@@ -743,6 +856,8 @@ function installMusicKitFixture(fixtureSeed) {
     // Keyed `${type}:${id}`, e.g. `library-songs:song-a`; values are 1 or -1.
     ratings: {},
     libraryAdds: [],
+    // The playlist changed on another device; see its tracks route.
+    playlistPrepended: false,
     // Library playlists created through the fixture, with their saved tracks.
     createdPlaylists: [],
     nextCreatedPlaylistId: 1,
@@ -796,6 +911,13 @@ function installMusicKitFixture(fixtureSeed) {
     authorizeReleases: [],
     configureOptions: null,
   };
+  // Failure mode: a control with a default but no initial value reads as
+  // undefined after a page reload, so it looks changed by the last scenario.
+  for (const name of controlNames) {
+    if (state[name] === undefined) {
+      throw new Error(`Fixture control has no initial value: ${name}`);
+    }
+  }
   // Lets the oldest held authorize() calls finish through the normal path.
   const releaseHeldAuthorize = (count = Infinity) => {
     const releases = state.authorizeReleases.splice(0, count);
@@ -807,6 +929,10 @@ function installMusicKitFixture(fixtureSeed) {
     const releases = state.playlistAddReleases.splice(0);
     for (const release of releases) release();
     return releases.length;
+  };
+  const releaseHeldPlayLater = () => {
+    const releases = state.playLaterReleases.splice(0);
+    for (const release of releases) release();
   };
   const releaseHeldSetQueue = () => {
     const releases = state.setQueueReleases.splice(0);
@@ -990,6 +1116,11 @@ function installMusicKitFixture(fixtureSeed) {
   // carries, which is where the app reads queue artwork from.
   const withFixtureRating = (item) => {
     if (!item.attributes) return item;
+    if (state.unratedIds.includes(item.id)) {
+      const unrated = { ...item.attributes };
+      delete unrated.contentRating;
+      return { ...item, attributes: unrated };
+    }
     const contentRating = state.explicitSongIds.includes(item.id)
       ? "explicit"
       : state.cleanSongIds.includes(item.id)
@@ -2310,6 +2441,53 @@ function installMusicKitFixture(fixtureSeed) {
       ],
     };
   };
+  // The shape of a live MKError for a refused request: the status is on data,
+  // and data carries the Response headers.
+  const musicKitError = (status, retryAfter, errors) => {
+    const code =
+      {
+        401: "UNAUTHORIZED_ERROR",
+        403: "ACCESS_DENIED",
+        404: "NOT_FOUND",
+        429: "QUOTA_EXCEEDED",
+        503: "SERVICE_UNAVAILABLE",
+      }[status] ?? (status >= 500 ? "SERVER_ERROR" : "UNKNOWN_ERROR");
+    const error = new Error(String(status));
+    error.name = code;
+    error.errorCode = code;
+    error.data = {
+      status,
+      headers: {
+        get: (name) =>
+          String(name).toLowerCase() === "retry-after" &&
+          retryAfter !== undefined
+            ? String(retryAfter)
+            : null,
+      },
+      ...(errors ? { errors } : {}),
+    };
+    return error;
+  };
+  // The MKError for a request a failPaths entry matches, or undefined. A used-up
+  // entry leaves the list, so snapshot().controls shows only pending failures.
+  const takeFailure = (method, pathText) => {
+    const index = state.failPaths.findIndex(
+      (entry) =>
+        pathText.includes(entry.path) &&
+        (entry.method === undefined || entry.method === method),
+    );
+    if (index === -1) return undefined;
+    const entry = state.failPaths[index];
+    entry.times -= 1;
+    if (entry.times <= 0) state.failPaths.splice(index, 1);
+    state.failPathHits.push({
+      path: pathText,
+      method,
+      status: entry.status,
+      at: Date.now(),
+    });
+    return musicKitError(entry.status, entry.retryAfter);
+  };
   // A wrong filter[year] is refused whatever configure({ replay }) says.
   const fixtureHttpError = (status, code) => {
     const error = new Error(String(status));
@@ -2524,7 +2702,7 @@ function installMusicKitFixture(fixtureSeed) {
       releaseDate: "2026-03-01",
       contentRating: "explicit",
     },
-    // Get Info's catalog twin for get-info-song: a numeric ID, as Apple sends.
+    // Get info's catalog twin for get-info-song: a numeric ID, as Apple sends.
     1700000001: {
       name: "Info Track",
       trackNumber: 1,
@@ -2584,7 +2762,7 @@ function installMusicKitFixture(fixtureSeed) {
     }
     return resource;
   };
-  // include=albums links the song's catalog album; Get Info reads it.
+  // include=albums links the song's catalog album; Get info reads it.
   const catalogSongWithIncludes = (id, params) => {
     const resource = catalogSongResource(id);
     if (listParam(params.include).includes("albums")) {
@@ -2695,15 +2873,18 @@ function installMusicKitFixture(fixtureSeed) {
         ? activityResponse(id, params)
         : { data: [] };
     }
+    // Unknown ids are left out, as Apple does.
     if (pathname === "/v1/catalog/us/songs" && params.ids !== undefined) {
-      const ids = listParam(params.ids).filter((id) =>
-        Object.hasOwn(CATALOG_SONGS, id),
-      );
-      if (ids.length) {
-        return {
-          data: ids.map((id) => catalogSongWithIncludes(id, params)),
-        };
-      }
+      return {
+        data: listParam(params.ids).flatMap((id) => {
+          if (Object.hasOwn(CATALOG_SONGS, id)) {
+            return [catalogSongWithIncludes(id, params)];
+          }
+          return state.unratedIds.includes(id)
+            ? [{ ...clone(resource(id)), type: "songs" }]
+            : [];
+        }),
+      };
     }
     if (pathname === "/v1/catalog/us/albums/cat-album-1") {
       return { data: [catalogAlbumResource(params)] };
@@ -2955,7 +3136,16 @@ function installMusicKitFixture(fixtureSeed) {
       /^\/v1\/catalog\/us\/station-genres\/([^/]+)\/stations$/u,
     );
     if (stationRoute) {
-      return { data: (DISCOVERY_STATIONS[stationRoute[1]] ?? []).map(clone) };
+      const stations = DISCOVERY_STATIONS[stationRoute[1]] ?? [];
+      if (!state.genreStationPageSize) return { data: stations.map(clone) };
+      // Paged by `next`, as Apple pages a genre's stations.
+      return pageResponse(
+        stations,
+        pathname,
+        {},
+        pagingOf(params, 0, 100).offset,
+        state.genreStationPageSize,
+      );
     }
     if (pathname === "/v1/catalog/us/playlists" && params.ids !== undefined) {
       const ids = listParam(params.ids);
@@ -3545,6 +3735,89 @@ function installMusicKitFixture(fixtureSeed) {
       : undefined;
   };
 
+  const US_STOREFRONT = {
+    id: "us",
+    type: "storefronts",
+    attributes: {
+      name: "United States",
+      defaultLanguageTag: "en-US",
+      supportedLanguageTags: [
+        "en-US",
+        "es-MX",
+        "zh-Hans-CN",
+        "zh-Hant-TW",
+        "fr-FR",
+        "ko",
+        "pt-BR",
+        "vi",
+        "ar",
+        "ru",
+        "uk",
+      ],
+    },
+  };
+
+  // Routes scenarios reach that have nothing to serve, each with the reason.
+  const EMPTY_ROUTES = [
+    [
+      /^\/v1\/me\/library\/(albums|artists|recently-added)$/u,
+      "the seed library has none",
+    ],
+    [/^\/v1\/me\/library\/search$/u, "no library match for other terms"],
+    [
+      /^\/v1\/me\/recent\/(radio-stations|played\/tracks)$/u,
+      "nothing was played on the fixture account",
+    ],
+    [/^\/v1\/catalog\/us\/stations$/u, "no stations without artworkGrid"],
+    [
+      /^\/v1\/catalog\/us\/albums\/nav-album(\/tracks)?$/u,
+      "song navigation only checks that the album route opens",
+    ],
+    [
+      /^\/v1\/catalog\/us\/albums\/cat-album-1\/tracks$/u,
+      "Get info reads this album, not its songs",
+    ],
+    [
+      /^\/v1\/me\/library\/albums\/library-album-discover\/tracks$/u,
+      "discovery checks the album header only",
+    ],
+    [
+      /^\/v1\/me\/library\/artists\/nav-(artist-one|empty)\/albums$/u,
+      "these library artists have no library albums",
+    ],
+    [
+      /^\/v1\/me\/library\/playlists\/playlist-pin-(art|nocover)\/tracks$/u,
+      "the pinned playlists have no songs",
+    ],
+    [
+      /^\/v1\/me\/library\/playlists\/(playlist-pin-(valid|missing)|p\.e2eResetPin)$/u,
+      "seeded pins that Apple does not know",
+    ],
+  ];
+
+  // Kept in localStorage so reloads and reset() cannot lose an unhandled request.
+  const UNHANDLED_KEY = "arlet-e2e-unhandled";
+  const unhandledRequests = () => {
+    let stored = [];
+    try {
+      stored = JSON.parse(localStorage.getItem(UNHANDLED_KEY) ?? "[]");
+    } catch {
+      // Storage is unavailable or unreadable; this page's list still counts.
+    }
+    return [...new Set([...stored, ...state.unhandled])];
+  };
+  const noteUnhandled = (method, pathname) => {
+    state.unhandled.push(`${method} ${pathname}`);
+    try {
+      localStorage.setItem(
+        UNHANDLED_KEY,
+        JSON.stringify(unhandledRequests().slice(0, 200)),
+      );
+    } catch {
+      // Storage is unavailable; snapshot() still reports this page's list.
+    }
+  };
+
   const responseFor = (path, call = { method: "GET" }) => {
     const pathname = String(path).split("?", 1)[0];
     const mutation =
@@ -3562,6 +3835,9 @@ function installMusicKitFixture(fixtureSeed) {
     if (extras !== undefined) return extras;
     if (pathname === "/v1/me/storefront") {
       return { data: [{ id: "us", type: "storefronts" }] };
+    }
+    if (pathname === "/v1/storefronts/us") {
+      return { data: [clone(US_STOREFRONT)] };
     }
     // `include=tracks` carries the first track page in `relationships.tracks`,
     // with the same `next` as the tracks endpoint, so callers page on as before.
@@ -3610,6 +3886,19 @@ function installMusicKitFixture(fixtureSeed) {
       return createdPlaylist.tracks
         ? createdPlaylistTracksPage(createdPlaylist.playlist, path)
         : itemResponse(createdPlaylist.playlist.resource);
+    }
+    // The app re-reads a playlist after adding songs to it.
+    const [, viewId, viewTracks] =
+      pathname.match(
+        /^\/v1\/me\/library\/playlists\/(lv-pl-\d+)(\/tracks)?$/u,
+      ) ?? [];
+    const viewPlaylist =
+      state.libraryView &&
+      libraryViewPlaylists.find((entry) => entry.id === viewId);
+    if (viewPlaylist) {
+      return viewTracks
+        ? { data: [librarySong(0), librarySong(1)].map(clone) }
+        : itemResponse(viewPlaylist);
     }
     if (pathname === "/v1/me/library/playlists/playlist-1") {
       return state.otherAccount ? { data: [] } : itemResponse(playlist);
@@ -3881,7 +4170,25 @@ function installMusicKitFixture(fixtureSeed) {
         results: { songs: { data: topSongItems.map(clone) }, ...extras },
       };
     }
+    if (!EMPTY_ROUTES.some(([route]) => route.test(pathname))) {
+      noteUnhandled(call.method ?? "GET", pathname);
+    }
     return { data: [] };
+  };
+
+  // configure({ unratedIds }): those songs carry no rating in any response.
+  const withoutRatings = (value) => {
+    if (!state.unratedIds.length || value === undefined) return value;
+    const copy = clone(value);
+    const visit = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (state.unratedIds.includes(node.id)) {
+        delete node.attributes?.contentRating;
+      }
+      for (const child of Object.values(node)) visit(child);
+    };
+    visit(copy);
+    return copy;
   };
 
   // MusicKit v3 callers pass the method and body under `fetchOptions`.
@@ -3908,11 +4215,12 @@ function installMusicKitFixture(fixtureSeed) {
     state.requests.push(request);
     const pathText = String(path);
     const params = requestParams(pathText, request);
-    const shouldReject =
-      state.rejectPaths.some((entry) => pathText.includes(String(entry))) ||
-      state.rejectQueryKeys.some((key) =>
-        Object.prototype.hasOwnProperty.call(params, key),
-      );
+    const shouldReject = state.rejectPaths.some((entry) =>
+      pathText.includes(String(entry)),
+    );
+    const refusedQuery = state.rejectQueryKeys.some((key) =>
+      Object.prototype.hasOwnProperty.call(params, key),
+    );
     const delay = state.delayPaths.some((entry) =>
       pathText.includes(String(entry)),
     );
@@ -3932,6 +4240,18 @@ function installMusicKitFixture(fixtureSeed) {
     if (shouldReject) {
       request.error = `Fixture request rejected: ${pathText}`;
       throw new Error(request.error);
+    }
+    if (refusedQuery) {
+      const refusal = musicKitError(400);
+      request.error = refusal.message;
+      request.status = 400;
+      throw refusal;
+    }
+    const failure = takeFailure(request.method, pathText);
+    if (failure) {
+      request.error = failure.message;
+      request.status = failure.data.status;
+      throw failure;
     }
     const failingPage = state.failNextLibraryPage;
     if (
@@ -3998,7 +4318,28 @@ function installMusicKitFixture(fixtureSeed) {
       request.status = replayFailure.status;
       throw error;
     }
-    const response = templateArtwork(responseFor(pathText, request));
+    const response = withoutRatings(
+      templateArtwork(responseFor(pathText, request)),
+    );
+    // Apple answers 404, not an empty page, for the tracks of an empty playlist.
+    if (
+      state.emptyTracks404 &&
+      request.method === "GET" &&
+      /\/playlists\/[^/]+\/tracks$/u.test(pathText.split("?", 1)[0]) &&
+      !response?.data?.length
+    ) {
+      const error = musicKitError(404, undefined, [
+        {
+          status: "404",
+          code: "40403",
+          title: "Resource Not Found",
+          detail: "No related resources found for tracks",
+        },
+      ]);
+      request.error = error.message;
+      request.status = 404;
+      throw error;
+    }
     request.completedAt = Date.now();
     request.response = clone(response);
     // MusicKit v3 `api.music` resolves to an envelope around the JSON body.
@@ -4133,13 +4474,15 @@ function installMusicKitFixture(fixtureSeed) {
       throw new Error(`Fixture queue splice unavailable: ${start}`);
     }
     const removed = state.queue.splice(start, deleteCount, ...items);
-    // The live splice applies the same arguments to the add-order IDs, so a
-    // repeated song loses only the occurrence at `start`, not every copy.
-    state.unshuffledIds.splice(
-      start,
-      deleteCount,
-      ...items.map((item) => item.id),
-    );
+    // Live drops every copy of a removed ID from the add-order list, then
+    // inserts the added IDs at `start`.
+    if (removed.length > 0) {
+      const gone = new Set(removed.map((item) => item.id));
+      state.unshuffledIds = state.unshuffledIds.filter((id) => !gone.has(id));
+    }
+    if (items.length > 0) {
+      state.unshuffledIds.splice(start, 0, ...items.map((item) => item.id));
+    }
     if (removed.length > 0) {
       state.transitions.push({
         type: "nativeRemove",
@@ -4176,6 +4519,14 @@ function installMusicKitFixture(fixtureSeed) {
     const lookedUp = !(
       state.detailsSkipLookup && Array.isArray(options?.items)
     );
+    // MusicKit's own lookup can be refused too (configure({ failPaths })).
+    if (lookedUp && itemIds.length > 0) {
+      const failure = takeFailure(
+        "GET",
+        `/v1/catalog/us/songs?ids=${itemIds.join(",")}`,
+      );
+      if (failure) throw failure;
+    }
     const missing = lookedUp
       ? itemIds.filter((id) => state.unresolvedIds.includes(id))
       : [];
@@ -4293,6 +4644,21 @@ function installMusicKitFixture(fixtureSeed) {
       const playingId = currentItem()?.id;
       const oldPosition = queueRecord.position;
       state.shuffleMode = value;
+      // Live shuffleQueue returns early with 0 or 1 user songs, so nothing is
+      // spliced and only the mode event fires.
+      const reorders =
+        value !== PlayerShuffleMode.songs ||
+        queueRecord.userAddedItems.length > 1;
+      if (!reorders) {
+        state.transitions.push({
+          type: "shuffleMode",
+          mode: value,
+          index: queueRecord.position,
+          id: currentItem()?.id ?? null,
+        });
+        emit(events.shuffleModeDidChange, value);
+        return;
+      }
       if (value === PlayerShuffleMode.songs) shuffleQueue();
       else unshuffleQueue();
       // Live quirk, on purpose (docs/TESTING.md "Shuffle model"): live sets the
@@ -4401,6 +4767,11 @@ function installMusicKitFixture(fixtureSeed) {
           popup: true,
           rejected: true,
         });
+        if (state.configureOptions?.suppressErrorDialog !== true) {
+          const dialog = document.createElement("div");
+          dialog.id = "musickit-dialog";
+          document.body.append(dialog);
+        }
         const error = new Error("Fixture sign-in window closed");
         error.errorCode = "AUTHORIZATION_ERROR";
         error.reason = "AUTHORIZATION_ERROR";
@@ -4613,6 +4984,19 @@ function installMusicKitFixture(fixtureSeed) {
           "Appending to the Queue is not supported for this type of playback",
         );
       }
+      if (state.holdPlayLater) {
+        const generation = state.generation;
+        await new Promise((resolve) => state.playLaterReleases.push(resolve));
+        if (generation !== state.generation) return;
+      }
+      if (state.rejectPlayLater > 0) {
+        state.rejectPlayLater -= 1;
+        state.transitions.push({
+          type: "playLaterRejected",
+          ids: [...itemIds],
+        });
+        throw new Error("Fixture playLater rejected");
+      }
       // Live appendToQueue splices at appendTargetIndex, before autoplay songs.
       // Add order only tracks user songs, so the IDs go on the end of it.
       const start = queueRecord.appendTargetIndex;
@@ -4685,6 +5069,51 @@ function installMusicKitFixture(fixtureSeed) {
       }
       if (Object.prototype.hasOwnProperty.call(options, "rejectPaths")) {
         state.rejectPaths = [...(options.rejectPaths ?? [])];
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "failPaths")) {
+        state.failPaths = (options.failPaths ?? []).map((entry) => {
+          const status = Number(entry?.status);
+          if (!entry?.path || !Number.isInteger(status) || status < 400) {
+            throw new Error(
+              "Fixture failPaths needs a path and an error status",
+            );
+          }
+          return {
+            path: String(entry.path),
+            status,
+            times: Math.max(1, Math.floor(Number(entry.times ?? 1)) || 1),
+            ...(entry.retryAfter === undefined
+              ? {}
+              : { retryAfter: Number(entry.retryAfter) }),
+            ...(entry.method
+              ? { method: String(entry.method).toUpperCase() }
+              : {}),
+          };
+        });
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "rejectPlayLater")) {
+        state.rejectPlayLater = Math.max(
+          0,
+          Math.floor(Number(options.rejectPlayLater)) || 0,
+        );
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "holdPlayLater")) {
+        state.holdPlayLater = options.holdPlayLater === true;
+        if (!state.holdPlayLater) releaseHeldPlayLater();
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(options, "genreStationPageSize")
+      ) {
+        state.genreStationPageSize = Math.max(
+          0,
+          Math.floor(Number(options.genreStationPageSize) || 0),
+        );
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "emptyTracks404")) {
+        state.emptyTracks404 = options.emptyTracks404 === true;
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "unratedIds")) {
+        state.unratedIds = [...(options.unratedIds ?? [])].map(String);
       }
       if (
         Object.prototype.hasOwnProperty.call(options, "failNextLibraryPage")
@@ -4922,6 +5351,16 @@ function installMusicKitFixture(fixtureSeed) {
     reset() {
       state.requests.length = 0;
       state.transitions.length = 0;
+      state.generation += 1;
+      state.failPaths = [];
+      state.failPathHits = [];
+      state.rejectPlayLater = 0;
+      state.holdPlayLater = false;
+      releaseHeldPlayLater();
+      state.emptyTracks404 = false;
+      state.genreStationPageSize = 0;
+      state.unratedIds = [];
+      document.getElementById?.("musickit-dialog")?.remove();
       state.contextTarget = undefined;
       state.delayPaths = [];
       state.rejectPaths = [];
@@ -5329,9 +5768,31 @@ function installMusicKitFixture(fixtureSeed) {
         apiGeneration,
         authorizeHeld: state.authorizeReleases.length,
         playlistAddHeld: state.playlistAddReleases.length,
+        playLaterHeld: state.playLaterReleases.length,
+        failPathHits: clone(state.failPathHits),
+        unhandledRequests: unhandledRequests(),
         // Request controls a scenario can leave set; the runner's isolation
-        // guard compares them with the defaults after each scenario.
+        // guard compares them with FIXTURE_CONTROL_DEFAULTS after each one.
         controls: {
+          albumCatalogTwin: state.albumCatalogTwin,
+          artworkGrid: state.artworkGrid,
+          artworkTemplate: state.artworkTemplate,
+          detailsSkipLookup: state.detailsSkipLookup,
+          emptyTracks404: state.emptyTracks404,
+          genreStationPageSize: state.genreStationPageSize,
+          failPaths: clone(state.failPaths),
+          hideQueueSplice: state.hideQueueSplice,
+          holdPlayLater: state.holdPlayLater,
+          librarySize: state.librarySize,
+          libraryView: state.libraryView,
+          nativeQueueEdit: state.nativeQueueEdit,
+          playlistPrepended: state.playlistPrepended,
+          ratings: clone(state.ratings),
+          rejectPlayLater: state.rejectPlayLater,
+          setQueueDelayMs: state.setQueueDelayMs,
+          unplayableIds: clone(state.unplayableIds),
+          unratedIds: clone(state.unratedIds),
+          unresolvedIds: clone(state.unresolvedIds),
           holdSetQueue: state.holdSetQueue,
           holdSeek: state.holdSeek,
           hangAuthorize: state.hangAuthorize,
@@ -5425,4 +5886,4 @@ function installMusicKitFixture(fixtureSeed) {
   }
 }
 
-export const musicFixtureSource = `(${installMusicKitFixture.toString()})(${JSON.stringify(MUSIC_FIXTURE_SEED)});`;
+export const musicFixtureSource = `(${installMusicKitFixture.toString()})(${JSON.stringify(MUSIC_FIXTURE_SEED)}, ${JSON.stringify(Object.keys(FIXTURE_CONTROL_DEFAULTS))});`;

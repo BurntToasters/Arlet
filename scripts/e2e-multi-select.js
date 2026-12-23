@@ -5,7 +5,7 @@
 //    fixture transitions, and the queue is unchanged.
 
 // 2. The selection follows click order, not list order. The clicks run in
-//    the order 9, 2, 5. Checked by "Play Next queues the selection in list
+//    the order 9, 2, 5. Checked by "Play next queues the selection in list
 //    order" and by the POST body check.
 
 // 3. Shift+click plays, or selects only its two ends instead of the range.
@@ -23,8 +23,8 @@
 //    context menu lists only the bulk actions" and "unselected row keeps the
 //    single menu".
 
-// 7. Add to Playlist does not open the picker, or posts the wrong ids.
-//    Checked by "Add to Playlist posts exactly the selection in list order".
+// 7. Add to playlist does not open the picker, or posts the wrong ids.
+//    Checked by "Add to playlist posts exactly the selection in list order".
 
 // 8. The drag payload is wrong, the sidebar takes a catalog pin, a library pin
 //    refuses the drop, or the highlight sticks after a drop. Checked by "drag
@@ -36,6 +36,11 @@
 
 // 10. A plain click no longer plays a single song after the selection work.
 //     Checked by "plain click on an unselected row plays that song".
+
+// 12. Bulk Favorite sends every request at once, reports each song, or sends
+//     songs already favorited again. Checked by "bulk Favorite sends a few
+//     requests at a time and reports once" and "bulk Favorite skips songs
+//     already favorited".
 
 // 11. Cleanup leaves a pin, the library view flag or the selection behind for
 //     the next scenario. Cleanup runs in finally and writes the results file.
@@ -58,6 +63,7 @@ const LIST_ORDER = [2, 5, 9].map(songId);
 const RANGE = [10, 11, 12, 13, 14].map(songId);
 const UNSELECTED = songId(30);
 const PLAIN_CLICK = songId(70);
+const BULK = Array.from({ length: 12 }, (_, index) => songId(40 + index));
 // "Bravo Hits" is the editable library playlist the picker lists.
 const PLAYLIST_ID = "lv-pl-06";
 const PLAYLIST_NAME = "Bravo Hits";
@@ -195,6 +201,102 @@ const menuEntries = (page) =>
     }));
   `);
 
+const toastTexts = (page) =>
+  page.evaluate(`
+    return [...document.querySelectorAll(".action-toast-message")].map((node) => node.textContent);
+  `);
+
+const dismissToasts = (page) =>
+  page.evaluate(`
+    for (const button of document.querySelectorAll(".action-toast button")) button.click();
+    return true;
+  `);
+
+const ratingPuts = (requests) =>
+  requests.filter(
+    (request) =>
+      request.method === "PUT" && request.path.startsWith("/v1/me/ratings/"),
+  );
+
+/** The most requests that were waiting on Apple at the same moment. */
+const mostAtOnce = (requests) =>
+  Math.max(
+    0,
+    ...requests.map(
+      (request) =>
+        requests.filter(
+          (other) =>
+            other.startedAt <= request.startedAt &&
+            (other.completedAt ?? Infinity) > request.startedAt,
+        ).length,
+    ),
+  );
+
+async function bulkFavorite(page, record) {
+  await clickRow(page, BULK[0], { ctrlKey: true });
+  await clickRow(page, BULK.at(-1), { shiftKey: true });
+  const selected = await waitFor(
+    page,
+    `document.querySelector(".selection-count")?.textContent === ${q(`${BULK.length} selected`)}`,
+  );
+  await dismissToasts(page);
+  await fixtureCall(page, "configure", [
+    { delayPaths: ["/v1/me/ratings/"], delayMs: 300 },
+  ]);
+  try {
+    let mark = (await snapshot(page)).requests.length;
+    await page.evaluate(
+      `document.querySelector('[data-selection-action="favorite"]').click(); return true;`,
+    );
+    const added = `Added ${BULK.length} items to Favorites.`;
+    await waitFor(
+      page,
+      `document.querySelector(".action-toasts")?.textContent.includes(${q(added)})`,
+      15_000,
+    );
+    const puts = ratingPuts((await snapshot(page)).requests.slice(mark));
+    const sentIds = puts.map((request) =>
+      decodeURIComponent(request.path.split("/").at(-1)),
+    );
+    const atOnce = mostAtOnce(puts);
+    const toasts = await toastTexts(page);
+    record(
+      "bulk Favorite sends a few requests at a time and reports once",
+      selected &&
+        sameIds([...sentIds].sort(), BULK) &&
+        atOnce > 1 &&
+        atOnce <= 4 &&
+        sameIds(toasts, [added]),
+      { selected, sent: sentIds.length, atOnce, toasts },
+    );
+
+    await dismissToasts(page);
+    mark = (await snapshot(page)).requests.length;
+    await rightClickRow(page, BULK[3]);
+    const item = `document.querySelector('.context-menu [data-menu-item="favorite"]')`;
+    const offered = await waitFor(
+      page,
+      `${item}?.textContent.includes(${q(`Favorite ${BULK.length} songs`)})`,
+    );
+    if (offered) await page.evaluate(`${item}.click(); return true;`);
+    const unchanged = await waitFor(
+      page,
+      `document.querySelector(".action-toasts")?.textContent.includes("Nothing to change.")`,
+    );
+    const again = ratingPuts((await snapshot(page)).requests.slice(mark));
+    record(
+      "bulk Favorite skips songs already favorited",
+      offered && unchanged && again.length === 0,
+      { offered, unchanged, sentAgain: again.length },
+    );
+  } finally {
+    await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+    await dismissToasts(page);
+  }
+  await focusRow(page, BULK[0]);
+  await pressKey(page, "Escape");
+}
+
 export async function runMultiSelect({ page, check, artifactDir }) {
   const results = [];
   const record = (name, passed, details) => {
@@ -213,7 +315,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
     const loaded = await openSongs(page);
     if (!loaded) throw new Error("Songs list did not load all 120 rows.");
 
-    // A plain click starts playback, so the queue has songs for Play Next.
+    // A plain click starts playback, so the queue has songs for Play next.
     await clickRow(page, songId(0));
     await waitFor(
       page,
@@ -250,7 +352,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
       },
     );
 
-    // Play Next: the three songs go after the current one, in list order.
+    // Play next: the three songs go after the current one, in list order.
     const beforeNext = (await snapshot(page)).transitions.length;
     const beforeQueue = (await snapshot(page)).queue;
     await page.evaluate(
@@ -272,7 +374,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
       .slice(insertedAt, insertedAt + 3);
     const stillSelected = await selectionState(page);
     record(
-      "Play Next queues the selection in list order",
+      "Play next queues the selection in list order",
       sameIds(nextInsertion?.ids, LIST_ORDER) &&
         sameIds(queuedAfterCurrent, LIST_ORDER) &&
         afterQueue.items.length === beforeQueue.items.length + 3 &&
@@ -351,7 +453,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
     rightClickRow(page, songId(5));
     const bulkReady = await waitFor(
       page,
-      `document.querySelector('.context-menu [data-menu-item="play-next"]')?.textContent.includes("Play 3 Songs Next")`,
+      `document.querySelector('.context-menu [data-menu-item="play-next"]')?.textContent.includes("Play 3 songs next")`,
       10_000,
     );
     await sleep(300);
@@ -373,9 +475,9 @@ export async function runMultiSelect({ page, check, artifactDir }) {
     record(
       "bulk context menu lists only the bulk actions",
       bulkReady &&
-        bulkLabels["play-later"] === "Play 3 Songs Later" &&
-        bulkLabels["add-to-playlist"] === "Add 3 Songs to Playlist…" &&
-        bulkLabels.favorite === "Favorite 3 Songs" &&
+        bulkLabels["play-later"] === "Play 3 songs later" &&
+        bulkLabels["add-to-playlist"] === "Add 3 songs to playlist…" &&
+        bulkLabels.favorite === "Favorite 3 songs" &&
         bulkClean,
       { bulkItems },
     );
@@ -399,13 +501,13 @@ export async function runMultiSelect({ page, check, artifactDir }) {
         singleLabels["play-now"] === "Play now" &&
         singleLabels["play-next"] === "Play next" &&
         singleLabels.favorite === "Favorite" &&
-        !singleItems.some((item) => item.label.includes("Songs")),
+        !singleItems.some((item) => item.label.includes("songs")),
       { singleItems },
     );
     await pressKey(page, "Escape", { onDocument: true });
     await waitFor(page, `!document.querySelector(".context-menu")`);
 
-    // Add to Playlist from the bar: the picker opens and the POST carries the selection.
+    // Add to playlist from the bar: the picker opens and the POST carries the selection.
     const addSince = (await snapshot(page)).requests.length;
     await page.evaluate(
       `document.querySelector('[data-selection-action="add-to-playlist"]').click(); return true;`,
@@ -435,7 +537,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
       );
     const addedIds = (addRequest?.body?.data ?? []).map((ref) => ref.id);
     record(
-      "Add to Playlist posts exactly the selection in list order",
+      "Add to playlist posts exactly the selection in list order",
       pickerShown && addPosted && sameIds(addedIds, LIST_ORDER),
       { pickerShown, addedIds, request: addRequest?.path },
     );
@@ -592,8 +694,10 @@ export async function runMultiSelect({ page, check, artifactDir }) {
       { state: afterLeave },
     );
 
+    await bulkFavorite(page, record);
+
     // Album pages (LibraryDetailView) select too: two songs clicked out of
-    // order go to Play Later in album order, and Escape clears them.
+    // order go to Play later in album order, and Escape clears them.
     await page.evaluate(`location.hash = "#/album/album-1"; return true;`);
     const albumReady = await waitFor(
       page,
@@ -625,7 +729,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
       `!document.querySelector(".selection-bar")`,
     );
     record(
-      "album page: ctrl-click selects, Play Later queues in album order, Escape clears",
+      "album page: ctrl-click selects, Play later queues in album order, Escape clears",
       albumReady &&
         albumBar &&
         sameIds(later?.ids, ["album-a", "album-c"]) &&

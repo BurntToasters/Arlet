@@ -3,10 +3,12 @@ import { getState, setQueueSnapshot } from "../state.ts";
 import {
   acquireShuffleModeOverride,
   changeToMediaAtIndex,
+  latestSeek,
   latestTransportIntent,
   queueOptionsForTracks,
   readPlaybackModes,
   seekToTime,
+  setProviderQueue,
   syncMusicKitQueue,
 } from "./player.ts";
 import { keptStartIndex, withResolvableTracks } from "./unresolved.ts";
@@ -198,7 +200,7 @@ export function planClear(
   if (runs.length === 0) return undefined;
   return {
     next: queue.filter(
-      (track, position) => position <= current || !track.autoplay,
+      (track, position) => position <= current || track.autoplay === true,
     ),
     // A rebuild keeps history and the current song; MusicKit tops up autoplay.
     rebuildNext: queue.slice(0, current + 1),
@@ -282,12 +284,11 @@ async function rebuildQueue(
 ): Promise<{ queue: Track[]; index: number }> {
   if (!isCurrent()) throw new Error("Queue edit is no longer current.");
   if (!canSelectIndex(instance)) {
-    throw new Error(
-      "Editing the queue is not available in this MusicKit runtime.",
-    );
+    throw new Error("Changing Playing Next is not available right now.");
   }
   const wasPlaying = instance.playbackState === MusicKit.PlaybackStates.playing;
   const intentAtStart = latestTransportIntent().generation;
+  const seekAtStart = latestSeek().generation;
   const shuffled = readPlaybackModes(instance).shuffleMode === "songs";
   // Live MusicKit reshuffles the whole queue on every setQueue while its
   // shuffle is on, which would corrupt the explicit order. The override holds
@@ -297,18 +298,21 @@ async function rebuildQueue(
     ? acquireShuffleModeOverride(instance, false, { restoreOnRelease: false })
     : undefined;
   if (shuffled && !releaseShuffleOverride) {
-    throw new Error("Shuffle must be off to edit the queue in this runtime.");
+    throw new Error("Turn off Shuffle to change Playing Next.");
   }
   let applied: { queue: Track[]; index: number } = { queue: [...next], index };
   try {
     const { entries, skipped } = await withResolvableTracks(
       next,
       async (attempt) => {
-        if (!isCurrent()) {
-          throw new Error("Queue edit is no longer current.");
-        }
-        await instance.setQueue(
+        await setProviderQueue(
+          instance,
           queueOptionsForTracks(attempt.map((entry) => entry.track)),
+          () => {
+            if (!isCurrent()) {
+              throw new Error("Queue edit is no longer current.");
+            }
+          },
         );
       },
       isCurrent,
@@ -321,11 +325,16 @@ async function rebuildQueue(
     };
     if (!(await changeToMediaAtIndex(instance, applied.index))) {
       throw new Error(
-        "Selecting a song in the MusicKit queue is not available in this runtime.",
+        "Selecting a song in Playing Next is not available right now.",
       );
     }
     if (!isCurrent()) throw new Error("Queue edit is no longer current.");
-    await seekToTime(instance, positionSeconds);
+    // A seek made while the queue was rebuilt is the newer position.
+    const seek = latestSeek();
+    await seekToTime(
+      instance,
+      seek.generation === seekAtStart ? positionSeconds : seek.seconds,
+    );
   } finally {
     releaseShuffleOverride?.();
   }

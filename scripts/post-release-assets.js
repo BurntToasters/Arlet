@@ -341,8 +341,8 @@ export function finalizeReleaseAssets({
     // repository-local, or symlinked destination must leave `release/` intact.
     resolveMirrorPaths(releaseDir, destination);
   }
-  cleanReleaseArtifacts(releaseDir);
   if (!destination) {
+    cleanReleaseArtifacts(releaseDir);
     logger.log(
       skippedBetaMirror
         ? `Cleaned release assets without mirroring (beta version ${version}; set OVERRIDE_BETA_MIRROR_SKIP=1 to force).`
@@ -356,6 +356,8 @@ export function finalizeReleaseAssets({
     };
   }
   const copiedEntries = copyReleaseAssets(releaseDir, destination, { logger });
+  // Only after the verified copy: a failed one must leave the build session resumable.
+  cleanReleaseArtifacts(releaseDir);
   logger.log(
     `Mirrored and verified ${copiedEntries} cleaned release entries to: ${path.resolve(destination)}`,
   );

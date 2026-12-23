@@ -31,6 +31,7 @@ test("Rust toolchain is pinned to one exact version everywhere", () => {
   for (const file of [
     ".github/workflows/ci.yml",
     ".github/workflows/musickit-canary.yml",
+    ".github/workflows/weekly-checks.yml",
   ]) {
     const workflow = read(file);
     assert.doesNotMatch(workflow, /RUST_VERSION/u, `${file} uses a pin env`);
@@ -76,8 +77,8 @@ test("Node and npm update environment versions fail closed at exact boundaries",
   assert.equal(isSupportedNodeVersion("24.22.0"), false);
   assert.equal(isSupportedNodeVersion("24.22.1"), true);
   assert.equal(isSupportedNodeVersion("25.99.99"), false);
-  assert.equal(isSupportedNodeVersion("26.12.9"), false);
-  assert.equal(isSupportedNodeVersion("26.13.0"), true);
+  assert.equal(isSupportedNodeVersion("26.15.0"), false);
+  assert.equal(isSupportedNodeVersion("26.15.1"), true);
   assert.equal(isSupportedNodeVersion("27.0.0"), true);
   assert.throws(() => parseVersion("latest"), /Invalid semantic version/);
 });

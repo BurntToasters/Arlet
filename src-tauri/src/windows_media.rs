@@ -153,16 +153,35 @@ mod platform {
         ISystemMediaTransportControlsInterop, RoGetActivationFactory,
     };
 
+    /// Dropping it removes the handlers added so far, so a setup that fails
+    /// half way leaves none behind for the retry to double.
     struct Session {
         controls: SystemMediaTransportControls,
-        button_token: i64,
-        position_token: i64,
-        shuffle_token: i64,
-        repeat_token: i64,
+        button_token: Option<i64>,
+        position_token: Option<i64>,
+        shuffle_token: Option<i64>,
+        repeat_token: Option<i64>,
         /// Title, artist, album, and artwork last shown. A pause or a mode
         /// change leaves them alone, so Windows is not made to clear the
         /// overlay and fetch the artwork again.
         display_key: Option<String>,
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if let Some(token) = self.button_token {
+                let _ = self.controls.RemoveButtonPressed(token);
+            }
+            if let Some(token) = self.position_token {
+                let _ = self.controls.RemovePlaybackPositionChangeRequested(token);
+            }
+            if let Some(token) = self.shuffle_token {
+                let _ = self.controls.RemoveShuffleEnabledChangeRequested(token);
+            }
+            if let Some(token) = self.repeat_token {
+                let _ = self.controls.RemoveAutoRepeatModeChangeRequested(token);
+            }
+        }
     }
 
     /// True when the display text or artwork differs from what is shown.
@@ -224,6 +243,14 @@ mod platform {
             return Ok(existing.controls.clone());
         }
         let controls = controls_for_window(window).map_err(|error| error.to_string())?;
+        let mut pending = Session {
+            controls: controls.clone(),
+            button_token: None,
+            position_token: None,
+            shuffle_token: None,
+            repeat_token: None,
+            display_key: None,
+        };
         let app = window.app_handle().clone();
         let button_app = app.clone();
         let handler: TypedEventHandler<
@@ -252,9 +279,11 @@ mod platform {
                 Ok(())
             },
         );
-        let button_token = controls
-            .ButtonPressed(&handler)
-            .map_err(|error| error.to_string())?;
+        pending.button_token = Some(
+            controls
+                .ButtonPressed(&handler)
+                .map_err(|error| error.to_string())?,
+        );
 
         let position_app = app.clone();
         let position_handler: TypedEventHandler<
@@ -275,9 +304,11 @@ mod platform {
                 Ok(())
             },
         );
-        let position_token = controls
-            .PlaybackPositionChangeRequested(&position_handler)
-            .map_err(|error| error.to_string())?;
+        pending.position_token = Some(
+            controls
+                .PlaybackPositionChangeRequested(&position_handler)
+                .map_err(|error| error.to_string())?,
+        );
 
         let shuffle_app = app.clone();
         let shuffle_handler: TypedEventHandler<
@@ -296,9 +327,11 @@ mod platform {
                 Ok(())
             },
         );
-        let shuffle_token = controls
-            .ShuffleEnabledChangeRequested(&shuffle_handler)
-            .map_err(|error| error.to_string())?;
+        pending.shuffle_token = Some(
+            controls
+                .ShuffleEnabledChangeRequested(&shuffle_handler)
+                .map_err(|error| error.to_string())?,
+        );
 
         let repeat_app = app.clone();
         let repeat_handler: TypedEventHandler<
@@ -321,18 +354,13 @@ mod platform {
                 Ok(())
             },
         );
-        let repeat_token = controls
-            .AutoRepeatModeChangeRequested(&repeat_handler)
-            .map_err(|error| error.to_string())?;
+        pending.repeat_token = Some(
+            controls
+                .AutoRepeatModeChangeRequested(&repeat_handler)
+                .map_err(|error| error.to_string())?,
+        );
 
-        *guard = Some(Session {
-            controls: controls.clone(),
-            button_token,
-            position_token,
-            shuffle_token,
-            repeat_token,
-            display_key: None,
-        });
+        *guard = Some(pending);
         Ok(controls)
     }
 
@@ -423,10 +451,11 @@ mod platform {
 
     /// Updates only an existing session; a timeline alone never creates one.
     pub fn timeline(payload: TimelinePayload) -> Result<(), String> {
-        let Some((position, duration)) = super::timeline_ticks(payload) else {
-            return Ok(());
-        };
-        super::set_known_duration(payload.duration_seconds);
+        // No duration (a live stream) means no timeline, so the last song's
+        // range and position must not stay.
+        let ticks = super::timeline_ticks(payload);
+        super::set_known_duration(ticks.map_or(0.0, |_| payload.duration_seconds));
+        let (position, duration) = ticks.unwrap_or((0, 0));
         let controls = match session()
             .lock()
             .map_err(|_| "Windows media session lock poisoned".to_string())?
@@ -435,6 +464,15 @@ mod platform {
             Some(existing) => existing.controls.clone(),
             None => return Ok(()),
         };
+        publish_timeline(&controls, position, duration)
+    }
+
+    /// Sends the range and position in ticks; all zero removes the timeline.
+    fn publish_timeline(
+        controls: &SystemMediaTransportControls,
+        position: i64,
+        duration: i64,
+    ) -> Result<(), String> {
         let span = |ticks: i64| TimeSpan { Duration: ticks };
         let properties =
             SystemMediaTransportControlsTimelineProperties::new().map_err(|e| e.to_string())?;
@@ -482,6 +520,7 @@ mod platform {
             .map_err(|error| error.to_string())?;
         display.ClearAll().map_err(|error| error.to_string())?;
         display.Update().map_err(|error| error.to_string())?;
+        publish_timeline(&controls, 0, 0)?;
         controls
             .SetPlaybackStatus(MediaPlaybackStatus::Stopped)
             .map_err(|error| error.to_string())?;
@@ -502,16 +541,6 @@ mod platform {
                     .controls
                     .SetPlaybackStatus(MediaPlaybackStatus::Stopped);
                 let _ = existing.controls.SetIsEnabled(false);
-                let _ = existing.controls.RemoveButtonPressed(existing.button_token);
-                let _ = existing
-                    .controls
-                    .RemovePlaybackPositionChangeRequested(existing.position_token);
-                let _ = existing
-                    .controls
-                    .RemoveShuffleEnabledChangeRequested(existing.shuffle_token);
-                let _ = existing
-                    .controls
-                    .RemoveAutoRepeatModeChangeRequested(existing.repeat_token);
             }
         }
     }

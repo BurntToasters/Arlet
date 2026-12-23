@@ -30,7 +30,7 @@ const npmDevAuditScript = fileURLToPath(
 );
 
 export const MINIMUM_NPM_VERSION = "12.2.1";
-export const SUPPORTED_NODE_VERSIONS = "^24.22.1 || >=26.13.0";
+export const SUPPORTED_NODE_VERSIONS = "^24.22.1 || >=26.15.1";
 
 export function parseVersion(value) {
   const match = String(value)
@@ -53,7 +53,7 @@ export function isVersionAtLeast(value, minimum) {
 export function isSupportedNodeVersion(value) {
   const [major] = parseVersion(value);
   if (major === 24) return isVersionAtLeast(value, "24.22.1");
-  if (major === 26) return isVersionAtLeast(value, "26.13.0");
+  if (major === 26) return isVersionAtLeast(value, "26.15.1");
   return major > 26;
 }
 

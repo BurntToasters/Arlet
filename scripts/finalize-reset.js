@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Final release step: return the checkout to the pushed upstream tip. The
-// reset and clean are destructive, so they run only when the only local
-// changes are release by-products and no local commits would be dropped.
+// Final release step: return the checkout to the released commit (HEAD). A commit pushed
+// during the build must not move it, or draft verification and publish refuse the draft.
+// The reset and clean are destructive, so they run only when the only local changes are
+// release by-products and the released commit is already on the upstream branch.
 //
 // Usage: node scripts/finalize-reset.js [--check]
 
@@ -55,9 +56,9 @@ function main() {
     console.log("finalize-reset: safe to reset (check only).");
     return;
   }
-  git(["reset", "--hard", "@{upstream}"]);
+  git(["reset", "--hard", "HEAD"]);
   git(["clean", "-fd"]);
-  console.log("finalize-reset: checkout reset to upstream.");
+  console.log("finalize-reset: checkout reset to the released commit.");
 }
 
 if (

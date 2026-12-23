@@ -7,6 +7,8 @@ export interface CardShellProps {
   /** Context-menu attributes; the card's "..." button reads them. */
   contextData?: Record<string, string>;
   catalogUrl?: string;
+  /** For a card in a grid with role="list". */
+  listItem?: boolean;
   children: ComponentChildren;
 }
 
@@ -17,11 +19,13 @@ export interface CardShellProps {
 export function CardShell({
   contextData,
   catalogUrl,
+  listItem,
   children,
 }: CardShellProps): JSX.Element {
   return (
     <div
       className="card-shell"
+      role={listItem ? "listitem" : undefined}
       {...contextData}
       data-context-catalog-url={catalogLinkOf(catalogUrl)}
     >

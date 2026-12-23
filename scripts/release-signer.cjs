@@ -21,6 +21,18 @@ function expectedReleaseSigner(env = process.env) {
   return raw;
 }
 
+/**
+ * The key gpg signs with. GPG_KEY_ID may be any gpg key selector; without it the
+ * release fingerprint selects the same key the verifiers require.
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+function releaseSigningKey(env = process.env) {
+  return String(env.GPG_KEY_ID || "").trim() || expectedReleaseSigner(env);
+}
+
 module.exports = {
   expectedReleaseSigner,
+  releaseSigningKey,
 };

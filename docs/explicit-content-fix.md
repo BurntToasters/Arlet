@@ -1,6 +1,6 @@
 # Explicit content policy
 
-Updated 2026-11-27 after the 0.5.0 beta 2 release audit.
+Checked against the code of 0.5.1-beta.1.
 
 ## Current behavior
 
@@ -14,9 +14,12 @@ not write either one.
   `CONTENT_RESTRICTED`, Arlet says MusicKit restricted the track; it does not
   claim to know which account control caused the result.
 - **Clean** applies an Arlet-side queue filter. It keeps tracks Apple rates as
-  clean and skips explicit or unverified tracks. Arlet does not replace the
-  requested recording with a clean equivalent; the listener can choose a
-  different recording directly.
+  clean and skips explicit tracks and tracks with no rating. A track whose
+  rating Arlet does not know is looked up in the catalog first, and is skipped
+  if the lookup fails. Skipping unrated songs is deliberate. Arlet does not
+  replace the requested recording with a clean equivalent; the listener can
+  choose a different recording directly. Stations do not play and autoplay is
+  off while Clean is on.
 - The filter does not alter the Apple Account's settings. It is stored as a
   local app preference.
 
@@ -34,7 +37,7 @@ trigger Auto's skip to the next song; the Play reports it instead.
 With shuffle on, MusicKit shuffles the batch itself, so the chosen song's place
 in Arlet's list means nothing. If the chosen song was removed, playback starts
 at the first song MusicKit kept, and the same notice is shown. Song inserts
-(Play Next, Play Later, and the refills of a long playlist) get the same
+(Play next, Play later, and the refills of a long playlist) get the same
 check against MusicKit's queue. An explicit song that MusicKit removed is left
 out of Arlet's queue and out of the songs an insert returns, so the next refill
 anchors on a song that is really queued. Nothing is removed until MusicKit's
@@ -44,8 +47,8 @@ publishes its queue.
 Settings written by older versions may contain `explicitContent: "allow"` and
 `explicitFix: true`. The native settings reader and writer normalize these to
 Auto and false. The frontend accepts only Auto or Clean and omits the retired
-opt-in field when it saves settings. The old helper remains in the source tree
-for historical reference, but production modules must not import it.
+opt-in field when it saves settings. The code of the old override is no longer
+in the source tree.
 
 ## Why Allow was retired
 
@@ -64,8 +67,8 @@ authorized listener may change a protected account setting.
 
 The audit found no supported signal that could safely enable an account-level
 override. Arlet therefore keeps MusicKit's report intact and handles Clean
-locally. Do not reconnect the dormant helper to production without a documented
-Apple-supported API and a fresh review of the account-isolation behavior.
+locally. Do not add an override again without a documented Apple-supported API
+and a fresh review of the account-isolation behavior.
 
 ## Account changes
 

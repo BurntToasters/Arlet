@@ -27,7 +27,7 @@
   },
   "type": "module",
   "engines": {
-    "node": "^24.22.1 || >=26.13.0",
+    "node": "^24.22.1 || >=26.15.1",
     "npm": ">=12.2.1"
   },
   "scripts": {
@@ -93,8 +93,8 @@
     "release:verify:e2e": "node scripts/release-e2e-report.js",
     "release:draft": "dotenv -e .env -- node scripts/ensure-draft-release.cjs",
     "release:publish": "dotenv -e .env -- node scripts/publish-release.cjs",
-    "release:wait-draft": "dotenv -e .env -- node scripts/wait-for-draft-release.cjs",
     "release:preflight": "node scripts/release-preflight.js",
+    "release:check-feed": "node scripts/verify-release-published.js --live-feed",
     "prerelease:prepare": "node scripts/release-warning.js && npm run token:publish -- --if-expiring && dotenv -e .env -- npm run release:preflight && npm run release:licenses",
     "release:sign:gpg": "dotenv -e .env -- node scripts/gpg-sign.js",
     "release:sync-beta-manifests": "dotenv -e .env -- node scripts/gpg-sign.js --sync-beta-manifests",
@@ -123,7 +123,7 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.12.1",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^24.19.1",
     "@typescript-eslint/eslint-plugin": "^8.71.0",
     "@typescript-eslint/parser": "^8.71.0",

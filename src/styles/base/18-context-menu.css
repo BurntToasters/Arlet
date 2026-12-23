@@ -1,7 +1,8 @@
 /* Branded replacement for the WebView2 context menu. */
 .context-menu {
   position: fixed;
-  z-index: 100;
+  /* Above the playlist dialog backdrop (110), for its text fields. */
+  z-index: 130;
   display: grid;
   width: min(286px, calc(100vw - 12px));
   max-height: calc(100vh - 12px);
@@ -26,7 +27,7 @@
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text);
-  font-size: 11px;
+  font-size: 12px;
   text-align: left;
 }
 
@@ -43,7 +44,7 @@
 .context-menu-item kbd {
   color: var(--text-muted);
   font-family: var(--font-ui);
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
 }
 

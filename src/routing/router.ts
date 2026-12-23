@@ -1,4 +1,8 @@
 import type { MusicSource } from "../domain/music.ts";
+import {
+  SEARCH_GROUP_KINDS,
+  type PagedSearchGroupKind,
+} from "../musickit/search.ts";
 
 export type LibrarySection =
   "recent" | "history" | "artists" | "albums" | "songs" | "playlists";
@@ -12,7 +16,8 @@ export type Route =
   /** Legacy route shape accepted by old callers; parser keeps it stable. */
   | { kind: "new" }
   | { kind: "radio" }
-  | { kind: "search"; query: string }
+  /** `all` is the group whose "See all" list is open. */
+  | { kind: "search"; query: string; all?: PagedSearchGroupKind }
   | { kind: "library"; section: LibrarySection }
   | { kind: "album"; id: string; source?: MusicSource }
   | { kind: "artist"; id: string; source?: MusicSource }
@@ -60,7 +65,11 @@ export function parseRoute(hash: string): Route {
 
   if (head === "search") {
     const params = new URLSearchParams(queryPart);
-    return { kind: "search", query: params.get("q")?.trim() ?? "" };
+    const query = params.get("q")?.trim() ?? "";
+    const all = SEARCH_GROUP_KINDS.find((kind) => kind === params.get("all"));
+    return query && all
+      ? { kind: "search", query, all }
+      : { kind: "search", query };
   }
   if (
     head === "library" &&
@@ -113,7 +122,9 @@ export function serializeRoute(route: Route): string {
       return "#/radio";
     case "search": {
       const query = route.query.trim();
-      return query ? `#/search?q=${encode(query)}` : "#/search";
+      if (!query) return "#/search";
+      const all = route.all ? `&all=${route.all}` : "";
+      return `#/search?q=${encode(query)}${all}`;
     }
     case "library":
       return `#/library/${encode(route.section)}`;
@@ -136,11 +147,21 @@ export function serializeRoute(route: Route): string {
 
 export interface HashRouter {
   getRoute(): Route;
+  /** Names the history entry shown, so Back and Forward can find it again. */
+  getEntry(): string;
   navigate(route: Route, replace?: boolean): void;
+  /** Goes Back if the previous entry is `route`, else replaces this one. */
+  backTo(route: Route): void;
   back(): void;
   forward(): void;
   subscribe(listener: (route: Route) => void): () => void;
   start(): () => void;
+}
+
+interface EntryState {
+  arletEntry: string;
+  /** The address of the entry this one was opened from. */
+  from: string;
 }
 
 export function createHashRouter(
@@ -151,24 +172,63 @@ export function createHashRouter(
 ): HashRouter {
   let current = parseRoute(target.location.hash);
   const listeners = new Set<(route: Route) => void>();
+  // Entry names survive a reload in history.state, so each run needs its own.
+  const run = Date.now().toString(36);
+  let count = 0;
+  let entry = "";
+  let shownHash = "";
+
+  const entryState = (): Partial<EntryState> =>
+    (target.history.state as Partial<EntryState> | null) ?? {};
 
   const emit = (): void => {
     current = parseRoute(target.location.hash);
+    let state = entryState();
+    if (!state.arletEntry) {
+      state = { arletEntry: `${run}-${(count += 1)}`, from: shownHash };
+      target.history.replaceState(state, "");
+    }
+    entry = state.arletEntry ?? "";
+    shownHash = target.location.hash;
     for (const listener of listeners) listener(current);
   };
 
-  const onHashChange = (): void => emit();
+  const onHashChange = (): void => {
+    // Back and Forward already reported this entry through popstate.
+    if (
+      entryState().arletEntry === entry &&
+      target.location.hash === shownHash
+    ) {
+      return;
+    }
+    emit();
+  };
+
+  // Only known entries: a new address still arrives with hashchange. This also
+  // catches Back between two entries that share an address.
+  const onPopState = (): void => {
+    if (entryState().arletEntry) onHashChange();
+  };
+
+  const navigate = (route: Route, replace = false): void => {
+    const hash = serializeRoute(route);
+    if (replace) {
+      target.history.replaceState(target.history.state, "", hash);
+      emit();
+      return;
+    }
+    // Opening Search again keeps the query and results on screen.
+    if (hash === "#/search" && current.kind === "search") return;
+    if (target.location.hash !== hash) target.location.hash = hash;
+  };
 
   return {
     getRoute: () => current,
-    navigate(route, replace = false) {
-      const hash = serializeRoute(route);
-      if (replace) {
-        target.history.replaceState(null, "", hash);
-        emit();
-      } else if (target.location.hash !== hash) {
-        target.location.hash = hash;
-      }
+    getEntry: () => entry,
+    navigate,
+    backTo(route) {
+      if (entryState().from === serializeRoute(route)) target.history.back();
+      else navigate(route, true);
     },
     back: () => target.history.back(),
     forward: () => target.history.forward(),
@@ -178,11 +238,15 @@ export function createHashRouter(
     },
     start() {
       target.addEventListener("hashchange", onHashChange);
+      target.addEventListener("popstate", onPopState);
       if (!target.location.hash) {
         target.history.replaceState(null, "", serializeRoute(current));
       }
       emit();
-      return () => target.removeEventListener("hashchange", onHashChange);
+      return () => {
+        target.removeEventListener("hashchange", onHashChange);
+        target.removeEventListener("popstate", onPopState);
+      };
     },
   };
 }

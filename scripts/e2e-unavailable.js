@@ -2,7 +2,7 @@
  * mirrors MusicKit's item loader: an unresolved ID rejects the whole call with
  * NOT_FOUND, and an unplayable ID is dropped without an error. */
 
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import { openQueueDrawer, fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -91,6 +91,112 @@ async function startStationFromMenu(page) {
     `document.querySelector('.context-menu [data-menu-item="start-station"]')?.click(); return true;`,
   );
   return true;
+}
+
+/**
+ * The "Subscription needed" button under `root`: whole, uncovered, inside the
+ * window and every clipping ancestor, and at least 24 px.
+ */
+const errorProbe = (root) => `
+  const label = document.querySelector("${root} .player-error button");
+  if (!label) return { problems: ["no error"] };
+  const box = label.getBoundingClientRect();
+  const problems = [];
+  if (label.textContent !== "Subscription needed") problems.push("text");
+  if (box.width < 23.5 || box.height < 23.5) problems.push("small");
+  if (label.scrollWidth > label.clientWidth + 1 || label.scrollHeight > label.clientHeight + 1) problems.push("cut off");
+  if (box.left < 0 || box.right > innerWidth || box.top < 0 || box.bottom > innerHeight) problems.push("outside the window");
+  if (!label.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))) problems.push("covered");
+  for (let node = label.parentElement; node; node = node.parentElement) {
+    if (getComputedStyle(node).overflow === "visible") continue;
+    const clip = node.getBoundingClientRect();
+    if (box.left < clip.left - 0.5 || box.right > clip.right + 0.5 || box.top < clip.top - 0.5 || box.bottom > clip.bottom + 0.5) problems.push("clipped by " + node.className);
+  }
+  if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1) problems.push("page scrolls sideways");
+  const play = document.querySelector('.mini-player .mini-player-play')?.getBoundingClientRect();
+  const progress = document.querySelector('.mini-player-progress')?.getBoundingClientRect();
+  if (play && (play.top < box.bottom - 0.5 || play.bottom > progress.top + 0.5)) problems.push("controls overlap");
+  return { problems, width: innerWidth };`;
+
+/** Runs `body` with the viewport overridden, then restores the window. */
+async function atSize(page, width, height, body) {
+  const before = await page.evaluate("return window.innerWidth;");
+  await page.send("Emulation.setDeviceMetricsOverride", {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  try {
+    await waitFor(page, `window.innerWidth === ${width}`);
+    return await body();
+  } finally {
+    await page.send("Emulation.clearDeviceMetricsOverride", {});
+    await waitFor(page, `window.innerWidth === ${before}`);
+  }
+}
+
+/**
+ * Failure modes: a narrow window, Now Playing or the mini player hides or cuts
+ * off the playback error, the mini player's controls are pushed out of place,
+ * or its button leaves the user in the mini player with no notice.
+ */
+async function checkErrorIsReadable(page, check) {
+  const places = {};
+  const close = `document.querySelector('.now-playing button[aria-label="Close Now Playing"]')`;
+  try {
+    await dismissToasts(page);
+    for (const width of [500, 700, 721, 1000]) {
+      places[`bar ${width}`] = await atSize(page, width, 640, () =>
+        page.evaluate(errorProbe(".player-bar")),
+      );
+    }
+    await page.evaluate(
+      `document.querySelector(".player-artwork-button")?.click(); return true;`,
+    );
+    await waitFor(page, close);
+    for (const width of [500, 1000]) {
+      places[`now playing ${width}`] = await atSize(page, width, 640, () =>
+        page.evaluate(errorProbe(".now-playing")),
+      );
+    }
+    await page.evaluate(`${close}?.click(); return true;`);
+    await waitFor(page, `!document.querySelector(".now-playing")`);
+
+    await page.evaluate(
+      `document.querySelector("[data-mini-player-toggle]")?.click(); return true;`,
+    );
+    await waitFor(
+      page,
+      `document.querySelector(".mini-player") && window.innerWidth <= 400`,
+    );
+    places.mini = await page.evaluate(errorProbe(".mini-player"));
+    places["mini minimum"] = await atSize(page, 300, 120, () =>
+      page.evaluate(errorProbe(".mini-player")),
+    );
+    check(
+      "a playback error is readable in the bar, Now Playing and the mini player",
+      Object.values(places).every((place) => place.problems.length === 0),
+      places,
+    );
+    await page.evaluate(
+      `document.querySelector(".mini-player .player-error button")?.click(); return true;`,
+    );
+    const left = await waitFor(
+      page,
+      `document.querySelector(".app-shell .player-error button") && !document.querySelector(".mini-player")`,
+    );
+    check("Subscription needed leaves the mini player for the notice", left);
+  } finally {
+    await page.evaluate(`
+      ${close}?.click();
+      document.querySelector("[data-mini-expand]")?.click();
+      return true;`);
+    await waitFor(
+      page,
+      `document.querySelector(".app-shell") && window.innerWidth > 400`,
+    );
+  }
 }
 
 async function dismissToasts(page) {
@@ -278,6 +384,8 @@ export async function runUnavailable({ page, check, dataDir }) {
       { transitions: snap.transitions.slice(mark).map((item) => item.type) },
     );
 
+    await checkErrorIsReadable(page, check);
+
     // Unstreamable songs are dimmed, and huge playlists are capped.
     await fixtureCall(page, "reset");
     await dismissToasts(page);
@@ -351,7 +459,7 @@ export async function runUnavailable({ page, check, dataDir }) {
       const plays = ${FIXTURE}.snapshot().transitions.filter((item) => item.type === "play").length;
       const clickedAt = Date.now();
       [...document.querySelectorAll(".library-detail-actions button")]
-        .find((node) => node.textContent.trim() === "Play all")?.click();
+        .find((node) => node.textContent.trim() === "Play")?.click();
       return { plays, clickedAt };
     `);
     const playedEarly = await waitFor(
@@ -394,12 +502,7 @@ export async function runUnavailable({ page, check, dataDir }) {
 
     // The first batch has 15 upcoming songs, under the refill threshold, so
     // the next 100 are appended once audio starts; later pages join the rest.
-    await page.evaluate(`
-      if (!document.querySelector(".queue-drawer")) {
-        document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-      }
-      return true;
-    `);
+    await openQueueDrawer(page);
     const firstRefill = await waitFor(
       page,
       `${FIXTURE}.snapshot().transitions.some((item) => item.type === "playLater")`,
@@ -499,7 +602,7 @@ export async function runUnavailable({ page, check, dataDir }) {
 
     // Clear drops the rest of the playlist too.
     await page.evaluate(`
-      document.querySelector('button[aria-label="Clear up next"]')?.click();
+      document.querySelector('button[aria-label="Clear Playing Next"]')?.click();
       return true;
     `);
     const restCleared = await waitFor(
@@ -522,7 +625,7 @@ export async function runUnavailable({ page, check, dataDir }) {
     await dismissToasts(page);
     await page.evaluate(`
       [...document.querySelectorAll(".library-detail-actions button")]
-        .find((node) => node.textContent.trim() === "Play all")?.click();
+        .find((node) => node.textContent.trim() === "Play")?.click();
       return true;
     `);
     const nextBatchPlayed = await waitFor(
@@ -640,12 +743,7 @@ export async function runUnavailable({ page, check, dataDir }) {
       `${TITLE} === "Restore Track 1"`,
       15_000,
     );
-    await page.evaluate(`
-      if (!document.querySelector(".queue-drawer")) {
-        document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-      }
-      return true;
-    `);
+    await openQueueDrawer(page);
     const parkedRows = await waitFor(
       page,
       `document.querySelectorAll(".queue-list > li").length === ${RESTORED_QUEUE_SIZE}`,
@@ -807,16 +905,69 @@ export async function runUnavailable({ page, check, dataDir }) {
       },
     );
 
-    // A failed station Play must not leave its label on the queue a later
-    // stream handoff parks; Play after the handoff resumes songs, not a URL.
+    // A failed station Play leaves the old song playing and must not put its
+    // label on it, nor on the queue a later stream handoff parks; Play after
+    // the handoff resumes songs, not a URL.
+    const readStationUi = () =>
+      page.evaluate(`
+        return {
+          title: ${TITLE},
+          button: document.querySelector(".play-button")?.getAttribute("aria-label") ?? null,
+          position: document.querySelector(".player-progress span")?.textContent ?? null,
+          rows: document.querySelectorAll(".queue-list > li").length,
+          shuffle: Boolean(document.querySelector('.player-bar button[aria-label="Toggle shuffle"]')),
+          repeat: Boolean(document.querySelector('.player-bar button[aria-label^="Repeat "]')),
+          live: Boolean(document.querySelector(".player-bar .live-metadata-text")),
+          playing: window.MusicKit.getInstance().playbackState === window.MusicKit.PlaybackStates.playing,
+        };`);
+    await dismissToasts(page);
+    await fixtureCall(page, "emitPlaybackTime", [RESTORED_POSITION]);
+    const beforeStation = await snapshot(page);
+    const stationMark = beforeStation.transitions.length;
     await fixtureCall(page, "configure", [{ rejectSetQueue: true }]);
     await installFastRelease(page, 400);
-    const stationMark = (await snapshot(page)).transitions.length;
     const stationClicked = await startStationFromMenu(page);
     const stationToast = await waitFor(
       page,
       `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Fixture queue setup failed"))`,
       10_000,
+    );
+    // Longer than the shortened release delay: a playing song is not parked.
+    await sleep(1000);
+    const failedStation = await snapshot(page);
+    const failedStationTypes = failedStation.transitions
+      .slice(stationMark)
+      .map((item) => item.type);
+    const failedStationUi = await readStationUi();
+    check(
+      "a failed station Play keeps the old song playing, not labelled as a station",
+      stationClicked &&
+        stationToast &&
+        failedStationTypes.includes("setQueueRejected") &&
+        !failedStationTypes.includes("pause") &&
+        !failedStationTypes.includes("stop") &&
+        failedStation.queue.activeId === RESTORED_IDS[0] &&
+        JSON.stringify(failedStation.queue.items.map((item) => item.id)) ===
+          JSON.stringify(beforeStation.queue.items.map((item) => item.id)) &&
+        failedStationUi.title === RESTORED_IDS[0] &&
+        failedStationUi.button === "Pause" &&
+        failedStationUi.playing &&
+        failedStationUi.position === "0:42" &&
+        failedStationUi.rows === RESTORED_QUEUE_SIZE &&
+        failedStationUi.shuffle &&
+        failedStationUi.repeat &&
+        !failedStationUi.live,
+      {
+        stationClicked,
+        stationToast,
+        failedStationTypes,
+        failedStationUi,
+      },
+    );
+
+    await fixtureCall(page, "configure", [{ rejectSetQueue: false }]);
+    await page.evaluate(
+      `document.querySelector(".play-button")?.click(); return true;`,
     );
     const stopped = await waitFor(
       page,
@@ -824,25 +975,8 @@ export async function runUnavailable({ page, check, dataDir }) {
       10_000,
     );
     await restoreTimeouts(page);
-    await fixtureCall(page, "configure", [{ rejectSetQueue: false }]);
     await sleep(500);
-    const stationSnap = await snapshot(page);
-    const stationTransitions = stationSnap.transitions.slice(stationMark);
-    const stationUi = await page.evaluate(`
-      return {
-        title: ${TITLE},
-        button: document.querySelector(".play-button")?.getAttribute("aria-label") ?? null,
-      };`);
-    check(
-      "a failed station Play leaves the queue parked as songs, not a station",
-      stationClicked &&
-        stationToast &&
-        stopped &&
-        stationTransitions.some((item) => item.type === "setQueueRejected") &&
-        stationUi.title === RESTORED_IDS[0] &&
-        stationUi.button === "Play",
-      { stationClicked, stationToast, stopped, stationUi },
-    );
+    const stationParkedUi = await readStationUi();
 
     const stationResumeMark = (await snapshot(page)).transitions.length;
     await page.evaluate(
@@ -873,7 +1007,10 @@ export async function runUnavailable({ page, check, dataDir }) {
     );
     check(
       "Play after the failed station handoff resumes the saved songs at their position",
-      stationResumed &&
+      stopped &&
+        stationParkedUi.title === RESTORED_IDS[0] &&
+        stationParkedUi.button === "Play" &&
+        stationResumed &&
         stationResumeSeek &&
         !stationUrlQueue &&
         JSON.stringify(resumeQueue?.ids) ===
@@ -882,6 +1019,8 @@ export async function runUnavailable({ page, check, dataDir }) {
           (stationResumeSeekTransition?.seconds ?? -1) - RESTORED_POSITION,
         ) < 0.001,
       {
+        stopped,
+        stationParkedUi,
         stationResumed,
         stationResumeSeek,
         stationUrlQueue,
@@ -891,7 +1030,7 @@ export async function runUnavailable({ page, check, dataDir }) {
       },
     );
 
-    // A Play Next pressed while a Play is still replacing the provider queue
+    // A Play next pressed while a Play is still replacing the provider queue
     // must queue into the new queue, in order, not the queue being replaced.
     await fixtureCall(page, "reset");
     await dismissToasts(page);
@@ -948,7 +1087,7 @@ export async function runUnavailable({ page, check, dataDir }) {
       .find((item) => item.type === "playNext");
     const raceExpected = ["album-a", "album-b", "album-c", "album-d"];
     check(
-      "Play Next during a slow Play queues into the new queue in order",
+      "Play next during a slow Play queues into the new queue in order",
       raceRows &&
         raceHeld &&
         raceMenu &&

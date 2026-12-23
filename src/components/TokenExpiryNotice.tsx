@@ -3,6 +3,7 @@ import type { JSX } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { useAppSlices } from "../app/context.tsx";
 import { isDeveloperTokenExpired } from "../app/session-health.ts";
+import { reloadAfterDownload } from "../app/controller-support.ts";
 
 export const TOKEN_EXPIRY_WARNING_DAYS = 14;
 const DAY_MS = 86_400_000;
@@ -39,7 +40,7 @@ function nextBoundaryAt(
 export function TokenExpiryNotice({
   now = Date.now,
   isDevelopment = import.meta.env.DEV,
-  reload = () => window.location.reload(),
+  reload = reloadAfterDownload,
 }: {
   now?: () => number;
   isDevelopment?: boolean;

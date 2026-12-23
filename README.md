@@ -7,7 +7,7 @@
 <p align="center">
   An unofficial <strong>Apple Music client for Windows</strong> 10 and 11: a
   fast, native-feeling desktop app built with Tauri v2, Rust, and MusicKit.
-  Arlet is in alpha development.
+  Arlet is in beta development.
 </p>
 
 <!-- arlet-downloads:start -->
@@ -36,7 +36,7 @@
 - **Queue control:** play now, play next, play later, and Repeat One or All.
   Shuffle covers the whole collection. Autoplay songs show under their own
   heading with an on/off toggle.
-- **Song details and labels:** Get Info for a song, and record label pages
+- **Song details and labels:** Get info for a song, and record label pages
   from album pages.
 - **Audio quality:** High (256 kbps, the default), Standard (64 kbps), or
   Automatic. Settings shows the rate you are streaming at.

@@ -72,6 +72,12 @@ export interface PlayOptions {
   keepOrder?: boolean;
   /** Rebuild the queue without starting it; used to preserve a paused queue. */
   startPaused?: boolean;
+  /** Rebuilds the list already playing, so its pages still loading join it. */
+  sameList?: boolean;
+  /** Keeps the collection's own order, so Shuffle off can still return to it. */
+  keepCollection?: boolean;
+  /** Position to continue the chosen song from. */
+  resumeSeconds?: number;
 }
 
 /**

@@ -3,7 +3,6 @@
 // Small GitHub CLI adapter shared by release scripts. Credentials stay in the
 // gh keyring; token environment variables are deliberately not forwarded.
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
@@ -80,22 +79,6 @@ function githubApi(method, endpoint, body = undefined) {
   });
   const text = String(output || "").trim();
   return text ? JSON.parse(text) : {};
-}
-
-function githubApiBuffer(method, endpoint) {
-  // Compatibility helper for callers that explicitly need a Buffer. Binary
-  // release assets must use githubApiToFile below; this wrapper still avoids
-  // gh's stdout maxBuffer by letting the child write to a temporary file.
-  const temporaryDirectory = fs.mkdtempSync(
-    path.join(os.tmpdir(), "arlet-gh-buffer-"),
-  );
-  const destination = path.join(temporaryDirectory, "asset");
-  try {
-    githubApiToFile(method, endpoint, destination);
-    return fs.readFileSync(destination);
-  } finally {
-    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
-  }
 }
 
 function githubApiToFile(
@@ -212,7 +195,6 @@ module.exports = {
   assertGitHubCliAuthenticated,
   githubApi,
   githubApiArgs,
-  githubApiBuffer,
   githubApiToFile,
   githubCliEnvironment,
   githubStatusCode,

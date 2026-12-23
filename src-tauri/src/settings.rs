@@ -14,6 +14,9 @@ static TRAY_ICON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Mirrors the `debugMode` setting. Off until settings are read, so nothing
 /// is logged to disk for a user who never turned it on.
 static DEBUG_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The `launchAtStartup` value the page holds, so a save can tell a switch the
+/// user turned from a value that only rode along.
+static PAGE_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const MAX_SETTINGS_BYTES: usize = 512 * 1024;
 
@@ -37,6 +40,25 @@ impl ThemePreference {
         }
     }
 
+    /// Rejects unknown command values rather than pinning or unpinning a theme.
+    pub fn parse_command(value: &str) -> Result<Self, String> {
+        match value {
+            "system" => Ok(Self::System),
+            "light" => Ok(Self::Light),
+            "dark" => Ok(Self::Dark),
+            _ => Err("theme must be system, light, or dark".to_string()),
+        }
+    }
+
+    /// The theme to pin on the window and webview. `None` follows Windows.
+    pub fn window_theme(self) -> Option<Theme> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(Theme::Light),
+            Self::Dark => Some(Theme::Dark),
+        }
+    }
+
     pub fn resolve_dark(self, window: &WebviewWindow) -> bool {
         match self {
             Self::Dark => true,
@@ -56,6 +78,9 @@ pub struct StartupAppearance {
     pub tray_icon: bool,
     pub debug_mode: bool,
     pub launch_at_startup: bool,
+    /// Only the page acts on this; it is read here with the other switches.
+    #[allow(dead_code)]
+    pub single_key_shortcuts: bool,
 }
 
 impl Default for StartupAppearance {
@@ -66,6 +91,7 @@ impl Default for StartupAppearance {
             tray_icon: true,
             debug_mode: false,
             launch_at_startup: false,
+            single_key_shortcuts: true,
         }
     }
 }
@@ -84,6 +110,14 @@ fn launch_at_startup_setting(value: &Value) -> bool {
         .get("launchAtStartup")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// Reads the `singleKeyShortcuts` flag; only an explicit `false` turns them off.
+fn single_key_shortcuts_setting(value: &Value) -> bool {
+    value
+        .get("singleKeyShortcuts")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 /// Reads the `debugMode` flag; only an explicit `true` turns logging on.
@@ -133,6 +167,7 @@ pub fn parse_startup_appearance(json: &str) -> StartupAppearance {
         tray_icon: tray_icon_setting(&value),
         debug_mode: debug_mode_setting(&value),
         launch_at_startup: launch_at_startup_setting(&value),
+        single_key_shortcuts: single_key_shortcuts_setting(&value),
     }
 }
 
@@ -170,7 +205,7 @@ fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
 
 pub fn atomic_write_text(path: &std::path::Path, content: &str) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
-    let result = (|| -> Result<(), String> {
+    let written = (|| -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -183,21 +218,30 @@ pub fn atomic_write_text(path: &std::path::Path, content: &str) -> Result<(), St
             // file empty.
             file.sync_all().map_err(|e| e.to_string())?;
         }
-
-        // On Windows, ReplaceFileW swaps an existing file in one step and keeps
-        // its attributes and ACLs. MoveFileExW covers the first save, when no
-        // destination exists yet.
-        #[cfg(target_os = "windows")]
-        replace_existing_windows(&tmp, path)?;
-        #[cfg(not(target_os = "windows"))]
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
         Ok(())
     })();
-    if result.is_err() {
-        // A failed write or swap must not leave the temporary file behind.
+    if let Err(error) = written {
+        // A partly written temp file must never be moved into place.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+
+    // On Windows, ReplaceFileW swaps an existing file in one step and keeps
+    // its attributes and ACLs. MoveFileExW covers the first save, when no
+    // destination exists yet.
+    #[cfg(target_os = "windows")]
+    let swapped = replace_existing_windows(&tmp, path);
+    #[cfg(not(target_os = "windows"))]
+    let swapped = std::fs::rename(&tmp, path).map_err(|e| e.to_string());
+    if swapped.is_err() {
+        // ReplaceFileW can fail after removing the destination, which leaves
+        // the temp file as the only current copy.
+        if !path.exists() && std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
         let _ = std::fs::remove_file(&tmp);
     }
-    result
+    swapped
 }
 
 #[cfg(target_os = "windows")]
@@ -326,7 +370,13 @@ fn read_settings_text(path: &std::path::Path) -> Result<String, String> {
             Ok(normalize_legacy_explicit_settings(&content))
         }
         Ok(_) => Ok(read_valid_settings(&backup_path(path)).unwrap_or_else(|| "{}".to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        // Bytes that are not UTF-8 are a corrupt file, not an unreadable one.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
             Ok(read_valid_settings(&backup_path(path)).unwrap_or_else(|| "{}".to_string()))
         }
         Err(e) => read_valid_settings(&backup_path(path))
@@ -342,10 +392,28 @@ fn write_settings_text(path: &std::path::Path, json: &str) -> Result<(), String>
     atomic_write_text(path, &normalize_legacy_explicit_settings(json))
 }
 
+/// The settings as the page should show them: launch at startup reads as off
+/// while Windows has the entry turned off. The file keeps the user's choice.
+fn settings_for_page(content: String, off_in_windows: bool) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(&content) else {
+        return content;
+    };
+    if !off_in_windows || !launch_at_startup_setting(&value) {
+        return content;
+    }
+    value["launchAtStartup"] = Value::Bool(false);
+    value.to_string()
+}
+
 #[tauri::command(async)]
 pub fn load_settings(app: tauri::AppHandle) -> Result<String, String> {
     let _guard = lock_settings()?;
-    read_settings_text(&settings_path(&app)?)
+    let content = read_settings_text(&settings_path(&app)?)?;
+    let shown = settings_for_page(content, crate::autostart::disabled_by_windows());
+    let launch =
+        serde_json::from_str::<Value>(&shown).is_ok_and(|value| launch_at_startup_setting(&value));
+    PAGE_LAUNCH.store(launch, std::sync::atomic::Ordering::SeqCst);
+    Ok(shown)
 }
 
 #[tauri::command(async)]
@@ -366,21 +434,63 @@ pub fn save_settings(app: tauri::AppHandle, json: String) -> Result<(), String> 
     if !parsed.is_object() {
         return Err("Invalid settings JSON: expected an object".to_string());
     }
-    let normalized = normalize_legacy_explicit_settings(&json);
+    let mut normalized = normalize_legacy_explicit_settings(&json);
     if normalized.len() > MAX_SETTINGS_BYTES {
         return Err(format!(
             "Settings payload too large ({} bytes, max {MAX_SETTINGS_BYTES})",
             normalized.len()
         ));
     }
-    write_settings_text(&settings_path(&app)?, &normalized)?;
+    let path = settings_path(&app)?;
+    let was_launching = read_settings_text(&path)
+        .ok()
+        .and_then(|current| serde_json::from_str::<Value>(&current).ok())
+        .is_some_and(|current| launch_at_startup_setting(&current));
+    let launch = launch_at_startup_setting(&parsed);
+    let page_had = PAGE_LAUNCH.load(std::sync::atomic::Ordering::SeqCst);
+    let turned_on = launch && !page_had;
+    // The page shows "off" while Windows has the entry off, so a false it
+    // already had is not a choice: keep the stored one and the entry, which
+    // Windows needs to list it.
+    let keep = !launch && !page_had && crate::autostart::disabled_by_windows();
+    let changes_launch = !keep && (turned_on || launch != was_launching);
+    // The registry goes first, so the file never claims what Windows refused.
+    // An unchanged switch only refreshes the entry, and must not block a save.
+    if keep {
+        if was_launching {
+            let mut kept = parsed.clone();
+            kept["launchAtStartup"] = Value::Bool(true);
+            normalized = normalize_legacy_explicit_settings(&kept.to_string());
+        }
+    } else {
+        let applied = if turned_on {
+            crate::autostart::enable_in_windows()
+        } else {
+            Ok(())
+        }
+        .and_then(|()| crate::autostart::apply(launch));
+        if let Err(error) = applied {
+            crate::logging::write_native_log(&format!(
+                "Launch at startup was not updated: {error}"
+            ));
+            if changes_launch {
+                return Err(format!(
+                    "Windows did not allow Arlet to change launch at startup, so nothing was saved. {error}"
+                ));
+            }
+        }
+    }
+    if let Err(error) = write_settings_text(&path, &normalized) {
+        if !keep && launch != was_launching {
+            let _ = crate::autostart::apply(was_launching);
+        }
+        return Err(error);
+    }
+    PAGE_LAUNCH.store(launch, std::sync::atomic::Ordering::SeqCst);
     set_debug_mode(debug_mode_setting(&parsed));
     let tray_icon = tray_icon_setting(&parsed);
     set_tray_icon(tray_icon);
     crate::tray::apply(&app, tray_icon);
-    if let Err(error) = crate::autostart::apply(launch_at_startup_setting(&parsed)) {
-        crate::logging::write_native_log(&format!("Launch at startup was not updated: {error}"));
-    }
     Ok(())
 }
 

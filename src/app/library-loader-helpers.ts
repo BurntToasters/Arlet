@@ -11,11 +11,75 @@ import type { LibraryCacheCoordinator } from "./library-cache-coordinator.ts";
  */
 const DETAIL_REQUEST_LIMIT = 200;
 
+/** A loaded list older than this is refreshed when it is opened again. */
+export const STALE_AFTER_MS = 15 * 60 * 1000;
+
+/**
+ * Cache pages stay well under the native page caps (10,000 items and 16 MiB
+ * of item data) so one big list can be split across chained pages.
+ */
+const CACHE_PAGE_ITEMS = 4_000;
+const CACHE_PAGE_BYTES = 8 * 1024 * 1024;
+const CACHE_CURSOR_PREFIX = "arlet-detail-page-";
+
+const utf8 = new TextEncoder();
+
+function serializedItemBytes(item: unknown): number {
+  const text = JSON.stringify(item);
+  return text === undefined ? 0 : utf8.encode(text).length;
+}
+
+/**
+ * Splits one whole list into chained cache pages, for one atomic replacement.
+ * Small lists stay a single page; big ones link chunks with internal cursors
+ * and only the last chunk keeps the real remaining `next`.
+ */
+export function chunkedCachePages(
+  entries: LibraryEntity[],
+  next: string | undefined,
+  updatedAt: number,
+): CachedPage<LibraryEntity>[] {
+  const chunks: LibraryEntity[][] = [];
+  let chunk: LibraryEntity[] = [];
+  let chunkBytes = 0;
+  for (const entry of entries) {
+    const size = serializedItemBytes(entry);
+    if (
+      chunk.length > 0 &&
+      (chunk.length >= CACHE_PAGE_ITEMS || chunkBytes + size > CACHE_PAGE_BYTES)
+    ) {
+      chunks.push(chunk);
+      chunk = [];
+      chunkBytes = 0;
+    }
+    chunk.push(entry);
+    chunkBytes += size;
+  }
+  if (chunk.length > 0) chunks.push(chunk);
+  if (chunks.length <= 1) {
+    return [{ cursor: undefined, items: chunks[0] ?? [], next, updatedAt }];
+  }
+  return chunks.map((items, index) => ({
+    cursor: index === 0 ? undefined : `${CACHE_CURSOR_PREFIX}${index}`,
+    items,
+    next:
+      index === chunks.length - 1 ? next : `${CACHE_CURSOR_PREFIX}${index + 1}`,
+    updatedAt,
+  }));
+}
+
 export interface DetailLoadOptions {
   refresh?: boolean;
 }
 
 export type DetailKind = "album" | "artist" | "playlist";
+
+/** For a call made before Apple Music started; offline, it never does. */
+export function notReadyMessage(): string {
+  return globalThis.navigator?.onLine === false
+    ? "You're offline."
+    : "Apple Music is still starting.";
+}
 
 export const OFFLINE_MESSAGE =
   "You're offline. Reconnect to load the latest from Apple Music.";
@@ -86,6 +150,8 @@ export function createDetailRequests() {
   // Every detail request gets a fresh number. A key can leave the map without
   // its old number being handed out again, so stale continuations stay stale.
   let sequence = 0;
+  // Keys whose every page was read from Apple this session.
+  const complete = new Set<string>();
   return {
     begin(requestKey: string): number {
       sequence += 1;
@@ -101,8 +167,18 @@ export function createDetailRequests() {
     isLatest(requestKey: string, requestId: number): boolean {
       return requests.get(requestKey) === requestId;
     },
+    markComplete(requestKey: string): void {
+      complete.add(requestKey);
+    },
+    forgetComplete(requestKey: string): void {
+      complete.delete(requestKey);
+    },
+    wasComplete(requestKey: string): boolean {
+      return complete.has(requestKey);
+    },
     clear(): void {
       requests.clear();
+      complete.clear();
     },
   };
 }

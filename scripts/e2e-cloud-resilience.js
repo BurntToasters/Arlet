@@ -251,6 +251,192 @@ async function saveScreenshot(page, artifactDir, name) {
   }
 }
 
+/** The open page's empty-state text, once its title matches. */
+async function errorText(page, title) {
+  const shown = await waitFor(
+    page,
+    `document.querySelector(".empty-state :is(h1, h2)")?.textContent === ${q(title)}`,
+    15_000,
+  );
+  return shown
+    ? page.evaluate(
+        `return document.querySelector(".empty-state p")?.textContent ?? null;`,
+      )
+    : null;
+}
+
+/** Requests after `since` whose path contains `part`. */
+const requestsFor = async (page, since, part) =>
+  (await fixtureCall(page, "snapshot")).requests
+    .slice(since)
+    .filter((request) => request.path.includes(part));
+
+const go = (page, hash) =>
+  page.evaluate(`location.hash = ${q(hash)}; return true;`);
+
+/**
+ * Refused and failed Apple Music requests. Failure modes: a 404 or 500 page
+ * shows the bare number; a read answered 503 once fails the page instead of
+ * being read again, or is read more than twice; a refused grouped view fails
+ * the whole curator page; a change answered 503 is sent a second time, so
+ * Apple can apply it twice.
+ */
+async function refusedRequests(page, check) {
+  await fixtureCall(page, "reset");
+  // A fresh document, so no catalog page is still held from an earlier visit.
+  const ready =
+    (await reloadShell(page)) && (await waitFor(page, signedInUi, 20_000));
+
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        { path: "/record-labels/rl-missing", status: 404, times: 1 },
+        { path: "/activities/act-broken", status: 500, times: 2 },
+      ],
+    },
+  ]);
+  await go(page, "#/label/rl-missing");
+  const missing = await errorText(page, "Record label could not be loaded");
+  await go(page, "#/activity/act-broken");
+  const broken = await errorText(page, "Activity could not be loaded");
+  check(
+    "a 404 and a 500 page show a sentence, never a bare number",
+    ready &&
+      missing ===
+        "Apple Music couldn't find this. It may have been removed or is unavailable." &&
+      broken === "Apple Music is having a problem right now. Try again later.",
+    { ready, missing, broken },
+  );
+
+  await fixtureCall(page, "reset");
+  await go(page, "#/home");
+  const since = (await fixtureCall(page, "snapshot")).requests.length;
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        { path: "/record-labels/rl-fixture-2", status: 503, times: 1 },
+      ],
+    },
+  ]);
+  await go(page, "#/label/rl-fixture-2");
+  const loaded = await waitFor(
+    page,
+    `document.querySelector(".record-label-page h1")?.textContent.trim() === "Second Label"`,
+    15_000,
+  );
+  const reads = await requestsFor(page, since, "/record-labels/rl-fixture-2");
+  check(
+    "a read answered 503 once succeeds on its retry",
+    loaded && reads.length === 2 && reads[0].status === 503,
+    { loaded, statuses: reads.map((request) => request.status ?? 200) },
+  );
+
+  // The grouped view is undocumented: refusing it must leave the playlists.
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        {
+          path: "/apple-curators/apple.discovery-fixture",
+          status: 400,
+          times: 1,
+        },
+      ],
+    },
+  ]);
+  await go(page, "#/curator/apple.discovery-fixture?kind=apple");
+  const flatShown = await waitFor(
+    page,
+    `document.querySelectorAll('[data-curator-shelf="playlists"] .library-card').length === 2`,
+    15_000,
+  );
+  check(
+    "a curator page whose grouped view is refused still lists its playlists",
+    flatShown,
+    { flatShown },
+  );
+
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "selectContext", ["top-3"]);
+  const menuShown = await waitFor(
+    page,
+    `Boolean(document.querySelector('.context-menu [data-menu-item="add-to-library"]'))`,
+  );
+  const writeMark = (await fixtureCall(page, "snapshot")).requests.length;
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        { path: "/v1/me/library", method: "POST", status: 503, times: 2 },
+      ],
+    },
+  ]);
+  await page.evaluate(
+    `document.querySelector('.context-menu [data-menu-item="add-to-library"]')?.click(); return true;`,
+  );
+  const reported = await waitFor(
+    page,
+    `Boolean(document.querySelector(".action-toast:not(.action-toast-success)"))`,
+  );
+  // Longer than a read waits before it tries again.
+  await sleep(2000);
+  const posts = (await requestsFor(page, writeMark, "/v1/me/library")).filter(
+    (request) => request.method === "POST" && request.path === "/v1/me/library",
+  );
+  check(
+    "a change answered 503 is sent once and its failure is shown",
+    menuShown && reported && posts.length === 1,
+    { menuShown, reported, posts: posts.length },
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** The app's arlet.log, or "" when there is none. */
+async function readAppLog(page) {
+  const dir = await page.evaluate(
+    `return await window.__TAURI_INTERNALS__.invoke("get_log_dir");`,
+  );
+  try {
+    return fs.readFileSync(path.join(dir, "arlet.log"), "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Window focus and blur in a release build. Failure modes: each one adds a log
+ * line and pushes useful lines out of the support report; the other lifecycle
+ * lines stop being logged with them.
+ */
+async function quietWindowFocus(page, check) {
+  const count = (text, part) => text.split(part).length - 1;
+  const before = await readAppLog(page);
+  await page.evaluate(`
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    return true;`);
+  // The visibility line is written after the two above, so it bounds the wait.
+  let after = before;
+  const deadline = Date.now() + 8000;
+  while (
+    count(after, "lifecycle: visibility") <=
+      count(before, "lifecycle: visibility") &&
+    Date.now() < deadline
+  ) {
+    await sleep(200);
+    after = await readAppLog(page);
+  }
+  const visibilityLogged =
+    count(after, "lifecycle: visibility") >
+    count(before, "lifecycle: visibility");
+  const focusLines = count(after, "lifecycle: window");
+  check(
+    "window focus and blur add no log lines",
+    visibilityLogged && focusLines === 0,
+    { visibilityLogged, focusLines },
+  );
+}
+
 /** Publishes a signed {stable, beta} floor pair, issuedAt rising on every call. */
 function policyMaker(tokenFixture) {
   // Same base as the other policy scenarios; the native cache accepts only a
@@ -298,7 +484,7 @@ async function expiredDeveloperToken(page, check, artifactDir) {
   );
 
   // The same probe path as account-session's expiry: the connection menu's
-  // "Refresh current view" asks /v1/me, and Apple refuses it with 401.
+  // "Refresh this page" asks /v1/me, and Apple refuses it with 401.
   const requestsBefore = (await fixtureCall(page, "snapshot")).requests.length;
   await fixtureCall(page, "configure", [{ rejectMeStatus: 401 }]);
   await page.evaluate(
@@ -311,7 +497,7 @@ async function expiredDeveloperToken(page, check, artifactDir) {
   );
   await page.evaluate(`
     [...document.querySelectorAll(".connection-popover [role=menuitem]")]
-      .find((node) => node.textContent.trim() === "Refresh current view")?.click();
+      .find((node) => node.textContent.trim() === "Refresh this page")?.click();
     return true;`);
   await sleep(2500);
   const trace = await fixtureCall(page, "snapshot");
@@ -512,7 +698,7 @@ async function requiredUpdateLeavesMini(
   );
   await page.evaluate(`
     const button = [...document.querySelectorAll("button")]
-      .find((node) => node.textContent?.trim() === "Play all");
+      .find((node) => node.textContent?.trim() === "Play");
     button?.click();
     return Boolean(button);`);
   const playing = await waitFor(
@@ -673,6 +859,12 @@ export async function runCloudResilience({
       { source: TOKEN_SCRIPT },
     );
     state.injected.push(tokenScript.identifier);
+    await group(check, "refused requests", () =>
+      refusedRequests(current, check),
+    );
+    await group(check, "quiet window focus", () =>
+      quietWindowFocus(current, check),
+    );
     await group(
       check,
       "expired developer token does not expire the sign-in",

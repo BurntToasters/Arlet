@@ -17,7 +17,8 @@ export function SessionExpiredNotice(): JSX.Element | null {
       <CircleAlert aria-hidden="true" size={16} strokeWidth={1.9} />
       <span>
         Your Apple Music sign-in expired. This happens after an Apple ID
-        password change. Sign in again to keep listening.
+        password change. Sign in again to keep listening. Arlet then clears
+        saved library data, pins, and queue.
       </span>
       <div className="session-expired-actions">
         <button

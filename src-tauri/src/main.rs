@@ -16,6 +16,8 @@ mod library_cache;
 mod logging;
 mod min_version;
 mod mini_player;
+// Development builds only; release builds have no diagnostic command.
+#[cfg(debug_assertions)]
 mod music_diagnostic;
 mod pins;
 mod playback_session;
@@ -33,6 +35,8 @@ mod windows_media;
 use std::sync::Mutex;
 
 use logging::LogFileLock;
+use tauri::Manager;
+use webview_recovery::StartWindow;
 
 /// Tauri panics when the setup hook returns an error, so a WebView2 failure
 /// would end the process silently. WebView2 asks hosts to retry controller
@@ -78,6 +82,12 @@ fn main() {
         commands::show_error_dialog(&error);
         return;
     }
+    // Read once and cleared, so only this crash restart sees it.
+    let restarted_window = std::env::var(webview_recovery::RESTART_WINDOW_ENV)
+        .ok()
+        .and_then(|value| StartWindow::from_env_value(&value));
+    std::env::remove_var(webview_recovery::RESTART_WINDOW_ENV);
+
     let mut builder = tauri::Builder::default();
 
     // Single-instance must be the first plugin, so a second launch exits
@@ -87,7 +97,7 @@ fn main() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // A second launch brings the existing window back even when it
             // is minimized or hidden to the tray; focus alone leaves it on the taskbar.
-            tray::show_main_window(app);
+            tray::on_second_launch(app);
         }));
     }
     builder = builder.plugin(tauri_plugin_clipboard_manager::init());
@@ -96,13 +106,48 @@ fn main() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
 
+    #[cfg_attr(not(any(feature = "e2e", debug_assertions)), allow(unused_mut))]
+    let mut context: tauri::Context = tauri::generate_context!();
+    // The config turns the browser shortcuts (reload, print, find) off. Debug
+    // builds keep them: the app has its own context menu, so they are the way
+    // into dev tools.
+    #[cfg(debug_assertions)]
+    for window in &mut context.config_mut().app.windows {
+        window.browser_accelerator_keys = true;
+    }
+    #[cfg(feature = "e2e")]
+    if let Some(args) = app_paths::e2e_browser_args() {
+        for window in &mut context.config_mut().app.windows {
+            if window.label == auth_popup::MAIN_WINDOW_LABEL {
+                window.additional_browser_args = Some(args.clone());
+            }
+        }
+    }
+
     builder
+        // Tauri and the updater restart Arlet with these arguments; managed
+        // first, this replaces Tauri's own copy of the launch arguments.
+        .manage(autostart::relaunch_env())
         .manage(LogFileLock(Mutex::new(())))
         .manage(library_cache::LibraryCacheState::default())
         .manage(window_state::WindowStateCache::default())
         .manage(hosted_token::HostedTokenState::default())
         .manage(min_version::MinVersionState::default())
-        .setup(|app| {
+        .setup(move |app| {
+            // Release pages get neither grant. E2E builds are release builds
+            // whose tests resize the window.
+            #[cfg(any(debug_assertions, feature = "e2e"))]
+            app.add_capability(
+                tauri::ipc::CapabilityBuilder::new("main-resize")
+                    .window(auth_popup::MAIN_WINDOW_LABEL)
+                    .permission("core:window:allow-set-size"),
+            )?;
+            #[cfg(debug_assertions)]
+            app.add_capability(
+                tauri::ipc::CapabilityBuilder::new("main-diagnostic")
+                    .window(auth_popup::MAIN_WINDOW_LABEL)
+                    .permission("allow-open-music-diagnostic"),
+            )?;
             // Read before the webview exists: its first log lines must
             // already follow Debug Mode.
             let appearance = settings::load_startup_appearance(app.handle());
@@ -125,32 +170,46 @@ fn main() {
             // failure is logged but is not allowed to reintroduce a native
             // frame because the builder already requested decorations=false.
             if let Err(error) = window.set_decorations(false) {
-                eprintln!("Unable to confirm frameless window: {error}");
+                logging::write_native_log(&format!("Unable to confirm frameless window: {error}"));
             }
 
-            let dark = appearance.theme.resolve_dark(&window);
-            if let Err(error) = window_fx::apply_preference(&window, appearance.window_effect, dark)
+            if let Err(error) =
+                window_fx::apply_preference(&window, appearance.window_effect, appearance.theme)
             {
                 // A failed material must not prevent the app from becoming
                 // usable. apply_preference already attempts solid, and this
                 // final retry protects the setup/show path if that attempt
                 // itself returned an error.
-                eprintln!("Unable to apply startup window effect: {error}");
+                logging::write_native_log(&format!(
+                    "Unable to apply startup window effect: {error}"
+                ));
+                let dark = appearance.theme.resolve_dark(&window);
                 if let Err(solid_error) = window_fx::apply_solid(&window, dark) {
-                    eprintln!("Unable to apply solid startup fallback: {solid_error}");
+                    logging::write_native_log(&format!(
+                        "Unable to apply solid startup fallback: {solid_error}"
+                    ));
                 }
             }
             if let Err(error) = webview_recovery::install(&window) {
-                eprintln!("Unable to install WebView2 crash recovery: {error}");
+                logging::write_native_log(&format!(
+                    "Unable to install WebView2 crash recovery: {error}"
+                ));
             }
             if let Err(error) = thumbbar::install(&window) {
-                eprintln!("Unable to install the taskbar toolbar: {error}");
+                logging::write_native_log(&format!(
+                    "Unable to install the taskbar toolbar: {error}"
+                ));
+            }
+            if let Err(error) = tray::watch_session_end(&window) {
+                logging::write_native_log(&format!(
+                    "Unable to watch for Windows shutdown: {error}"
+                ));
             }
             system_events::install(app.handle());
             settings::set_tray_icon(appearance.tray_icon);
             if appearance.tray_icon {
                 if let Err(error) = tray::install(app.handle()) {
-                    eprintln!("Unable to create the tray icon: {error}");
+                    logging::write_native_log(&format!("Unable to create the tray icon: {error}"));
                 }
             }
             // Positioned while still hidden, so there is no visible jump.
@@ -158,15 +217,22 @@ fn main() {
             let background = background_launch::enabled();
             if background {
                 if let Err(error) = background_launch::install(&window) {
-                    eprintln!("Unable to launch in the background: {error}");
+                    logging::write_native_log(&format!(
+                        "Unable to launch in the background: {error}"
+                    ));
                 }
                 // Behind every window before the first show, so it never appears on top.
                 background_launch::send_to_back(&window);
             }
             // A sign-in launch stays in the tray when the tray is up, else it
             // starts minimized. Without a tray a hidden window could not return.
-            let from_autostart = autostart::launched_at_startup();
-            let stay_hidden = from_autostart && tray::is_installed();
+            // A crash restart keeps what the window showed before it.
+            let wanted = restarted_window.unwrap_or(if autostart::launched_at_startup() {
+                StartWindow::Hidden
+            } else {
+                StartWindow::Shown
+            });
+            let stay_hidden = wanted == StartWindow::Hidden && tray::is_installed();
             if !stay_hidden {
                 window.show()?;
             }
@@ -176,7 +242,7 @@ fn main() {
             if background && !stay_hidden {
                 background_launch::send_to_back(&window);
             }
-            if from_autostart && !stay_hidden {
+            if wanted != StartWindow::Shown && !stay_hidden {
                 window.minimize()?;
             }
             #[cfg(debug_assertions)]
@@ -215,7 +281,6 @@ fn main() {
                         // A settings reset closes for its restart; any other
                         // close quits once the page has saved its queue.
                         if !settings::reset_pending() {
-                            use tauri::Manager;
                             api.prevent_close();
                             tray::request_quit(window.app_handle());
                         }
@@ -246,7 +311,7 @@ fn main() {
             clipboard_paste::paste_clipboard_text,
             tray::quit_ready,
             tray::quit_app,
-            tray::restart_app,
+            #[cfg(debug_assertions)]
             music_diagnostic::open_music_diagnostic,
             settings::load_settings,
             settings::save_settings,
@@ -277,7 +342,7 @@ fn main() {
             mini_player::set_mini_player,
             mini_player::set_mini_player_on_top,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .unwrap_or_else(|error| {
             commands::show_error_dialog(&format!("Arlet could not start: {error}"));
             std::process::exit(1);

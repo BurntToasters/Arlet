@@ -19,10 +19,14 @@ export interface WindowsMediaPayload {
 
 export type WindowsMediaRepeat = "off" | "all" | "one";
 
-export function updateWindowsMediaSession(
+/** Rust drops a timeline that arrives before the first session update. */
+let sessionExists = false;
+
+export async function updateWindowsMediaSession(
   payload: WindowsMediaPayload,
 ): Promise<void> {
-  return invoke<void>("update_windows_media_session", { payload });
+  await invoke<void>("update_windows_media_session", { payload });
+  sessionExists = true;
 }
 
 export interface WindowsMediaTimeline {
@@ -65,12 +69,15 @@ export function createTimelineSync(
         return;
       }
     }
-    last = {
-      at,
-      position: positionSeconds,
-      duration: durationSeconds,
-      playing,
-    };
+    // A dropped timeline is not recorded, so the next tick sends it again.
+    if (sessionExists) {
+      last = {
+        at,
+        position: positionSeconds,
+        duration: durationSeconds,
+        playing,
+      };
+    }
     send({ positionSeconds, durationSeconds });
   };
 }

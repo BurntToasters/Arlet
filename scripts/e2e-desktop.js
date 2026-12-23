@@ -5,7 +5,11 @@
  * registered. The tray and the SMTC flyout are release-only evidence. */
 
 import { spawnSync } from "node:child_process";
-import { sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  sleep,
+  waitFor as pollFor,
+  leaveNoParkedQueue,
+} from "./e2e-helpers.js";
 
 const FIFTEEN_MINUTES_MS = 15 * 60_000;
 // The 15-minute timer is shortened only while the scenario runs, so the
@@ -143,7 +147,7 @@ async function resumePlayback(page) {
 async function chooseSleepOption(page, label) {
   await page.evaluate(`
     if (!document.querySelector('.sleep-timer-menu')) {
-      document.querySelector('button[aria-label="Sleep timer"]')?.click();
+      document.querySelector('.sleep-timer-button')?.click();
     }
     return true;`);
   const menuShown = await waitFor(
@@ -151,7 +155,7 @@ async function chooseSleepOption(page, label) {
     "document.querySelector('.sleep-timer-menu')",
   );
   const clicked = await page.evaluate(`
-    const item = [...document.querySelectorAll('.sleep-timer-menu [role=menuitem]')]
+    const item = [...document.querySelectorAll('.sleep-timer-menu [role=menuitemradio]')]
       .find((node) => node.textContent.trim() === ${JSON.stringify(label)});
     item?.click();
     return Boolean(item);`);
@@ -234,8 +238,533 @@ const emitNative = (page, event, payload) =>
     `return window.__ARLET_E2E_TAURI_EVENTS__.emit(${JSON.stringify(event)}, ${JSON.stringify(payload)}) > 0;`,
   );
 
+const THEME_SELECT =
+  '.settings-section[aria-labelledby="appearance-heading"] select';
+const EXPLICIT_SELECT = 'select[aria-label="Explicit content"]';
+const QUALITY_SELECT = 'select[aria-label="Audio quality"]';
+const PERSONALIZE_KEY =
+  "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+const SAVE_REFUSED = "E2E settings save refused";
+
+/** Windows' own app theme; a missing value means light. */
+function windowsUsesDarkApps() {
+  const out = spawnSync(
+    "reg",
+    ["query", PERSONALIZE_KEY, "/v", "AppsUseLightTheme"],
+    { encoding: "utf8", windowsHide: true },
+  );
+  return out.status === 0 && /REG_DWORD\s+0x0\b/u.test(out.stdout);
+}
+
+const schemeIs = (dark) =>
+  `window.matchMedia("(prefers-color-scheme: dark)").matches === ${dark}`;
+
+const selectValue = (selector) =>
+  `document.querySelector(${JSON.stringify(selector)})?.value`;
+
+/** Picks a settings option the way a user would. */
+const chooseSetting = (page, selector, value) =>
+  page.evaluate(`
+    const select = document.querySelector(${JSON.stringify(selector)});
+    if (!select) return false;
+    select.value = ${JSON.stringify(value)};
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;`);
+
+const toggleChecked = (text) =>
+  `[...document.querySelectorAll('label')].find((node) => node.textContent.includes(${JSON.stringify(text)}))?.querySelector('input[type=checkbox]')?.checked`;
+
+const toastIncludes = (text) =>
+  `[...document.querySelectorAll('.action-toast-message')].some((node) => node.textContent.includes(${JSON.stringify(text)}))`;
+
+const dismissToasts = (page) =>
+  page.evaluate(`
+    for (const button of document.querySelectorAll('.action-toast button[aria-label="Dismiss"]')) button.click();
+    return true;`);
+
+/**
+ * While on, every save_settings call is refused the way the native command
+ * refuses one, so nothing reaches the file.
+ */
+const refuseSaves = (page, on) =>
+  page.evaluate(`
+    if (!${on}) {
+      if (window.__ARLET_E2E_SAVE_FETCH__) window.fetch = window.__ARLET_E2E_SAVE_FETCH__;
+      delete window.__ARLET_E2E_SAVE_FETCH__;
+      return true;
+    }
+    const real = (window.__ARLET_E2E_SAVE_FETCH__ ??= window.fetch);
+    window.fetch = (input, init) => {
+      const url = String(input?.url ?? input);
+      if (url.includes("ipc.localhost") && url.endsWith("/save_settings")) {
+        return Promise.resolve(new Response(${JSON.stringify(SAVE_REFUSED)}, {
+          headers: { "Content-Type": "text/plain", "Tauri-Response": "error" },
+        }));
+      }
+      return real.call(window, input, init);
+    };
+    return true;`);
+
+/** A real browser key press, sent through DevTools rather than the DOM. */
+async function pressBrowserKey(page, key, code, keyCode, modifiers = 0) {
+  const base = { key, code, windowsVirtualKeyCode: keyCode, modifiers };
+  await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...base });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+}
+
+/* "Use system setting" failure modes: the theme chosen before it stays on the
+ * window and the page; the page keeps its data-theme; the colour scheme comes
+ * from Arlet's own last theme instead of Windows. Read from the registry,
+ * with no media emulation. */
+async function checkSystemTheme(page, check) {
+  const systemDark = windowsUsesDarkApps();
+  const original = (await savedSettings(page)).theme ?? "system";
+  const results = {};
+  try {
+    for (const pinned of ["dark", "light"]) {
+      await chooseSetting(page, THEME_SELECT, pinned);
+      const applied = await waitFor(page, schemeIs(pinned === "dark"));
+      await chooseSetting(page, THEME_SELECT, "system");
+      const followed = await waitFor(
+        page,
+        `!document.documentElement.dataset.theme && ${schemeIs(systemDark)}`,
+      );
+      results[pinned] = { applied, followed };
+    }
+  } finally {
+    await chooseSetting(page, THEME_SELECT, original);
+  }
+  check(
+    "Use system setting follows the Windows theme again after Dark or Light",
+    Object.values(results).every((item) => item.applied && item.followed),
+    { systemDark, ...results },
+  );
+}
+
+/* Rejected save failure modes: the control keeps the refused value; the
+ * refused value takes effect anyway (theme, autoplay, audio quality); no error
+ * is shown; a later save writes the refused value or fails too. */
+async function checkRefusedSaves(page, check) {
+  await chooseSetting(page, THEME_SELECT, "system");
+  await waitForSetting(page, "theme", "system");
+  const before = await savedSettings(page);
+  const quality = before.audioQuality === "standard" ? "high" : "standard";
+  const bitrate = await page.evaluate(
+    "return window.MusicKit.getInstance().bitrate;",
+  );
+  const systemDark = windowsUsesDarkApps();
+  // Each control must go back to what the saved file holds.
+  const launch = before.launchAtStartup === true;
+  const tray = before.trayIcon !== false;
+  const autoplay = before.autoplay !== false;
+  const singleKey = before.singleKeyShortcuts !== false;
+  const results = {};
+  const refused = async (name, change, restored) => {
+    await dismissToasts(page);
+    await change();
+    const errorShown = await waitFor(page, toastIncludes(SAVE_REFUSED));
+    const putBack = await waitFor(page, restored);
+    results[name] = { errorShown, putBack };
+  };
+  try {
+    await refuseSaves(page, true);
+    await refused(
+      "launchAtStartup",
+      () => page.evaluate(clickToggle(LAUNCH_LABEL)),
+      `${toggleChecked(LAUNCH_LABEL)} === ${launch}`,
+    );
+    await refused(
+      "singleKeyShortcuts",
+      () => page.evaluate(clickToggle("Single-key shortcuts")),
+      `${toggleChecked("Single-key shortcuts")} === ${singleKey}`,
+    );
+    await refused(
+      "trayIcon",
+      () => page.evaluate(clickToggle("Show tray icon")),
+      `${toggleChecked("Show tray icon")} === ${tray}`,
+    );
+    await refused(
+      "theme",
+      () => chooseSetting(page, THEME_SELECT, systemDark ? "light" : "dark"),
+      `${selectValue(THEME_SELECT)} === "system" && !document.documentElement.dataset.theme && ${schemeIs(systemDark)}`,
+    );
+    await refused(
+      "autoplay",
+      () => page.evaluate(clickToggle("Autoplay")),
+      `${toggleChecked("Autoplay")} === ${autoplay} && window.MusicKit.getInstance().autoplayEnabled === ${autoplay}`,
+    );
+    await refused(
+      "audioQuality",
+      () => chooseSetting(page, QUALITY_SELECT, quality),
+      `${selectValue(QUALITY_SELECT)} === ${JSON.stringify(before.audioQuality ?? "high")} && window.MusicKit.getInstance().bitrate === ${JSON.stringify(bitrate)}`,
+    );
+  } finally {
+    await refuseSaves(page, false);
+    await dismissToasts(page);
+  }
+  const after = await savedSettings(page);
+  check(
+    "a refused settings save puts the previous value back and shows the error",
+    Object.values(results).length === 6 &&
+      Object.values(results).every((item) => item.errorShown && item.putBack) &&
+      JSON.stringify(after) === JSON.stringify(before),
+    { results, before, after },
+  );
+  await page.evaluate(clickToggle("Show tray icon"));
+  const laterSaved = await waitForSetting(page, "trayIcon", !tray);
+  await page.evaluate(clickToggle("Show tray icon"));
+  const laterRestored = await waitForSetting(page, "trayIcon", tray);
+  const later = await savedSettings(page);
+  check(
+    "a save after a refused one writes only the new change",
+    laterSaved &&
+      laterRestored &&
+      later.launchAtStartup === before.launchAtStartup &&
+      later.theme === before.theme &&
+      later.autoplay === before.autoplay,
+    { laterSaved, laterRestored, later },
+  );
+}
+
+const settingsControl = (name) =>
+  `[...document.querySelectorAll(".settings-layout label.settings-field")].find((node) => node.querySelector("span")?.textContent.trim() === ${JSON.stringify(name)})?.querySelector("input, select")`;
+
+const settingsHelp = (name) =>
+  `(document.getElementById(${settingsControl(name)}?.getAttribute("aria-describedby"))?.textContent.replace(/\\s+/g, " ").trim() ?? "")`;
+
+/* Clean keeps Autoplay off. Failure modes: the switch shows on or can be used
+ * under Clean; nothing says why; the saved choice is overwritten, or does not
+ * come back with Auto. */
+async function checkAutoplayUnderClean(page, check) {
+  const input = settingsControl("Autoplay");
+  const before = (await savedSettings(page)).autoplay !== false;
+  let result = {};
+  try {
+    if (!before) {
+      await page.evaluate(clickToggle("Autoplay"));
+      await waitForSetting(page, "autoplay", true);
+    }
+    await chooseSetting(page, EXPLICIT_SELECT, "clean");
+    const clean = await waitForSetting(page, "explicitContent", "clean");
+    const off = await waitFor(
+      page,
+      `${input}?.checked === false && ${input}.disabled === true`,
+    );
+    const explained = await waitFor(
+      page,
+      `${settingsHelp("Autoplay")}.includes("Clean")`,
+    );
+    await page.evaluate(clickToggle("Autoplay"));
+    const inert = await page.evaluate(`return ${input}?.checked === false;`);
+    const kept = (await savedSettings(page)).autoplay;
+    await chooseSetting(page, EXPLICIT_SELECT, "auto");
+    const back = await waitFor(
+      page,
+      `${input}?.checked === true && ${input}.disabled === false && window.MusicKit.getInstance().autoplayEnabled === true`,
+    );
+    result = { clean, off, explained, inert, kept, back };
+  } finally {
+    await chooseSetting(page, EXPLICIT_SELECT, "auto");
+    await waitForSetting(page, "explicitContent", "auto");
+    if (((await savedSettings(page)).autoplay !== false) !== before) {
+      await page.evaluate(clickToggle("Autoplay"));
+      await waitForSetting(page, "autoplay", before);
+    }
+  }
+  check(
+    "Clean shows Autoplay off and disabled with a reason, and keeps the saved choice",
+    result.clean &&
+      result.off &&
+      result.explained &&
+      result.inert &&
+      result.kept === true &&
+      result.back,
+    result,
+  );
+}
+
+/* Settings help failure modes: a control has no name; it has no help, or its
+ * description points at another control's; the help sits inside the label and
+ * becomes part of the name; a text is said twice; the diagnostics report claims
+ * that account data is removed. */
+async function checkSettingsHelp(page, check) {
+  const described = [
+    "Release channel",
+    "Resume where I left off",
+    "Autoplay",
+    "Audio quality",
+    "Explicit content",
+    "Show tray icon",
+    "Launch Arlet when Windows starts",
+    "Single-key shortcuts",
+    "Debug mode",
+  ];
+  const result = await page.evaluate(`
+    const layout = document.querySelector(".settings-layout");
+    const text = (node) => node?.textContent.replace(/\\s+/g, " ").trim() ?? "";
+    const controls = [...layout.querySelectorAll("input, select")].map((node) => {
+      const help = document.getElementById(node.getAttribute("aria-describedby"));
+      const item = node.closest(".settings-item, .settings-advanced-group");
+      return {
+        name: node.getAttribute("aria-label") ?? text(node.closest("label")?.querySelector("span")),
+        help: text(help),
+        beside: Boolean(help && item?.contains(help) && !node.closest("label")?.contains(help)),
+      };
+    });
+    const texts = [...layout.querySelectorAll(".settings-field-help")].map(text);
+    const report = [...layout.querySelectorAll("button")].find((node) => node.textContent.includes("Copy diagnostics report"));
+    return {
+      controls,
+      repeated: texts.filter((value, index) => texts.indexOf(value) !== index),
+      report: text(document.getElementById(report?.getAttribute("aria-describedby"))),
+    };`);
+  check(
+    "each Settings control has a name and its own help beside it, said once",
+    result.controls.every((control) => control.name) &&
+      described.every((name) =>
+        result.controls.some(
+          (control) =>
+            control.name === name && control.help && control.beside === true,
+        ),
+      ) &&
+      result.repeated.length === 0,
+    result,
+  );
+  check(
+    "the diagnostics report text says tokens are removed, not account data",
+    result.report.includes(
+      "Tokens are removed. The report lists recent app events and errors.",
+    ) && !/account data/iu.test(result.report),
+    { report: result.report },
+  );
+}
+
+/* Single-key switch failure modes: it is not saved; it does not show the saved
+ * value; its help does not say that Ctrl+/ still opens the list. */
+async function checkSingleKeySwitch(page, check) {
+  const input = settingsControl("Single-key shortcuts");
+  const before = (await savedSettings(page)).singleKeyShortcuts !== false;
+  let result = {};
+  try {
+    const help = await page.evaluate(
+      `return ${settingsHelp("Single-key shortcuts")};`,
+    );
+    await page.evaluate(clickToggle("Single-key shortcuts"));
+    const saved = await waitForSetting(page, "singleKeyShortcuts", !before);
+    const shown = await waitFor(page, `${input}?.checked === ${!before}`);
+    result = { help, saved, shown };
+  } finally {
+    if (((await savedSettings(page)).singleKeyShortcuts !== false) !== before) {
+      await page.evaluate(clickToggle("Single-key shortcuts"));
+      await waitForSetting(page, "singleKeyShortcuts", before);
+    }
+  }
+  check(
+    "the single-key shortcuts switch saves and says Ctrl+/ still opens the list",
+    result.help?.includes("Ctrl+/") && result.saved && result.shown,
+    result,
+  );
+}
+
+const CHANNEL_SELECT =
+  '.settings-section[aria-labelledby="updates-heading"] select';
+const CHANNEL_IN_USE = `[...document.querySelectorAll('.settings-section[aria-labelledby="about-heading"] .settings-field')].find((node) => node.querySelector("span")?.textContent.trim() === "Update channel in use")?.querySelector("strong")?.textContent.trim()`;
+
+const playbackControls = (page) =>
+  page.evaluate(`
+    return Object.fromEntries([
+      ["autoplay", ${settingsControl("Autoplay")}, ${settingsHelp("Autoplay")}],
+      ["quality", ${settingsControl("Audio quality")}, ${settingsHelp("Audio quality")}],
+    ].map(([key, node, help]) => [key, { disabled: node?.disabled ?? null, help }]));`);
+
+const bothOff = (reason) =>
+  `[${settingsControl("Autoplay")}, ${settingsControl("Audio quality")}].every((node) => node?.disabled === true) && [${settingsHelp("Autoplay")}, ${settingsHelp("Audio quality")}].every((help) => help.includes(${JSON.stringify(reason)}))`;
+
+const BOTH_ON = `[${settingsControl("Autoplay")}, ${settingsControl("Audio quality")}].every((node) => node?.disabled === false)`;
+
+/** Loads a fresh document and waits until its shell is up. */
+async function reloadPage(page) {
+  await page.evaluate("window.__ARLET_E2E_OLD_PAGE__ = true; return true;");
+  await page.send("Page.reload", { ignoreCache: true });
+  return waitFor(
+    page,
+    `!window.__ARLET_E2E_OLD_PAGE__ && document.querySelector(".app-shell .player-bar")`,
+    30_000,
+  );
+}
+
+/* Unavailable playback settings failure modes: Autoplay or Audio quality can be
+ * used while the PC is offline or MusicKit is not ready, and fails after the
+ * click; no reason is shown; they stay off once both are back. Channel in use:
+ * it names Stable or Beta before any check has resolved one. */
+async function checkUnavailableSettings(page, check) {
+  let offline = {};
+  try {
+    await page.evaluate(`
+      Object.defineProperty(navigator, "onLine", { configurable: true, get: () => false });
+      window.dispatchEvent(new Event("offline"));
+      return true;`);
+    offline.off = await waitFor(page, bothOff("offline"));
+    offline.controls = await playbackControls(page);
+  } finally {
+    await page.evaluate(`
+      delete navigator.onLine;
+      window.dispatchEvent(new Event("online"));
+      return true;`);
+  }
+  offline.back = await waitFor(page, BOTH_ON);
+  check(
+    "Audio quality and Autoplay are off with a reason while the PC is offline",
+    offline.off && offline.back,
+    offline,
+  );
+
+  await leaveNoParkedQueue(page);
+  // MusicKit never finishes starting in the next document.
+  const held = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source:
+      "if (window.MusicKit) window.MusicKit.configure = () => new Promise(() => {});",
+  });
+  let starting = {};
+  try {
+    starting.reloaded = await reloadPage(page);
+    await page.evaluate("location.hash = '#/settings'; return true;");
+    starting.off = await waitFor(
+      page,
+      bothOff("connects to Apple Music"),
+      10_000,
+    );
+    starting.controls = await playbackControls(page);
+    starting.unchecked = await waitFor(
+      page,
+      `${CHANNEL_IN_USE} === "Not checked yet"`,
+    );
+  } finally {
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+      identifier: held.identifier,
+    });
+    starting.restored =
+      (await reloadPage(page)) &&
+      (await waitFor(
+        page,
+        `document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+        15_000,
+      ));
+    await leaveNoParkedQueue(page);
+    await openSettings(page);
+  }
+  starting.back = await waitFor(page, BOTH_ON);
+  check(
+    "Audio quality and Autoplay are off with a reason until MusicKit is ready",
+    starting.reloaded && starting.off && starting.restored && starting.back,
+    starting,
+  );
+  check(
+    "the update channel in use says Not checked yet before any check",
+    starting.unchecked,
+    starting,
+  );
+}
+
+/** While on, the updater plugin answers "no update" without a network request. */
+const stubUpdateCheck = (page, on) =>
+  page.evaluate(`
+    if (!${on}) {
+      if (window.__ARLET_E2E_UPDATE_FETCH__) window.fetch = window.__ARLET_E2E_UPDATE_FETCH__;
+      delete window.__ARLET_E2E_UPDATE_FETCH__;
+      return true;
+    }
+    const real = (window.__ARLET_E2E_UPDATE_FETCH__ ??= window.fetch);
+    window.fetch = (input, init) => {
+      const url = String(input?.url ?? input);
+      if (url.includes("ipc.localhost") && decodeURIComponent(url).endsWith("/plugin:updater|check")) {
+        return Promise.resolve(new Response("null", {
+          headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+        }));
+      }
+      return real.call(window, input, init);
+    };
+    return true;`);
+
+/* Channel in use failure modes: a check does not fill it in; a channel change
+ * keeps the old feed's name; the next check does not name the new feed. */
+async function checkChannelInUse(page, check) {
+  const original = (await savedSettings(page)).updateChannel ?? "auto";
+  const other = original === "stable" ? "beta" : "stable";
+  const checkNow = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
+  const runCheck = async () => {
+    if (!(await waitFor(page, checkNow, 45_000))) return false;
+    await page.evaluate(`${checkNow}?.click(); return true;`);
+    return waitFor(
+      page,
+      `document.querySelector(".update-status-up-to-date")`,
+      15_000,
+    );
+  };
+  const inUse = () => page.evaluate(`return ${CHANNEL_IN_USE};`);
+  const result = {};
+  try {
+    await stubUpdateCheck(page, true);
+    result.checked = await runCheck();
+    result.first = await inUse();
+    await chooseSetting(page, CHANNEL_SELECT, other);
+    result.cleared = await waitFor(
+      page,
+      `${CHANNEL_IN_USE} === "Not checked yet"`,
+    );
+    result.rechecked = await runCheck();
+    result.second = await inUse();
+  } finally {
+    await chooseSetting(page, CHANNEL_SELECT, original);
+    await waitForSetting(page, "updateChannel", original);
+    await stubUpdateCheck(page, false);
+  }
+  check(
+    "the update channel in use follows checks and resets on a channel change",
+    result.checked &&
+      /^(Stable|Beta)( \(auto\))?$/u.test(result.first ?? "") &&
+      result.cleared &&
+      result.rechecked &&
+      result.second === (other === "stable" ? "Stable" : "Beta"),
+    { original, other, ...result },
+  );
+}
+
+/* Browser shortcut failure modes: F5, or Ctrl+R while a dialog is open,
+ * reloads the page, which stops the music and drops the queue. A marker on
+ * window only survives when the document does. */
+async function checkBrowserKeys(page, check) {
+  await page.evaluate(`
+    window.__ARLET_E2E_NO_RELOAD__ = true;
+    document.activeElement?.blur();
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "?", shiftKey: true, bubbles: true }));
+    return true;`);
+  const dialogOpen = await waitFor(
+    page,
+    "document.querySelector('[role=dialog]')",
+  );
+  await pressBrowserKey(page, "r", "KeyR", 82, 2);
+  await pressBrowserKey(page, "F5", "F5", 116);
+  // A reload would start within this; the old document is then gone.
+  await sleep(1500);
+  let survived = false;
+  try {
+    survived = await page.evaluate(
+      "return window.__ARLET_E2E_NO_RELOAD__ === true;",
+    );
+  } catch {
+    // Torn down by a reload.
+  }
+  await pressBrowserKey(page, "Escape", "Escape", 27);
+  check("F5 and Ctrl+R do not reload the page", dialogOpen && survived, {
+    dialogOpen,
+    survived,
+  });
+}
+
 export async function runDesktop({ page, check }) {
   try {
+    await leaveNoParkedQueue(page);
     await page.evaluate(`
       window.__ARLET_E2E_MUSIC__.reset();
       window.__ARLET_E2E_NATIVE_SET_TIMEOUT__ ??= window.setTimeout;
@@ -250,9 +779,9 @@ export async function runDesktop({ page, check }) {
     // Inline styles need explicit units since Preact 11; a bare number is
     // dropped and the menu opens away from its button.
     const placement = await page.evaluate(`
-      document.querySelector('button[aria-label="Sleep timer"]')?.click();
+      document.querySelector('.sleep-timer-button')?.click();
       await new Promise((resolve) => requestAnimationFrame(resolve));
-      const button = document.querySelector('button[aria-label="Sleep timer"]')?.getBoundingClientRect();
+      const button = document.querySelector('.sleep-timer-button')?.getBoundingClientRect();
       const menu = document.querySelector('.sleep-timer-menu')?.getBoundingClientRect();
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       return button && menu
@@ -298,10 +827,10 @@ export async function runDesktop({ page, check }) {
       { armedAgain, cancelled, pausedAfterCancel, stillPlaying },
     );
 
-    // End of track: pauses at the next item change, before the next song's start.
+    // End of song: pauses at the next item change, before the next song's start.
     await startPlayback(page, ["song-a", "song-c"]);
-    const armedEnd = await chooseSleepOption(page, "End of track");
-    const endLabel = await sleepLabelShown(page, "End of track");
+    const armedEnd = await chooseSleepOption(page, "End of song");
+    const endLabel = await sleepLabelShown(page, "End of song");
     await page.evaluate(
       "window.__ARLET_E2E_MUSIC__.finishCurrentTrack(); return true;",
     );
@@ -319,21 +848,21 @@ export async function runDesktop({ page, check }) {
     );
     const endCleared = await sleepLabelCleared(page);
     check(
-      "end of track pauses at the next track change",
+      "end of song pauses at the next track change",
       armedEnd && endLabel && pausedAtNext && pausedState && endCleared,
       { armedEnd, endLabel, pausedAtNext, pausedState, endCleared },
     );
 
-    // End of track at queue end: the timer ends with playback and clears.
+    // End of song at queue end: the timer ends with playback and clears.
     await startPlayback(page, ["song-c"]);
-    await chooseSleepOption(page, "End of track");
-    await sleepLabelShown(page, "End of track");
+    await chooseSleepOption(page, "End of song");
+    await sleepLabelShown(page, "End of song");
     await page.evaluate(
       "window.__ARLET_E2E_MUSIC__.finishCurrentTrack(); return true;",
     );
     const queueEndCleared = await sleepLabelCleared(page);
     check(
-      "end of track clears the timer when the queue runs out",
+      "end of song clears the timer when the queue runs out",
       queueEndCleared,
       { queueEndCleared },
     );
@@ -609,7 +1138,16 @@ export async function runDesktop({ page, check }) {
       },
     );
 
+    await checkSystemTheme(page, check);
+    await checkRefusedSaves(page, check);
+    await checkAutoplayUnderClean(page, check);
+    await checkSettingsHelp(page, check);
+    await checkSingleKeySwitch(page, check);
+    await checkChannelInUse(page, check);
+    await checkUnavailableSettings(page, check);
     await page.evaluate("location.hash = '#/home'; return true;");
+    // Last: a reload, if one happened, takes the page's state with it.
+    await checkBrowserKeys(page, check);
   } finally {
     await page.evaluate(`
       if (window.__ARLET_E2E_NATIVE_SET_TIMEOUT__) {

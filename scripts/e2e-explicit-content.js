@@ -1,7 +1,12 @@
 ﻿// Synthetic end-to-end coverage for legacy setting normalization, Clean filtering, and restricted-account Auto Play.
 import fs from "node:fs";
 import path from "node:path";
-import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  fixtureCall,
+  sleep,
+  waitFor as pollFor,
+  leaveNoParkedQueue,
+} from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const EXPLICIT_ID = "song-c";
@@ -23,7 +28,7 @@ const PLAYLIST_NAME = "Fixture Playlist";
 const NOTICE_EVENT = "arlet:action-notice";
 const ERROR_EVENT = "arlet:action-error";
 const RESTRICTED_ERROR =
-  "MusicKit restricted this song. Check your Apple Music content settings.";
+  "Apple Music restricted this song. Check your Apple Music content settings.";
 const SELECT =
   'document.querySelector("select[aria-label=\\\"Explicit content\\\"]")';
 const PLAYLIST_HASH = "#/playlist/playlist-1";
@@ -332,7 +337,7 @@ const BIG_FIRST_ID = "big-0000";
 // The last song of the first 100-song refill chunk (big-0016 to big-0115).
 const BIG_REFILL_LAST_ID = "big-0115";
 const SKIPPED_ONE_NOTICE =
-  "Skipped 1 explicit song because MusicKit restricted explicit content.";
+  "Skipped 1 explicit song because Apple Music restricted explicit content.";
 const INSERT_DROP_LOG =
   "MusicKit removed 1 explicit song from the added songs as restricted.";
 const REPLACED_QUEUE_LOG =
@@ -350,7 +355,7 @@ async function setShuffle(page, on) {
   );
 }
 
-/** Opens Settings' Advanced panel (same control the Debug Mode checks use). */
+/** Opens Settings' Advanced panel (same control the Debug mode checks use). */
 async function openAdvancedPanel(page) {
   const toggle =
     'document.querySelector(\'.settings-section[aria-labelledby="advanced-heading"] button[aria-controls="advanced-details"]\')';
@@ -368,7 +373,7 @@ async function openAdvancedPanel(page) {
 }
 
 /**
- * Sets Debug Mode through Settings and waits until it is saved. Debug Mode is
+ * Sets Debug mode through Settings and waits until it is saved. Debug mode is
  * off in a fresh profile, and the app writes its log (arlet.log) only with it
  * on, so the log checks need it on.
  */
@@ -379,7 +384,7 @@ async function setDebugMode(page, enabled) {
   const changed = opened
     ? await page.evaluate(`
         const input = [...document.querySelectorAll("label.settings-toggle-field")]
-          .find((label) => label.textContent.includes("Debug Mode"))
+          .find((label) => label.textContent.includes("Debug mode"))
           ?.querySelector('input[type="checkbox"]');
         if (!input) return false;
         if (input.checked !== ${Boolean(enabled)}) input.click();
@@ -431,7 +436,7 @@ async function playBigPlaylistFromFirstRow(page) {
   `);
 }
 
-/** Opens the Up Next drawer if it is closed; its rest note lists the unqueued songs. */
+/** Opens the Playing Next drawer if it is closed; its rest note lists the unqueued songs. */
 async function openUpNext(page) {
   return page.evaluate(`
     if (!document.querySelector(".queue-drawer")) {
@@ -441,13 +446,151 @@ async function openUpNext(page) {
   `);
 }
 
-/** Songs still to be queued, read from the Up Next rest note (0 when none). */
+/** Songs still to be queued, read from the Playing Next rest note (0 when none). */
 function remainingSongs(page) {
   return page.evaluate(`
     const text = document.querySelector(".queue-rest-note")?.textContent ?? "";
     const match = text.match(/([\\d,]+) more songs?/);
     return match ? Number(match[1].replace(/,/g, "")) : 0;
   `);
+}
+
+const BIG_SIZE = 1200;
+const bigIds = Array.from(
+  { length: BIG_SIZE },
+  (_, index) => `big-${String(index).padStart(4, "0")}`,
+);
+const restNoteIncludes = (text) =>
+  `(document.querySelector(".queue-rest-note")?.textContent ?? "").includes(${q(text)})`;
+
+/** Every big-playlist song rated clean except `explicitId`, with Clean off. */
+async function prepareBigRatings(page, explicitId) {
+  await chooseExplicit(page, "auto");
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    {
+      explicitSongIds: [explicitId],
+      cleanSongIds: [...bigIds.filter((id) => id !== explicitId), "song-e"],
+    },
+  ]);
+}
+
+const QUEUED = "window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length";
+
+/**
+ * Plays the big playlist from its menu, which reads it page by page. A visited
+ * detail page would hand Play every song at once, with no later pages.
+ */
+async function playBigPlaylistFromMenu(page) {
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await fixtureCall(page, "selectContext", [
+    { id: "playlist-big", kind: "playlist", source: "library" },
+  ]);
+  const ready = await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="play-now"]:not(:disabled)')`,
+  );
+  if (!ready) return false;
+  return page.evaluate(
+    `document.querySelector('.context-menu [data-menu-item="play-now"]')?.click(); return true;`,
+  );
+}
+
+const queuedAndRest = (page) =>
+  page.evaluate(
+    `return { queued: ${QUEUED}, note: document.querySelector(".queue-rest-note")?.textContent ?? "" };`,
+  );
+
+/**
+ * Failure modes: Clean adds a later page unfiltered, so the next queue change
+ * rebuilds the queue and restarts the current song.
+ */
+async function checkCleanLaterPages(page, check) {
+  const explicitId = "big-0350";
+  await prepareBigRatings(page, explicitId);
+  const clean = await chooseExplicit(page, "clean");
+  const started = await playBigPlaylistFromMenu(page);
+  await openUpNext(page);
+  // 1,200 songs less the explicit one, big-0001 (it cannot stream), and 115 queued.
+  const pagesIn = await waitFor(
+    page,
+    restNoteIncludes("1,083 more songs"),
+    20_000,
+  );
+  await fixtureCall(page, "emitPlaybackTime", [95]);
+  const mark = (await snapshot(page)).transitions.length;
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Next song"]')?.click(); return true;`,
+  );
+  await sleep(1500);
+  const after = await snapshot(page);
+  const since = after.transitions.slice(mark);
+  check(
+    "Clean filters later playlist pages as they arrive, without rebuilding the queue",
+    clean &&
+      started &&
+      pagesIn &&
+      after.queue.index === 1 &&
+      !since.some((item) => item.type === "setQueue") &&
+      (await remainingSongs(page)) === 1083,
+    {
+      pagesIn,
+      ...(await queuedAndRest(page)),
+      since: since.map((item) => item.type),
+    },
+  );
+}
+
+/**
+ * Failure modes: turning Clean on restarts the current song at 0:00, and the
+ * pages still loading are dropped by the rebuild.
+ */
+async function checkCleanWhileLoading(page, check) {
+  await prepareBigRatings(page, "big-0050");
+  await fixtureCall(page, "configure", [
+    { delayPaths: ["playlist-big/tracks?offset="], delayMs: 2500 },
+  ]);
+  const started = await playBigPlaylistFromMenu(page);
+  await openUpNext(page);
+  const queued = await waitFor(page, `${QUEUED} === 115`, 15_000);
+  await fixtureCall(page, "emitPlaybackTime", [95]);
+  const mark = (await snapshot(page)).transitions.length;
+  await chooseExplicit(page, "clean");
+  const resumed = await waitFor(
+    page,
+    FIXTURE +
+      `.snapshot().transitions.slice(${mark}).some((item) => item.type === "seekToTime" && item.seconds === 95)`,
+  );
+  const atRebuild = await queuedAndRest(page);
+  // As above, but the rebuild queues 116: big-0001 is already gone from it.
+  const pagesIn = await waitFor(
+    page,
+    restNoteIncludes("1,082 more songs"),
+    25_000,
+  );
+  const after = await snapshot(page);
+  const since = after.transitions.slice(mark);
+  check(
+    "turning Clean on resumes the current song at its position and keeps loading pages",
+    started &&
+      queued &&
+      resumed &&
+      // Pages must still be loading at the rebuild, or nothing is at risk.
+      !atRebuild.note.includes("1,082 more songs") &&
+      pagesIn &&
+      since.filter((item) => item.type === "setQueue").length === 1 &&
+      after.queue.activeId === "big-0000" &&
+      !after.queue.items.some((item) => item.id === "big-0050"),
+    {
+      queued,
+      resumed,
+      pagesIn,
+      atRebuild,
+      ...(await queuedAndRest(page)),
+      since: since.map((item) => item.type),
+    },
+  );
+  await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
 }
 
 export async function runExplicitContent({ page, check }) {
@@ -459,7 +602,7 @@ export async function runExplicitContent({ page, check }) {
   const reloaded = await reloadApp(page);
   // Reload creates a fresh fixture. Clear any prior scenario's parked queue
   // before configuring ratings for this scenario.
-  await fixtureCall(page, "reset");
+  await leaveNoParkedQueue(page);
   await deleteSavedQueue(page);
   await fixtureCall(page, "configure", [
     {
@@ -811,9 +954,36 @@ export async function runExplicitContent({ page, check }) {
     mixedActions.notices.some(
       (notice) =>
         notice.includes("explicit song") &&
-        notice.includes("because MusicKit restricted explicit content."),
+        notice.includes("because Apple Music restricted explicit content."),
     ) && !mixedActions.notices.some((notice) => notice.includes("Skipped “")),
     { notices: mixedActions.notices, errors: mixedActions.errors },
+  );
+
+  // Failure mode: a song the restriction removed stays in Previous's history,
+  // so going back sends it to MusicKit again.
+  const restrictedMark = await countTransitions(page, "setQueue");
+  const restrictedPlaysBefore = await countTransitions(page, "play");
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Previous song"]')?.click(); return true;`,
+  );
+  const wentBack = await waitFor(
+    page,
+    FIXTURE +
+      `.snapshot().transitions.filter((item) => item.type === "play").length > ${restrictedPlaysBefore}`,
+  );
+  const backSnapshot = await snapshot(page);
+  const backIds = backSnapshot.transitions
+    .filter((item) => item.type === "setQueue")
+    .slice(restrictedMark)
+    .flatMap((item) => item.ids ?? []);
+  check(
+    "Previous after a restricted Play does not send the removed songs again",
+    wentBack &&
+      backSnapshot.queue.activeId === "song-a" &&
+      backIds.length > 0 &&
+      !backIds.includes(EXPLICIT_ID) &&
+      !backIds.includes(DUPLICATE_ID),
+    { wentBack, activeId: backSnapshot.queue.activeId, backIds },
   );
 
   // Nothing playable: every playlist-1 song is explicit, so the restriction
@@ -979,7 +1149,7 @@ export async function runExplicitContent({ page, check }) {
     20_000,
   );
   await page.evaluate(`
-    document.querySelector('button[aria-label="Next track"]')?.click();
+    document.querySelector('button[aria-label="Next song"]')?.click();
     return true;
   `);
   const bigSkipped = await waitFor(
@@ -1452,6 +1622,9 @@ export async function runExplicitContent({ page, check }) {
     );
   }
   await setShuffle(page, false);
+
+  await checkCleanLaterPages(page, check);
+  await checkCleanWhileLoading(page, check);
 
   await chooseExplicit(page, "auto");
   await fixtureCall(page, "configure", [

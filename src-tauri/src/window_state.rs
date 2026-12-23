@@ -91,6 +91,59 @@ pub fn usable_state_scaled(
         .map(|(_, clamped)| clamped)
 }
 
+/// Moves a normal rectangle to `monitors[target]`, keeping its place on the
+/// work area and its logical size. Unchanged when it is mostly there already.
+pub fn on_monitor(
+    state: WindowState,
+    monitors: &[Rect],
+    scales: &[f64],
+    target: usize,
+) -> WindowState {
+    let Some(to) = monitors.get(target) else {
+        return state;
+    };
+    let from = monitors
+        .iter()
+        .enumerate()
+        .map(|(index, monitor)| {
+            let shared = overlap(state.x, state.width, monitor.x, monitor.width)
+                * overlap(state.y, state.height, monitor.y, monitor.height);
+            (shared, index)
+        })
+        .filter(|(shared, _)| *shared > 0)
+        .max()
+        .map(|(_, index)| index);
+    if from == Some(target) {
+        return state;
+    }
+    let scale = |index: usize| {
+        scales
+            .get(index)
+            .copied()
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0)
+    };
+    let ratio = from.map_or(1.0, |from| scale(target) / scale(from));
+    let scaled = |value: f64| (value * ratio).round() as i64;
+    let width = (scaled(f64::from(state.width)) as u32).min(to.width);
+    let height = (scaled(f64::from(state.height)) as u32).min(to.height);
+    let room_x = i64::from(to.width - width);
+    let room_y = i64::from(to.height - height);
+    let (offset_x, offset_y) = from.map_or((room_x / 2, room_y / 2), |from| {
+        (
+            scaled(f64::from(state.x - monitors[from].x)),
+            scaled(f64::from(state.y - monitors[from].y)),
+        )
+    });
+    WindowState {
+        x: to.x + offset_x.clamp(0, room_x) as i32,
+        y: to.y + offset_y.clamp(0, room_y) as i32,
+        width,
+        height,
+        ..state
+    }
+}
+
 pub fn parse_state(text: &str) -> Option<WindowState> {
     serde_json::from_str(text).ok()
 }
@@ -120,19 +173,36 @@ pub fn monitor_rects(window: &WebviewWindow) -> (Vec<Rect>, Vec<f64>) {
         .available_monitors()
         .unwrap_or_default()
         .iter()
-        .map(|monitor| {
-            let area = monitor.work_area();
-            (
-                Rect {
-                    x: area.position.x,
-                    y: area.position.y,
-                    width: area.size.width,
-                    height: area.size.height,
-                },
-                monitor.scale_factor(),
-            )
-        })
+        .map(|monitor| (work_area_rect(monitor), monitor.scale_factor()))
         .unzip()
+}
+
+fn work_area_rect(monitor: &tauri::window::Monitor) -> Rect {
+    let area = monitor.work_area();
+    Rect {
+        x: area.position.x,
+        y: area.position.y,
+        width: area.size.width,
+        height: area.size.height,
+    }
+}
+
+/// Win+Shift+Arrow moves a maximized window without reporting a new normal
+/// rectangle, so the saved one follows the window's monitor.
+fn follow_maximized(window: &tauri::Window, state: WindowState) -> WindowState {
+    let (Ok(Some(current)), Ok(all)) = (window.current_monitor(), window.available_monitors())
+    else {
+        return state;
+    };
+    let (monitors, scales): (Vec<Rect>, Vec<f64>) = all
+        .iter()
+        .map(|monitor| (work_area_rect(monitor), monitor.scale_factor()))
+        .unzip();
+    let target = work_area_rect(&current);
+    match monitors.iter().position(|monitor| *monitor == target) {
+        Some(target) => on_monitor(state, &monitors, &scales, target),
+        None => state,
+    }
 }
 
 /// Applies the saved geometry to the still-hidden main window. Call
@@ -179,12 +249,16 @@ pub fn settle_after_show(window: &WebviewWindow, state: WindowState) {
 }
 
 /// Records the window's geometry after a move or resize. Minimized windows
-/// report off-screen coordinates and are skipped; while maximized only the
-/// flag changes, so un-maximizing later returns to the last normal size.
+/// report off-screen coordinates and full screen ones the monitor, so both are
+/// skipped; while maximized the normal size is kept, so un-maximizing later
+/// returns to it.
 pub fn record(window: &tauri::Window) {
     // Mini mode resizes the window to a fixed compact size; that must not
     // replace the normal geometry saved for the next launch.
-    if crate::mini_player::is_active() || window.is_minimized().unwrap_or(true) {
+    if crate::mini_player::is_active()
+        || window.is_minimized().unwrap_or(true)
+        || window.is_fullscreen().unwrap_or(false)
+    {
         return;
     }
     let Some(cache) = window.app_handle().try_state::<WindowStateCache>() else {
@@ -197,6 +271,7 @@ pub fn record(window: &tauri::Window) {
         // Without an earlier normal geometry the maximized rectangle would be
         // saved as the normal size, so wait for a normal move or resize.
         if let Some(state) = current.as_mut() {
+            *state = follow_maximized(window, *state);
             state.maximized = true;
             drop(current);
             schedule_persist(window.app_handle());
@@ -269,7 +344,7 @@ fn persist_app(app: &tauri::AppHandle) {
         return;
     };
     if let Err(error) = crate::settings::atomic_write_text(&path, &json) {
-        eprintln!("Unable to save window state: {error}");
+        crate::logging::write_native_log(&format!("Unable to save window state: {error}"));
     }
 }
 
@@ -331,6 +406,35 @@ mod tests {
         assert_eq!(
             usable_state(state(2200, 200, 1400, 900), &[MONITOR, second]),
             Some(state(2200, 200, 1400, 900))
+        );
+    }
+
+    // Failure modes: a maximized window moved to another monitor keeps a
+    // normal rectangle on the old one; the window changes logical size between
+    // scales; the moved rectangle hangs off the new monitor; a rectangle
+    // already on that monitor is moved.
+    #[test]
+    fn a_normal_rectangle_follows_its_maximized_window() {
+        let second = Rect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1400,
+        };
+        let monitors = [MONITOR, second];
+        let same = state(100, 50, 1200, 800);
+        assert_eq!(on_monitor(same, &monitors, &[1.0, 1.0], 0), same);
+        assert_eq!(
+            on_monitor(same, &monitors, &[1.0, 1.0], 1),
+            state(2020, 50, 1200, 800)
+        );
+        assert_eq!(
+            on_monitor(same, &monitors, &[1.0, 1.5], 1),
+            state(2070, 75, 1800, 1200)
+        );
+        assert_eq!(
+            on_monitor(state(3900, 500, 800, 900), &monitors, &[1.0, 1.0], 0),
+            state(1120, 140, 800, 900)
         );
     }
 

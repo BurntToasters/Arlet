@@ -62,8 +62,10 @@
 }
 
 .card-action:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+  /* The ring lies on artwork, so give it a plain surface to stand on. */
+  box-shadow: 0 0 0 6px var(--surface-solid);
 }
 
 /* Revealed while the pointer is over the card or focus is inside it. */

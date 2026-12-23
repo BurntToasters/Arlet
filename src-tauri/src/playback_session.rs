@@ -88,8 +88,10 @@ fn write_session_text(path: &std::path::Path, json: &str) -> Result<(), String> 
 
 fn remove_session_files(path: &std::path::Path) -> Result<(), String> {
     let backup = backup_path(path);
+    // An interrupted save leaves its temp file, which holds account data too.
+    let temporary = path.with_extension("json.tmp");
     let mut failures = Vec::new();
-    for file in [path, backup.as_path()] {
+    for file in [path, backup.as_path(), temporary.as_path()] {
         if let Err(error) = std::fs::remove_file(file) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 failures.push(error.to_string());

@@ -18,7 +18,7 @@ export function normalizedRefs(
       typeof ref === "string" ? { id: ref, type: "songs" } : ref,
     );
     if (!normalized) {
-      throw new Error("Unsupported playlist track resource reference.");
+      throw new Error("This song cannot be added to a playlist.");
     }
     return normalized;
   });

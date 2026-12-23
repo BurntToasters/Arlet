@@ -8,7 +8,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import { openQueueDrawer, sleep, waitFor as pollFor } from "./e2e-helpers.js";
 
 const SESSION_FILE = "playback-session.json";
 const BACKUP_FILE = "playback-session.json.bak";
@@ -104,12 +104,12 @@ function pressKey(page, key, modifiers) {
     return true;`);
 }
 
-function seedSession(sessionFile) {
+function seedSession(sessionFile, items = SAVED_ITEMS) {
   fs.writeFileSync(
     sessionFile,
     JSON.stringify({
       schemaVersion: 1,
-      items: SAVED_ITEMS,
+      items,
       index: SAVED_INDEX,
       positionSeconds: SAVED_POSITION,
       savedAt: Date.now() - 60_000,
@@ -189,6 +189,93 @@ async function establishSessionSettings(page, check) {
   );
 }
 
+/**
+ * Shuffle, Autoplay and Explicit content changes before the first Play.
+ * Failure modes: the provider's empty queue replaces the restored one and the
+ * drawer empties; Play then says playing with no song.
+ */
+async function modeChangesBeforePlay(page, check, sessionFile) {
+  const shuffle =
+    "document.querySelector('button[aria-label=\"Toggle shuffle\"]')";
+  const rows = () =>
+    page.evaluate(
+      'return document.querySelectorAll(".queue-list > li").length;',
+    );
+  await page.evaluate("window.__ARLET_E2E_MUSIC__.reset(); return true;");
+  await sleep(2500);
+  // Rated clean, so Clean itself has no song to leave out.
+  seedSession(
+    sessionFile,
+    SAVED_ITEMS.map((item) => ({ ...item, explicit: false })),
+  );
+  await reloadApp(page);
+  const restored = await waitFor(
+    page,
+    `document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent === "Track C"`,
+    15_000,
+  );
+
+  // Turning Shuffle off publishes the provider's queue, empty here.
+  const toggles = [];
+  for (const pressed of ["true", "false"]) {
+    await page.evaluate(`${shuffle}?.click(); return true;`);
+    toggles.push(
+      await waitFor(
+        page,
+        `${shuffle}?.getAttribute("aria-pressed") === "${pressed}"`,
+      ),
+    );
+  }
+  await page.evaluate('location.hash = "#/settings"; return true;');
+  await waitFor(page, 'document.querySelector("#playback-heading")');
+  const autoplay = `[...document.querySelectorAll("label")].find((node) => node.textContent.trim() === "Autoplay")?.querySelector('input[type="checkbox"]')`;
+  for (let click = 0; click < 2; click += 1) {
+    toggles.push(
+      await page.evaluate(
+        `const input = ${autoplay}; input?.click(); return Boolean(input);`,
+      ),
+    );
+    await sleep(500);
+  }
+  for (const value of ["clean", "auto"]) {
+    await page.evaluate(`
+      const select = document.querySelector(${JSON.stringify(EXPLICIT_CONTENT_SELECT)});
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;`);
+    await sleep(800);
+    toggles.push((await savedSettings(page))?.explicitContent === value);
+  }
+
+  await openQueueDrawer(page);
+  const queued = await rows();
+  const title = await page.evaluate(
+    `return document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent ?? null;`,
+  );
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
+    document.querySelector(".play-button")?.click();
+    return true;`);
+  const played = await waitFor(
+    page,
+    'window.__ARLET_E2E_MUSIC__.snapshot().transitions.some((item) => item.type === "play")',
+    15_000,
+  );
+  const setQueue = await page.evaluate(
+    'return window.__ARLET_E2E_MUSIC__.snapshot().transitions.find((item) => item.type === "setQueue") ?? null;',
+  );
+  check(
+    "a restored queue survives Shuffle, Autoplay and Clean changes before the first Play",
+    restored &&
+      toggles.every(Boolean) &&
+      queued === SAVED_IDS.length &&
+      title === "Track C" &&
+      played &&
+      setQueue?.ids?.[0] === SAVED_IDS[SAVED_INDEX],
+    { restored, toggles, queued, title, played, setQueue },
+  );
+}
+
 /** Session restore: corrupt, valid, play, toggle, and sign-out cases. */
 export async function runSessionRestore({ page, check, dataDir }) {
   const sessionFile = path.join(dataDir, SESSION_FILE);
@@ -230,9 +317,7 @@ export async function runSessionRestore({ page, check, dataDir }) {
     `document.querySelector(${JSON.stringify(NOW_PLAYING)})?.textContent === "Track C"`,
     15_000,
   );
-  await page.evaluate(`
-    document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-    return true;`);
+  await openQueueDrawer(page);
   const queueRows = await waitFor(
     page,
     'document.querySelectorAll(".queue-list > li").length === 3',
@@ -314,6 +399,8 @@ export async function runSessionRestore({ page, check, dataDir }) {
       indexOf("play") < indexOf("seekToTime"),
     { order: transitions.map((item) => item.type), setQueue, played, seek },
   );
+
+  await modeChangesBeforePlay(page, check, sessionFile);
 
   // 3b. Next on a freshly restored queue starts the following saved song.
   await page.evaluate("window.__ARLET_E2E_MUSIC__.reset(); return true;");

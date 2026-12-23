@@ -31,6 +31,7 @@ import {
   useAppSlices,
 } from "../app/context.tsx";
 import { SHORTCUT_HELP } from "../app/shortcuts.ts";
+import { useOnline } from "../app/use-online.ts";
 import { lazyView } from "../components/lazy.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { ResetSettingsDialog } from "../components/ResetSettingsDialog.tsx";
@@ -49,6 +50,7 @@ import type {
 import type { AudioQuality } from "../state-types.ts";
 import { reportActionError } from "../components/action-errors.ts";
 import { openAboutLink } from "../platform/support.ts";
+import { storefrontName } from "../components/Sidebar.tsx";
 
 interface LicensesDialogProps {
   onClose: () => void;
@@ -146,35 +148,24 @@ function updateStatusCopy(updates: UpdateState): string {
 function updateChannelDescription(channel: UpdateChannel): string {
   switch (channel) {
     case "auto":
-      return "Stable installs follow stable releases; beta installs follow beta releases.";
+      return "Auto follows stable releases on a stable install and beta releases on a beta install.";
     case "stable":
-      return "Only published stable releases are offered.";
+      return "Stable offers only published stable releases.";
     case "beta":
-      return "Stable and beta preview releases are offered.";
-  }
-}
-
-function explicitContentDescription(
-  preference: ExplicitContentPreference,
-): string {
-  switch (preference) {
-    case "auto":
-      return "Leaves content decisions to Apple Music.";
-    case "clean":
-      return "Keeps songs rated clean; skips explicit or unverified songs without replacing recordings.";
+      return "Beta offers stable and beta preview releases.";
   }
 }
 
 function initializationCopy(status: RuntimeAppState["initialization"]): string {
   switch (status.status) {
     case "ready":
-      return "MusicKit is ready";
+      return "Apple Music is ready";
     case "loading":
-      return "Connecting to MusicKit…";
+      return "Starting Apple Music…";
     case "error":
       return status.message;
     case "idle":
-      return "MusicKit has not started";
+      return "Apple Music has not started";
   }
 }
 
@@ -194,10 +185,19 @@ export function SettingsView(): JSX.Element {
   const streamingBitrate = useAppSelector((store) => store.playback.bitrate);
   const controller = useAppController();
   const settings = state.settings;
+  const online = useOnline();
+  const musicReady = state.initialization.status === "ready";
+  const musicBlocked = !online
+    ? "can't change while you're offline."
+    : !musicReady
+      ? "can change once Arlet connects to Apple Music."
+      : undefined;
+  const clean = settings.explicitContent === "clean";
   const authorized = state.auth.status === "authorized";
   const authorizationPending = state.auth.pending === true;
   const sessionExpired = authorized && state.auth.sessionExpired === true;
   const account = state.account;
+  const country = storefrontName(account.storefront);
   const [licensesOpen, setLicensesOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [aboutExpanded, setAboutExpanded] = useState(false);
@@ -223,7 +223,10 @@ export function SettingsView(): JSX.Element {
       : undefined;
   const versionCopy =
     appVersion ?? (appInfo === undefined ? "Loading…" : "Unknown");
-  const channelInUse = `${state.updates.resolvedChannel === "beta" ? "Beta" : "Stable"}${settings.updateChannel === "auto" ? " (auto)" : ""}`;
+  const { resolvedChannel } = state.updates;
+  const channelInUse = resolvedChannel
+    ? `${resolvedChannel === "beta" ? "Beta" : "Stable"}${settings.updateChannel === "auto" ? " (auto)" : ""}`
+    : "Not checked yet";
   const [reportCopied, setReportCopied] = useState(false);
   useEffect(() => {
     if (!reportCopied) return undefined;
@@ -293,7 +296,7 @@ export function SettingsView(): JSX.Element {
             </span>
             <div>
               <h2 id="account-heading">Account</h2>
-              <p>MusicKit connection for this session.</p>
+              <p>Your Apple Music connection.</p>
             </div>
           </div>
           <div className="account-card">
@@ -310,12 +313,10 @@ export function SettingsView(): JSX.Element {
               </strong>
               <span>
                 {initializationCopy(state.initialization)}
-                {authorized && account.storefront
-                  ? ` · ${account.storefront} storefront`
-                  : ""}
+                {authorized && country ? ` · ${country}` : ""}
               </span>
               {authorized ? (
-                <span>
+                <span id="sign-in-again-help">
                   Sign in again may use another Apple Account, so Arlet clears
                   saved library data, pins, and queue after sign-in.
                 </span>
@@ -329,6 +330,7 @@ export function SettingsView(): JSX.Element {
                   }
                   type="button"
                   disabled={authorizationPending}
+                  aria-describedby="sign-in-again-help"
                   onClick={() =>
                     void controller.reauthorize().catch(reportActionError)
                   }
@@ -410,27 +412,30 @@ export function SettingsView(): JSX.Element {
                 }
               />
             </label>
-            <label className="settings-field">
-              <span>
-                <RefreshCw aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
-                Release channel
-              </span>
-              <select
-                value={settings.updateChannel}
-                disabled={updateBusy}
-                onChange={updateChannel}
-              >
-                <option value="auto">Auto (follow installed release)</option>
-                <option value="stable">Stable</option>
-                <option value="beta">Beta</option>
-              </select>
-            </label>
+            <div className="settings-item">
+              <label className="settings-field">
+                <span>
+                  <RefreshCw aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                  Release channel
+                </span>
+                <select
+                  value={settings.updateChannel}
+                  disabled={updateBusy}
+                  aria-describedby="release-channel-help"
+                  onChange={updateChannel}
+                >
+                  <option value="auto">Auto (follow installed release)</option>
+                  <option value="stable">Stable</option>
+                  <option value="beta">Beta</option>
+                </select>
+              </label>
+              <p id="release-channel-help" className="settings-field-help">
+                {updateChannelDescription(settings.updateChannel)}
+              </p>
+            </div>
           </div>
-          <p className="settings-field-help">
-            {updateChannelDescription(settings.updateChannel)}
-          </p>
           {!updaterAvailable ? (
-            <p className="update-dev-note" role="note">
+            <p id="update-dev-note" className="update-dev-note" role="note">
               Update checks are available in packaged builds only.
             </p>
           ) : null}
@@ -475,6 +480,9 @@ export function SettingsView(): JSX.Element {
                 className="secondary-button"
                 type="button"
                 disabled={updateBusy || !updaterAvailable}
+                aria-describedby={
+                  updaterAvailable ? undefined : "update-dev-note"
+                }
                 onClick={() => {
                   // The updater reports its own failures in this panel.
                   if (updaterAvailable) {
@@ -504,84 +512,109 @@ export function SettingsView(): JSX.Element {
             </div>
           </div>
           <div className="settings-fields">
-            <label className="settings-field settings-toggle-field">
-              <span>
-                <ListMusic aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
-                Resume where I left off
-              </span>
-              <input
-                type="checkbox"
-                checked={settings.restoreSession}
-                onChange={(event) =>
-                  void controller
-                    .setRestoreSession(event.currentTarget.checked)
-                    .catch(reportActionError)
-                }
-              />
-            </label>
-            {autoplayAvailable ? (
+            <div className="settings-item">
               <label className="settings-field settings-toggle-field">
                 <span>
-                  <Play aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
-                  Autoplay
+                  <ListMusic aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                  Resume where I left off
                 </span>
                 <input
                   type="checkbox"
-                  checked={settings.autoplay}
+                  checked={settings.restoreSession}
+                  aria-describedby="resume-help"
                   onChange={(event) =>
-                    void Promise.resolve(
-                      controller.setAutoplay(event.currentTarget.checked),
-                    ).catch(reportActionError)
+                    void controller
+                      .setRestoreSession(event.currentTarget.checked)
+                      .catch(reportActionError)
                   }
                 />
               </label>
+              <p id="resume-help" className="settings-field-help">
+                Resume where I left off restores your last queue and position
+                after a restart, paused. Turning it off deletes the saved queue.
+              </p>
+            </div>
+            {/* Until Apple Music is ready, whether it has Autoplay is unknown. */}
+            {autoplayAvailable || !musicReady ? (
+              <div className="settings-item">
+                <label className="settings-field settings-toggle-field">
+                  <span>
+                    <Play aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                    Autoplay
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={!clean && settings.autoplay}
+                    disabled={clean || musicBlocked !== undefined}
+                    aria-describedby="autoplay-help"
+                    onChange={(event) =>
+                      void Promise.resolve(
+                        controller.setAutoplay(event.currentTarget.checked),
+                      ).catch(reportActionError)
+                    }
+                  />
+                </label>
+                <p id="autoplay-help" className="settings-field-help">
+                  {clean
+                    ? "Autoplay is off while Explicit content is Clean."
+                    : musicBlocked
+                      ? `Autoplay ${musicBlocked}`
+                      : "Autoplay keeps playing similar music after the queue ends."}
+                </p>
+              </div>
             ) : null}
-            <label className="settings-field">
-              <span>
-                <AudioLines aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
-                Audio quality
-              </span>
-              <select
-                aria-label="Audio quality"
-                value={settings.audioQuality}
-                onChange={updateAudioQuality}
-              >
-                <option value="high">High</option>
-                <option value="standard">Standard</option>
-                <option value="automatic">Automatic</option>
-              </select>
-            </label>
-            <label className="settings-field">
-              <span>
-                <Ban aria-hidden="true" size={16} strokeWidth={1.8} /> Explicit
-                content
-              </span>
-              <select
-                aria-label="Explicit content"
-                value={settings.explicitContent}
-                onChange={updateExplicitContent}
-              >
-                <option value="auto">Auto</option>
-                <option value="clean">Clean</option>
-              </select>
-            </label>
+            <div className="settings-item">
+              <label className="settings-field">
+                <span>
+                  <AudioLines aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                  Audio quality
+                </span>
+                <select
+                  aria-label="Audio quality"
+                  value={settings.audioQuality}
+                  disabled={musicBlocked !== undefined}
+                  aria-describedby="audio-quality-help"
+                  onChange={updateAudioQuality}
+                >
+                  <option value="high">High</option>
+                  <option value="standard">Standard</option>
+                  <option value="automatic">Automatic</option>
+                </select>
+              </label>
+              <p id="audio-quality-help" className="settings-field-help">
+                {musicBlocked
+                  ? `Audio quality ${musicBlocked}`
+                  : "Audio quality changes apply from the next song."}
+              </p>
+              {streamingBitrate !== undefined ? (
+                <p className="settings-field-help" aria-live="polite">
+                  {`Streaming at ${streamingBitrate} kbps`}
+                </p>
+              ) : null}
+            </div>
+            <div className="settings-item">
+              <label className="settings-field">
+                <span>
+                  <Ban aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                  Explicit content
+                </span>
+                <select
+                  aria-label="Explicit content"
+                  value={settings.explicitContent}
+                  aria-describedby="explicit-content-help"
+                  onChange={updateExplicitContent}
+                >
+                  <option value="auto">Auto</option>
+                  <option value="clean">Clean</option>
+                </select>
+              </label>
+              <p id="explicit-content-help" className="settings-field-help">
+                Clean skips explicit or unrated songs on this device, without
+                swapping recordings. Auto leaves content decisions to Apple
+                Music.
+              </p>
+            </div>
           </div>
-          <p className="settings-field-help">
-            Restores the last queue and position after restart, paused. Turning
-            this off deletes the saved queue.
-          </p>
-          <p className="settings-field-help">
-            Clean filters the current queue and future playback on this device.
-            Auto leaves playback to Apple Music.
-          </p>
-          {streamingBitrate !== undefined ? (
-            <p className="settings-field-help" aria-live="polite">
-              {`Streaming at ${streamingBitrate} kbps`}
-            </p>
-          ) : null}
-          <p className="settings-field-help">
-            {explicitContentDescription(settings.explicitContent)}
-          </p>
         </section>
 
         <section
@@ -651,46 +684,55 @@ export function SettingsView(): JSX.Element {
             </div>
           </div>
           <div className="settings-fields">
-            <label className="settings-field settings-toggle-field">
-              <span>
-                <Minimize2 aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
-                Show tray icon
-              </span>
-              <input
-                type="checkbox"
-                checked={settings.trayIcon}
-                onChange={(event) =>
-                  void Promise.resolve(
-                    controller.setTrayIcon(event.currentTarget.checked),
-                  ).catch(reportActionError)
-                }
-              />
-            </label>
-            <label className="settings-field settings-toggle-field">
-              <span>
-                <Minimize2 aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
-                Launch Arlet when Windows starts
-              </span>
-              <input
-                type="checkbox"
-                checked={settings.launchAtStartup}
-                onChange={(event) =>
-                  void Promise.resolve(
-                    controller.setLaunchAtStartup(event.currentTarget.checked),
-                  ).catch(reportActionError)
-                }
-              />
-            </label>
+            <div className="settings-item">
+              <label className="settings-field settings-toggle-field">
+                <span>
+                  <Minimize2 aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                  Show tray icon
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.trayIcon}
+                  aria-describedby="tray-icon-help"
+                  onChange={(event) =>
+                    void Promise.resolve(
+                      controller.setTrayIcon(event.currentTarget.checked),
+                    ).catch(reportActionError)
+                  }
+                />
+              </label>
+              <p id="tray-icon-help" className="settings-field-help">
+                With Show tray icon on, closing the window keeps Arlet playing
+                in the tray. Click the icon to show or hide Arlet, or
+                right-click it for playback controls and Quit. With Show tray
+                icon off, closing the window quits Arlet.
+              </p>
+            </div>
+            <div className="settings-item">
+              <label className="settings-field settings-toggle-field">
+                <span>
+                  <Minimize2 aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                  Launch Arlet when Windows starts
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.launchAtStartup}
+                  aria-describedby="launch-at-startup-help"
+                  onChange={(event) =>
+                    void Promise.resolve(
+                      controller.setLaunchAtStartup(
+                        event.currentTarget.checked,
+                      ),
+                    ).catch(reportActionError)
+                  }
+                />
+              </label>
+              <p id="launch-at-startup-help" className="settings-field-help">
+                Launch Arlet when Windows starts opens Arlet at Windows sign-in,
+                in the tray when Show tray icon is on.
+              </p>
+            </div>
           </div>
-          <p className="settings-field-help">
-            With this on, closing the window keeps Arlet playing in the tray.
-            Click the tray icon to show or hide Arlet, or right-click it for
-            playback controls and Quit. With it off, closing the window quits
-            Arlet.
-          </p>
-          <p className="settings-field-help">
-            Starts in the tray when the tray icon is on.
-          </p>
         </section>
 
         <section
@@ -728,6 +770,30 @@ export function SettingsView(): JSX.Element {
             <div>
               <h2 id="shortcuts-heading">Keyboard shortcuts</h2>
               <p>Playback keys are off while you type in a field or dialog.</p>
+            </div>
+          </div>
+          <div className="settings-fields">
+            <div className="settings-item">
+              <label className="settings-field settings-toggle-field">
+                <span>
+                  <Keyboard aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                  Single-key shortcuts
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.singleKeyShortcuts}
+                  aria-describedby="single-key-help"
+                  onChange={(event) =>
+                    void controller
+                      .setSingleKeyShortcuts(event.currentTarget.checked)
+                      .catch(reportActionError)
+                  }
+                />
+              </label>
+              <p id="single-key-help" className="settings-field-help">
+                Single-key shortcuts are M to mute and ? for the shortcut list.
+                Ctrl+/ still opens the list when they are off.
+              </p>
             </div>
           </div>
           <dl className="shortcut-list">
@@ -770,9 +836,10 @@ export function SettingsView(): JSX.Element {
             type="button"
             aria-expanded={aboutExpanded}
             aria-controls="about-details"
+            aria-describedby="about-heading"
             onClick={() => setAboutExpanded((expanded) => !expanded)}
           >
-            {aboutExpanded ? "Hide More" : "Show More"}
+            {aboutExpanded ? "Show less" : "Show more"}
           </button>
           <div
             id="about-details"
@@ -837,9 +904,9 @@ export function SettingsView(): JSX.Element {
             </span>
             <div>
               <h2 id="support-heading">Support</h2>
-              <p>
-                Attach the diagnostics report to bug reports. Tokens and account
-                data are removed.
+              <p id="diagnostics-report-help">
+                Attach the diagnostics report to bug reports. Tokens are
+                removed. The report lists recent app events and errors.
               </p>
             </div>
           </div>
@@ -847,6 +914,7 @@ export function SettingsView(): JSX.Element {
             <button
               className="secondary-button"
               type="button"
+              aria-describedby="diagnostics-report-help"
               onClick={copyReport}
             >
               {reportCopied ? (
@@ -885,9 +953,10 @@ export function SettingsView(): JSX.Element {
             type="button"
             aria-expanded={advancedExpanded}
             aria-controls="advanced-details"
+            aria-describedby="advanced-heading"
             onClick={() => setAdvancedExpanded((expanded) => !expanded)}
           >
-            {advancedExpanded ? "Hide More" : "Show More"}
+            {advancedExpanded ? "Show less" : "Show more"}
           </button>
           <div
             id="advanced-details"
@@ -897,18 +966,18 @@ export function SettingsView(): JSX.Element {
             <div className="settings-advanced-details">
               <div className="settings-advanced-group">
                 <div className="settings-advanced-heading">
-                  <h3>Debug Mode</h3>
-                  <p>Save a detailed log to help track down problems.</p>
+                  <h3>Debug mode</h3>
                 </div>
                 <div className="settings-fields">
                   <label className="settings-field settings-toggle-field">
                     <span>
                       <Bug aria-hidden="true" size={16} strokeWidth={1.8} />
-                      Debug Mode
+                      Debug mode
                     </span>
                     <input
                       type="checkbox"
                       checked={settings.debugMode}
+                      aria-describedby="debug-mode-help"
                       onChange={(event) =>
                         void Promise.resolve(
                           controller.setDebugMode(event.currentTarget.checked),
@@ -917,24 +986,25 @@ export function SettingsView(): JSX.Element {
                     />
                   </label>
                 </div>
-                <p className="settings-field-help">
-                  With this on, Arlet writes its log, including how long each
-                  song takes to start, to arlet.log in its app data folder. The
-                  log never contains your Apple Music tokens. Leave it off
-                  unless you are looking into a problem.
+                <p id="debug-mode-help" className="settings-field-help">
+                  Debug mode writes Arlet's log, including how long each song
+                  takes to start, to arlet.log in its app data folder. The log
+                  never contains your Apple Music tokens. Leave it off unless
+                  you are looking into a problem.
                 </p>
               </div>
               <div className="settings-advanced-group">
                 <div className="settings-advanced-heading">
                   <h3>Reset</h3>
-                  <p>
-                    Restore default settings and restart Arlet. You stay signed
-                    in, and pinned playlists are kept.
+                  <p id="reset-help">
+                    Reset restores the default settings and restarts Arlet. Your
+                    account, library and pins are kept.
                   </p>
                 </div>
                 <button
                   className="secondary-button"
                   type="button"
+                  aria-describedby="reset-help"
                   onClick={() => setResetOpen(true)}
                 >
                   <RotateCcw aria-hidden="true" size={15} strokeWidth={1.8} />

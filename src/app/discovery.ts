@@ -220,6 +220,9 @@ export function createDiscovery(
   let suggestRequestId = 0;
   let lastSearchTracks: Track[] = [];
   let lastSearchSource: SearchSource = "catalog";
+  // The term whose results each source holds: a failed search keeps them only
+  // when it was for that same term.
+  let resultTerms = { catalog: "", library: "" };
 
   /** Genre names are optional: without them the picker keeps "All genres". */
   const loadBrowseGenreList = async (
@@ -267,17 +270,23 @@ export function createDiscovery(
     });
     try {
       const instance = requireMusic();
-      const [charts, genres] = await Promise.all([
+      // Stored as they arrive: charts that fail (one genre Apple cannot
+      // answer) must still leave the list to pick another from.
+      const genreLoad = current.genres.length
+        ? Promise.resolve()
+        : loadBrowseGenreList(instance).then((genres) => {
+            if (genres && requestId === browseRequestId) {
+              setBrowseState({ genres });
+            }
+          });
+      const [charts] = await Promise.all([
         browseCharts(instance, { genreId, limit: BROWSE_PAGE_LIMIT }),
-        current.genres.length
-          ? Promise.resolve(undefined)
-          : loadBrowseGenreList(instance),
+        genreLoad,
       ]);
       // A response for an older genre, refresh, or account is dropped.
       if (requestId !== browseRequestId) return;
       setBrowseState({
         status: "success",
-        genres: genres ?? getState().browse.genres,
         songs: charts.songs.items,
         albums: charts.albums.items,
         playlists: charts.playlists.items,
@@ -466,6 +475,14 @@ export function createDiscovery(
     });
   };
 
+  /** A source's results after a failed search: only the same term's survive. */
+  const keptGroups = (
+    source: SearchSource,
+    groups: SearchResourceGroups,
+    term: string,
+  ): SearchResourceGroups =>
+    resultTerms[source] === term ? groups : emptySearchGroups();
+
   const search = async (term: string): Promise<Track[]> => {
     const trimmed = term.trim();
     const requestId = ++searchRequestId;
@@ -536,7 +553,7 @@ export function createDiscovery(
         results[0].status === "fulfilled"
           ? catalogGroups(results[0].value)
           : {
-              ...currentSearch.catalog,
+              ...keptGroups("catalog", currentSearch.catalog, trimmed),
               status: "error",
               error: safeErrorMessage(results[0].reason),
               top: undefined,
@@ -555,7 +572,7 @@ export function createDiscovery(
               status: "success",
             }
           : {
-              ...currentSearch.library,
+              ...keptGroups("library", currentSearch.library, trimmed),
               stations: [],
               curators: [],
               recordLabels: [],
@@ -564,6 +581,8 @@ export function createDiscovery(
               status: "error",
               error: safeErrorMessage(results[1].reason),
             };
+      if (results[0].status === "fulfilled") resultTerms.catalog = trimmed;
+      if (results[1].status === "fulfilled") resultTerms.library = trimmed;
       const groups = selectedSource === "catalog" ? catalog : library;
       const tracks = groups.songs;
       const successful = results.some(
@@ -598,12 +617,12 @@ export function createDiscovery(
         status: "error",
         results: [],
         catalog: {
-          ...currentSearch.catalog,
+          ...keptGroups("catalog", currentSearch.catalog, trimmed),
           status: "error",
           error: message,
         },
         library: {
-          ...currentSearch.library,
+          ...keptGroups("library", currentSearch.library, trimmed),
           status: "error",
           error: message,
         },
@@ -741,6 +760,7 @@ export function createDiscovery(
       searchRequestId += 1;
       suggestRequestId += 1;
       lastSearchTracks = [];
+      resultTerms = { catalog: "", library: "" };
       resetDiscoveryState();
     },
   };

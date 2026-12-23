@@ -43,7 +43,7 @@ export function reportQueueEdit(edit: Promise<QueueEditTier>): void {
     .then((tier) => {
       if (tier !== "rebuild" || queueRebuildNoticeShown) return;
       queueRebuildNoticeShown = true;
-      reportNotice("Queue edits briefly restart audio in this runtime.");
+      reportNotice("Changing the queue can briefly interrupt the music.");
     })
     .catch(reportActionError);
 }

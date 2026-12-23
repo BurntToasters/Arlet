@@ -7,7 +7,8 @@
 // the exact-version draft. Signing never updates the live beta feed: beta
 // clients poll /releases/latest, and release:publish syncs the four beta
 // manifests there only after GitHub confirms the published prerelease.
-// `--sync-beta-manifests` remains the recovery path for a published beta.
+// `--sync-beta-manifests` remains the recovery path for a published beta, and
+// repairs a feed that an interrupted swap left incomplete or mixed.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -41,6 +42,16 @@ const {
   publishedInstallerArch,
   publishedNameForBuilt,
 } = require("./release-assets.cjs");
+const { releaseSigningKey } = require("./release-signer.cjs");
+
+// The GitHub operations this script performs. The publish flow and tests pass
+// their own.
+const GITHUB = {
+  api: githubApi,
+  apiToFile: githubApiToFile,
+  upload: uploadReleaseAsset,
+  assertAuthenticated: assertGitHubCliAuthenticated,
+};
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(scriptDir, "..");
@@ -65,7 +76,6 @@ if (!IS_PRERELEASE && !STABLE_VERSION.test(VERSION)) {
   );
 }
 
-const GPG_KEY_ID = process.env.GPG_KEY_ID?.trim();
 const GPG_PASSPHRASE = process.env.GPG_PASSPHRASE;
 const FORCE_UPLOAD = /^(1|true|yes|on)$/i.test(
   String(process.env.FORCE_UPLOAD || "").trim(),
@@ -99,17 +109,17 @@ function currentReleaseCommit() {
 export function assertReleaseTargetsCommit(
   release,
   commit,
-  { force = FORCE_UPLOAD, log = console } = {},
+  { force = FORCE_UPLOAD, log = console, tag = TAG_NAME } = {},
 ) {
   if (release?.target_commitish === commit) return release;
   if (force) {
     log.warn(
-      `WARNING: release ${TAG_NAME} targets ${release?.target_commitish || "an unknown commit"}, not checked-out commit ${commit}; FORCE_UPLOAD is bypassing the commit fence.`,
+      `WARNING: release ${tag} targets ${release?.target_commitish || "an unknown commit"}, not checked-out commit ${commit}; FORCE_UPLOAD is bypassing the commit fence.`,
     );
     return release;
   }
   throw new Error(
-    `Release ${TAG_NAME} targets ${release?.target_commitish || "an unknown commit"}, not checked-out commit ${commit}. Refusing to upload stale artifacts. Set FORCE_UPLOAD=1 only after inspecting the release.`,
+    `Release ${tag} targets ${release?.target_commitish || "an unknown commit"}, not checked-out commit ${commit}. Refusing to upload stale artifacts. Set FORCE_UPLOAD=1 only after inspecting the release.`,
   );
 }
 
@@ -117,17 +127,17 @@ function releaseApiPath(suffix) {
   return `/repos/${REPO_OWNER}/${REPO_NAME}${suffix}`;
 }
 
-function getReleaseByTag(tag = TAG_NAME) {
+function getReleaseByTag(github, tag) {
   try {
-    return githubApi(
+    return github.api(
       "GET",
       releaseApiPath(`/releases/tags/${encodeURIComponent(tag)}`),
     );
   } catch (error) {
-    if (error?.statusCode !== 404 || tag !== TAG_NAME) throw error;
+    if (error?.statusCode !== 404) throw error;
     const releases = [];
     for (let page = 1; page <= 20; page += 1) {
-      const batch = githubApi(
+      const batch = github.api(
         "GET",
         releaseApiPath(`/releases?per_page=100&page=${page}`),
       );
@@ -135,16 +145,16 @@ function getReleaseByTag(tag = TAG_NAME) {
       releases.push(...batch);
       if (batch.length < 100) break;
     }
-    const draft = selectDraftRelease(releases, TAG_NAME);
+    const draft = selectDraftRelease(releases, tag);
     if (draft) return draft;
     throw error;
   }
 }
 
-function listReleaseAssets(releaseId) {
+function listReleaseAssets(releaseId, github = GITHUB) {
   const results = [];
   for (let page = 1; page <= 20; page += 1) {
-    const batch = githubApi(
+    const batch = github.api(
       "GET",
       releaseApiPath(`/releases/${releaseId}/assets?per_page=100&page=${page}`),
     );
@@ -155,14 +165,24 @@ function listReleaseAssets(releaseId) {
   return results;
 }
 
-function deleteReleaseAsset(assetId) {
-  return githubApi("DELETE", releaseApiPath(`/releases/assets/${assetId}`));
+function deleteReleaseAsset(assetId, github = GITHUB) {
+  return github.api("DELETE", releaseApiPath(`/releases/assets/${assetId}`));
 }
 
-function renameReleaseAsset(assetId, name) {
-  return githubApi("PATCH", releaseApiPath(`/releases/assets/${assetId}`), {
+function renameReleaseAsset(assetId, name, github = GITHUB) {
+  return github.api("PATCH", releaseApiPath(`/releases/assets/${assetId}`), {
     name,
   });
+}
+
+/** The asset operations the lock and the feed swap take, bound to one client. */
+function releaseAssetHooks(github) {
+  return {
+    listAssets: (releaseId) => listReleaseAssets(releaseId, github),
+    upload: (release, filePath) => uploadAsset(release, filePath, github),
+    rename: (assetId, name) => renameReleaseAsset(assetId, name, github),
+    remove: (assetId) => deleteReleaseAsset(assetId, github),
+  };
 }
 
 export function isGitHubConflict(error) {
@@ -302,12 +322,9 @@ export function gpgSignInvocation(filePath, keyId, passphrase) {
 }
 
 function gpgSign(filePath) {
-  if (!GPG_KEY_ID) {
-    throw new Error("GPG_KEY_ID is required to sign release artifacts.");
-  }
   const { args, options } = gpgSignInvocation(
     filePath,
-    GPG_KEY_ID,
+    releaseSigningKey(),
     GPG_PASSPHRASE,
   );
   console.log(`[gpg-sign] Signing ${path.relative(root, filePath)}`);
@@ -409,7 +426,7 @@ function validateBetaManifestFiles(filePaths, { version = VERSION } = {}) {
     }
     for (const [target, entry] of Object.entries(manifest.platforms || {})) {
       const parsedUrl = new URL(entry.url);
-      const expectedPrefix = `/${REPO_OWNER}/${REPO_NAME}/releases/download/${TAG_NAME}/`;
+      const expectedPrefix = `/${REPO_OWNER}/${REPO_NAME}/releases/download/v${version}/`;
       if (
         parsedUrl.protocol !== "https:" ||
         parsedUrl.hostname.toLowerCase() !== "github.com" ||
@@ -418,7 +435,7 @@ function validateBetaManifestFiles(filePaths, { version = VERSION } = {}) {
           .toLowerCase()
           .startsWith(expectedPrefix.toLowerCase())
       ) {
-        throw new Error(`${name} points outside release ${TAG_NAME}.`);
+        throw new Error(`${name} points outside release v${version}.`);
       }
       const artifactName = decodeURIComponent(
         parsedUrl.pathname.split("/").at(-1) || "",
@@ -468,133 +485,99 @@ export function compareReleaseVersions(left, right) {
   return leftParsed.beta < rightParsed.beta ? -1 : 1;
 }
 
-export function validateLiveBetaManifestVersions(manifestBodies) {
-  const entries =
-    manifestBodies instanceof Map
-      ? [...manifestBodies.entries()]
-      : Object.entries(manifestBodies || {});
-  const expected = [...REQUIRED_BETA_MANIFEST_NAMES].sort();
-  const names = entries.map(([name]) => String(name));
-  const duplicates = names.filter(
-    (name, index) => names.indexOf(name) !== index,
-  );
-  const unknown = names.filter((name) => !expected.includes(name));
-  const missing = expected.filter((name) => !names.includes(name));
-  if (duplicates.length > 0 || unknown.length > 0 || missing.length > 0) {
-    throw new Error(
-      `Live beta manifest set is invalid; expected exactly ${expected.join(", ")}, found ${names.sort().join(", ")}.`,
-    );
-  }
+const PREVIOUS_ASSET_NAME = /^(?:default\.)?arlet-previous-[^-]+-(.+)$/i;
 
-  const versions = [];
-  for (const name of expected) {
-    const body = entries.find(([entryName]) => entryName === name)?.[1];
-    let manifest;
-    try {
-      manifest = typeof body === "string" ? JSON.parse(body) : body;
-    } catch (error) {
-      throw new Error(
-        `${name} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-    const errors = validateUpdaterManifest(manifest, name);
-    if (errors.length > 0) {
-      throw new Error(`${name} is invalid:\n${errors.join("\n")}`);
-    }
-    if (!parseReleaseVersion(manifest.version)) {
-      throw new Error(
-        `${name} has malformed release version ${manifest.version}.`,
-      );
-    }
-    for (const [target, entry] of Object.entries(manifest.platforms || {})) {
-      const parsedUrl = new URL(entry.url);
-      const expectedPrefix = `/${REPO_OWNER}/${REPO_NAME}/releases/download/v${manifest.version}/`;
-      if (
-        parsedUrl.protocol !== "https:" ||
-        parsedUrl.hostname.toLowerCase() !== "github.com" ||
-        parsedUrl.port !== "" ||
-        parsedUrl.username ||
-        parsedUrl.password ||
-        parsedUrl.hash ||
-        !parsedUrl.pathname
-          .toLowerCase()
-          .startsWith(expectedPrefix.toLowerCase())
-      ) {
-        throw new Error(
-          `${name} platform ${target} points outside release v${manifest.version}.`,
-        );
-      }
-    }
-    versions.push(manifest.version);
-  }
-  if (new Set(versions).size !== 1) {
-    throw new Error(
-      `Live beta manifests disagree on version: ${versions.join(", ")}.`,
-    );
-  }
-  return versions;
+/** The live feed name an asset holds or held, or null for unrelated assets. */
+function betaFeedName(assetName) {
+  const name = String(assetName || "");
+  const feedName = PREVIOUS_ASSET_NAME.exec(name)?.[1] ?? name;
+  return REQUIRED_BETA_MANIFEST_NAMES.includes(feedName) ? feedName : null;
 }
 
-export function assertBetaManifestVersionsMonotonic(
-  candidateVersion,
-  currentVersions,
-) {
+/** The version of one beta feed manifest; throws unless it is fully valid. */
+export function readBetaManifestVersion(name, body) {
+  let manifest;
+  try {
+    manifest = typeof body === "string" ? JSON.parse(body) : body;
+  } catch (error) {
+    throw new Error(
+      `${name} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const errors = validateUpdaterManifest(manifest, name);
+  if (errors.length > 0) {
+    throw new Error(`${name} is invalid:\n${errors.join("\n")}`);
+  }
+  if (!parseReleaseVersion(manifest.version)) {
+    throw new Error(
+      `${name} has malformed release version ${manifest.version}.`,
+    );
+  }
+  for (const [target, entry] of Object.entries(manifest.platforms || {})) {
+    const parsedUrl = new URL(entry.url);
+    const expectedPrefix = `/${REPO_OWNER}/${REPO_NAME}/releases/download/v${manifest.version}/`;
+    if (
+      parsedUrl.protocol !== "https:" ||
+      parsedUrl.hostname.toLowerCase() !== "github.com" ||
+      parsedUrl.port !== "" ||
+      parsedUrl.username ||
+      parsedUrl.password ||
+      parsedUrl.hash ||
+      !parsedUrl.pathname.toLowerCase().startsWith(expectedPrefix.toLowerCase())
+    ) {
+      throw new Error(
+        `${name} platform ${target} points outside release v${manifest.version}.`,
+      );
+    }
+  }
+  return manifest.version;
+}
+
+export function assertBetaFeedNotDowngraded(candidateVersion, knownVersions) {
   const candidate = parseReleaseVersion(candidateVersion);
   if (!candidate || candidate.beta === null) {
     throw new Error(
       `Candidate ${candidateVersion} is not a valid beta release version.`,
     );
   }
-  if (
-    !Array.isArray(currentVersions) ||
-    currentVersions.length !== REQUIRED_BETA_MANIFEST_NAMES.length
-  ) {
+  if (!Array.isArray(knownVersions) || knownVersions.length === 0) {
     throw new Error(
-      `Live beta manifest version set must contain exactly ${REQUIRED_BETA_MANIFEST_NAMES.length} entries.`,
+      "Found no live or previous beta manifest, so this sync cannot rule out a downgrade. Restore the four beta manifests of the release the feed should serve, then retry.",
     );
   }
-  const parsedCurrent = currentVersions.map(parseReleaseVersion);
-  if (parsedCurrent.some((version) => !version)) {
+  const newest = knownVersions.reduce((highest, version) =>
+    compareReleaseVersions(version, highest) > 0 ? version : highest,
+  );
+  if (compareReleaseVersions(candidateVersion, newest) < 0) {
     throw new Error(
-      `Live beta manifests contain malformed release version(s): ${currentVersions.join(", ")}.`,
-    );
-  }
-  if (new Set(currentVersions).size !== 1) {
-    throw new Error(
-      `Live beta manifests disagree on version: ${currentVersions.join(", ")}.`,
-    );
-  }
-  const currentVersion = currentVersions[0];
-  if (compareReleaseVersions(candidateVersion, currentVersion) < 0) {
-    throw new Error(
-      `Candidate beta ${candidateVersion} is older than the live beta ${currentVersion}; refusing to replace the feed.`,
+      `Candidate beta ${candidateVersion} is older than ${newest}, the newest version on the live feed; refusing to replace the feed.`,
     );
   }
   return true;
 }
 
-function uploadAsset(release, filePath) {
-  return uploadReleaseAsset(release.upload_url, filePath);
+function uploadAsset(release, filePath, github = GITHUB) {
+  return github.upload(release.upload_url, filePath);
 }
 
-async function uploadAssetWithReplace(release, filePath) {
+async function uploadAssetWithReplace(release, filePath, github) {
   try {
-    return await uploadAsset(release, filePath);
+    return await uploadAsset(release, filePath, github);
   } catch (error) {
     if (!isGitHubConflict(error) || !release.draft) throw error;
     const name = path.basename(filePath);
-    const existing = listReleaseAssets(release.id).find(
+    const existing = listReleaseAssets(release.id, github).find(
       (asset) => asset?.name === name && typeof asset.id === "number",
     );
     if (!existing) throw error;
-    await deleteReleaseAsset(existing.id);
-    return uploadAsset(release, filePath);
+    await deleteReleaseAsset(existing.id, github);
+    return uploadAsset(release, filePath, github);
   }
 }
 
-async function uploadAll(release, files) {
+async function uploadAll(release, files, github) {
   for (const filePath of files) {
-    await uploadAssetWithReplace(release, filePath);
+    await uploadAssetWithReplace(release, filePath, github);
     console.log(`[gpg-sign] Uploaded ${path.basename(filePath)}`);
   }
 }
@@ -666,8 +649,12 @@ export async function replaceReleaseAssetsTransactionally(
         await rename(item.uploaded.id, item.name);
       } catch (error) {
         if (item.existing) {
-          await rename(item.existing.id, item.name);
-          item.previousRenamed = false;
+          try {
+            await rename(item.existing.id, item.name);
+            item.previousRenamed = false;
+          } catch {
+            // The cleanup below retries this and reports the failure.
+          }
         }
         throw error;
       }
@@ -726,7 +713,7 @@ export async function replaceReleaseAssetsTransactionally(
     throw new Error(
       `${error instanceof Error ? error.message : String(error)}${
         rollbackErrors.length
-          ? `; live-feed rollback failed: ${rollbackErrors.join("; ")}`
+          ? `; live-feed rollback failed: ${rollbackErrors.join("; ")}. Run npm run release:sync-beta-manifests to repair the feed`
           : ""
       }`,
     );
@@ -754,6 +741,15 @@ async function removeAssetBestEffort(
       `Could not remove ${label}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+function syncLockRemovalHint(release, lock) {
+  const where = `release ${release?.tag_name || release?.id}`;
+  if (typeof lock?.id !== "number") {
+    return `asset ${BETA_SYNC_LOCK_NAME} on ${where}`;
+  }
+  const endpoint = releaseApiPath(`/releases/assets/${lock.id}`).slice(1);
+  return `asset ${BETA_SYNC_LOCK_NAME} (id ${lock.id}, created ${lock.created_at || "at an unknown time"}) on ${where} with: gh api --method DELETE ${endpoint}`;
 }
 
 async function findSyncLock(release, listAssets = listReleaseAssets) {
@@ -812,9 +808,14 @@ export async function withBetaManifestSyncLock(
       } catch (error) {
         if (!isGitHubConflict(error)) throw error;
         if (attempt === retries) {
-          const lock = await findSyncLock(release, listAssets);
+          let lock;
+          try {
+            lock = await findSyncLock(release, listAssets);
+          } catch {
+            // The timeout is the error to report; the name is still known.
+          }
           throw new Error(
-            `Timed out waiting for another beta-manifest synchronization (existing lock created ${lock?.created_at || "at an unknown time"}). Delete ${BETA_SYNC_LOCK_NAME} only after confirming no release VM is active.`,
+            `Timed out waiting for another beta-manifest synchronization. Only after confirming no release VM is active, delete ${syncLockRemovalHint(release, lock)}`,
           );
         }
         await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -826,20 +827,19 @@ export async function withBetaManifestSyncLock(
       );
     }
     const assertOwns = () => assertOwnsSyncLock(release, acquired, listAssets);
-    // Never remove the lock while another signer is active: ownership is
-    // checked again immediately before cleanup.
     await assertOwns();
     return await operation({
       assertStillHeld: assertOwns,
     });
   } finally {
     if (acquired && typeof acquired.id === "number") {
-      const current = await findSyncLock(release, listAssets);
-      if (current?.id === acquired.id) {
-        await removeAssetBestEffort(
-          acquired,
-          "beta-manifest synchronization lock",
-          remove,
+      // Deleting by id only ever removes this run's own lock, so there is no
+      // lookup whose failure could replace the operation's error.
+      try {
+        await remove(acquired.id);
+      } catch (error) {
+        console.warn(
+          `Could not remove the beta-manifest synchronization lock: ${error instanceof Error ? error.message : String(error)}. Delete ${syncLockRemovalHint(release, acquired)}`,
         );
       }
     }
@@ -847,10 +847,10 @@ export async function withBetaManifestSyncLock(
   }
 }
 
-async function cleanupTransactionalStagingAssets(release) {
+async function cleanupTransactionalStagingAssets(release, hooks) {
   let assets;
   try {
-    assets = await listReleaseAssets(release.id);
+    assets = await hooks.listAssets(release.id);
   } catch (error) {
     console.warn(
       `Could not list orphan feed assets after commit: ${error instanceof Error ? error.message : String(error)}`,
@@ -860,35 +860,55 @@ async function cleanupTransactionalStagingAssets(release) {
   for (const asset of assets.filter((item) =>
     isTransactionalStagingAssetName(item?.name),
   )) {
-    await removeAssetBestEffort(asset, `orphan feed asset ${asset.name}`);
+    await removeAssetBestEffort(
+      asset,
+      `orphan feed asset ${asset.name}`,
+      hooks.remove,
+    );
   }
 }
 
-async function loadLiveBetaManifestVersions(release) {
-  const assets = await listReleaseAssets(release.id);
-  const liveAssets = assets.filter((asset) =>
-    REQUIRED_BETA_MANIFEST_NAMES.includes(asset?.name),
+/**
+ * Every version the live beta feed serves, or served before an unfinished swap.
+ * A missing or mixed set is repairable; an unreadable manifest is not.
+ */
+async function readBetaFeedVersions(release, github) {
+  const assets = listReleaseAssets(release.id, github).filter((asset) =>
+    betaFeedName(asset?.name),
   );
-  const names = liveAssets.map((asset) => asset.name);
-  if (
-    liveAssets.length !== REQUIRED_BETA_MANIFEST_NAMES.length ||
-    new Set(names).size !== REQUIRED_BETA_MANIFEST_NAMES.length
-  ) {
-    throw new Error(
-      `Latest stable release has an incomplete beta manifest set; expected ${REQUIRED_BETA_MANIFEST_NAMES.join(", ")}, found ${names.sort().join(", ")}.`,
-    );
-  }
   const temporaryDirectory = fs.mkdtempSync(
     path.join(os.tmpdir(), "arlet-live-beta-manifests-"),
   );
   try {
-    const bodies = new Map();
-    for (const asset of liveAssets) {
-      const manifestPath = path.join(temporaryDirectory, asset.name);
-      await downloadAssetToFile(asset, manifestPath);
-      bodies.set(asset.name, fs.readFileSync(manifestPath, "utf8"));
+    const versions = [];
+    const liveVersions = [];
+    for (const asset of assets) {
+      const manifestPath = path.join(temporaryDirectory, `${asset.id}.json`);
+      downloadAssetToFile(asset, manifestPath, github);
+      const feedName = betaFeedName(asset.name);
+      let version;
+      try {
+        version = readBetaManifestVersion(
+          feedName,
+          fs.readFileSync(manifestPath, "utf8"),
+        );
+      } catch (error) {
+        throw new Error(
+          `Beta feed asset ${asset.name} (id ${asset.id}) cannot be read, so a downgrade cannot be ruled out: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      versions.push(version);
+      if (asset.name === feedName) liveVersions.push(version);
     }
-    return validateLiveBetaManifestVersions(bodies);
+    if (
+      liveVersions.length !== REQUIRED_BETA_MANIFEST_NAMES.length ||
+      new Set(liveVersions).size !== 1
+    ) {
+      console.warn(
+        `[gpg-sign] The live beta feed is incomplete or mixed (${liveVersions.length} manifests: ${[...new Set(liveVersions)].join(", ") || "none"}); repairing it.`,
+      );
+    }
+    return versions;
   } finally {
     fs.rmSync(temporaryDirectory, { recursive: true, force: true });
   }
@@ -897,16 +917,17 @@ async function loadLiveBetaManifestVersions(release) {
 async function syncBetaManifestsToLatestStable(
   uploadedFiles,
   currentReleaseId,
+  { github, version, lock },
 ) {
-  assertStableReleaseOverridesAllowed(process.env, VERSION);
+  assertStableReleaseOverridesAllowed(process.env, version);
   const betaManifests = uploadedFiles.filter((filePath) =>
     REQUIRED_BETA_MANIFEST_NAMES.includes(path.basename(filePath)),
   );
-  validateBetaManifestFiles(betaManifests);
+  validateBetaManifestFiles(betaManifests, { version });
 
   let latestStable;
   try {
-    latestStable = githubApi("GET", releaseApiPath("/releases/latest"));
+    latestStable = github.api("GET", releaseApiPath("/releases/latest"));
   } catch (error) {
     throw new Error(
       `Could not load latest stable release for beta manifest sync. Publish a stable release first: ${error instanceof Error ? error.message : String(error)}`,
@@ -928,41 +949,51 @@ async function syncBetaManifestsToLatestStable(
     );
   }
 
-  await withBetaManifestSyncLock(latestStable, async ({ assertStillHeld }) => {
-    await assertStillHeld();
-    const liveVersions = await loadLiveBetaManifestVersions(latestStable);
-    // Re-assert ownership after the downloads. The comparison must happen
-    // while this lock is still ours and before any live name is staged/swapped.
-    await assertStillHeld();
-    assertBetaManifestVersionsMonotonic(VERSION, liveVersions);
-    await replaceReleaseAssetsTransactionally(latestStable, betaManifests, {
-      assertStillHeld,
-    });
-    await assertStillHeld();
-    await cleanupTransactionalStagingAssets(latestStable);
-  });
+  const hooks = releaseAssetHooks(github);
+  await withBetaManifestSyncLock(
+    latestStable,
+    async ({ assertStillHeld }) => {
+      await assertStillHeld();
+      const feedVersions = await readBetaFeedVersions(latestStable, github);
+      // Re-assert ownership after the downloads. The comparison must happen
+      // while this lock is still ours and before any live name is swapped.
+      await assertStillHeld();
+      assertBetaFeedNotDowngraded(version, feedVersions);
+      await replaceReleaseAssetsTransactionally(latestStable, betaManifests, {
+        ...hooks,
+        assertStillHeld,
+      });
+      await assertStillHeld();
+      await cleanupTransactionalStagingAssets(latestStable, hooks);
+    },
+    { ...hooks, ...lock },
+  );
   for (const filePath of betaManifests) {
     console.log(`[gpg-sign] Synced ${path.basename(filePath)} to /latest`);
   }
 }
 
-async function downloadAssetToFile(asset, destination) {
-  githubApiToFile(
+function downloadAssetToFile(asset, destination, github) {
+  github.apiToFile(
     "GET",
     releaseApiPath(`/releases/assets/${asset.id}`),
     destination,
   );
 }
 
-async function loadPublishedBetaManifests(release) {
-  const assets = listReleaseAssets(release.id);
+async function loadPublishedBetaManifests(
+  release,
+  { github, version, verifySignatures },
+) {
+  const tag = `v${version}`;
+  const assets = listReleaseAssets(release.id, github);
   const byName = new Map(assets.map((asset) => [asset.name, asset]));
   const missing = REQUIRED_BETA_MANIFEST_NAMES.filter(
     (name) => !byName.has(name),
   );
   if (missing.length > 0) {
     throw new Error(
-      `Published beta release ${TAG_NAME} is missing updater manifest(s): ${missing.join(", ")}.`,
+      `Published beta release ${tag} is missing updater manifest(s): ${missing.join(", ")}.`,
     );
   }
   const temporaryDirectory = fs.mkdtempSync(
@@ -974,18 +1005,18 @@ async function loadPublishedBetaManifests(release) {
   try {
     for (const name of REQUIRED_BETA_MANIFEST_NAMES) {
       const manifestPath = path.join(temporaryDirectory, name);
-      await downloadAssetToFile(byName.get(name), manifestPath);
+      downloadAssetToFile(byName.get(name), manifestPath, github);
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       const errors = validateUpdaterManifest(manifest, name);
       if (errors.length > 0) {
         throw new Error(`${name} is invalid:\n${errors.join("\n")}`);
       }
-      if (manifest.version !== VERSION) {
-        throw new Error(`${name} does not report ${VERSION}.`);
+      if (manifest.version !== version) {
+        throw new Error(`${name} does not report ${version}.`);
       }
       for (const [target, entry] of Object.entries(manifest.platforms || {})) {
         const parsedUrl = new URL(entry.url);
-        const expectedPrefix = `/${REPO_OWNER}/${REPO_NAME}/releases/download/${TAG_NAME}/`;
+        const expectedPrefix = `/${REPO_OWNER}/${REPO_NAME}/releases/download/${tag}/`;
         if (
           parsedUrl.protocol !== "https:" ||
           parsedUrl.hostname.toLowerCase() !== "github.com" ||
@@ -994,7 +1025,7 @@ async function loadPublishedBetaManifests(release) {
             .toLowerCase()
             .startsWith(expectedPrefix.toLowerCase())
         ) {
-          throw new Error(`${name} points outside release ${TAG_NAME}.`);
+          throw new Error(`${name} points outside release ${tag}.`);
         }
         const artifactName = decodeURIComponent(
           parsedUrl.pathname.split("/").at(-1) || "",
@@ -1016,7 +1047,7 @@ async function loadPublishedBetaManifests(release) {
         }
         if (!artifactPaths.has(artifactName)) {
           const artifactPath = path.join(temporaryDirectory, artifactName);
-          await downloadAssetToFile(byName.get(artifactName), artifactPath);
+          downloadAssetToFile(byName.get(artifactName), artifactPath, github);
           if (fs.statSync(artifactPath).size === 0) {
             throw new Error(`Published artifact ${artifactName} is empty.`);
           }
@@ -1027,7 +1058,7 @@ async function loadPublishedBetaManifests(release) {
           `${artifactName}.sig`,
         );
         if (!signaturePaths.has(artifactName)) {
-          await downloadAssetToFile(sidecar, sidecarPath);
+          downloadAssetToFile(sidecar, sidecarPath, github);
           signaturePaths.set(artifactName, sidecarPath);
         }
         if (
@@ -1042,7 +1073,7 @@ async function loadPublishedBetaManifests(release) {
       }
       files.push(manifestPath);
     }
-    verifyUpdaterSignatures({
+    verifySignatures({
       root,
       releaseDir: temporaryDirectory,
       byName: artifactPaths,
@@ -1056,50 +1087,64 @@ async function loadPublishedBetaManifests(release) {
   }
 }
 
-export async function syncBetaManifestsAfterPublish() {
-  assertStableReleaseOverridesAllowed(process.env, VERSION);
-  if (!IS_PRERELEASE) {
+/**
+ * Also the recovery command: it can be rerun after an interrupted swap.
+ *
+ * @param {{
+ *   github?: typeof GITHUB,
+ *   version?: string,
+ *   commit?: string,
+ *   verifySignatures?: (options: any) => unknown,
+ *   lock?: { retries?: number, delayMs?: number },
+ * }} [options]
+ */
+export async function syncBetaManifestsAfterPublish({
+  github = GITHUB,
+  version = VERSION,
+  commit,
+  verifySignatures = verifyUpdaterSignatures,
+  lock = {},
+} = {}) {
+  assertStableReleaseOverridesAllowed(process.env, version);
+  if (!BETA_VERSION.test(version)) {
     throw new Error(
       "release:sync-beta-manifests is only valid for beta versions; stable releases already publish both feed families.",
     );
   }
-  assertGitHubCliAuthenticated();
-  const release = getReleaseByTag();
+  github.assertAuthenticated();
+  const tag = `v${version}`;
+  const release = getReleaseByTag(github, tag);
   if (!release?.id || release.draft || !release.published_at) {
     throw new Error(
-      `Published release ${TAG_NAME} was not found. Publish the beta draft, then retry release:sync-beta-manifests.`,
+      `Published release ${tag} was not found. Publish the beta draft, then retry release:sync-beta-manifests.`,
     );
   }
   if (!release.prerelease) {
     throw new Error(
-      `Release ${TAG_NAME} is published as stable; refusing to sync a beta feed from a non-prerelease release.`,
+      `Release ${tag} is published as stable; refusing to sync a beta feed from a non-prerelease release.`,
     );
   }
-  const commit = currentReleaseCommit();
-  assertReleaseTargetsCommit(release, commit);
-  const loaded = await loadPublishedBetaManifests(release);
+  assertReleaseTargetsCommit(release, commit ?? currentReleaseCommit(), {
+    tag,
+  });
+  const loaded = await loadPublishedBetaManifests(release, {
+    github,
+    version,
+    verifySignatures,
+  });
   try {
-    await syncBetaManifestsToLatestStable(loaded.files, release.id);
+    await syncBetaManifestsToLatestStable(loaded.files, release.id, {
+      github,
+      version,
+      lock,
+    });
   } finally {
     fs.rmSync(loaded.temporaryDirectory, { recursive: true, force: true });
   }
 }
 
-async function main() {
-  assertStableReleaseOverridesAllowed(process.env, VERSION);
-  assertGitHubCliAuthenticated();
-  const commit = currentReleaseCommit();
-  const release = getReleaseByTag();
-  if (!release?.draft) {
-    throw new Error(`Release ${TAG_NAME} is not a draft; refusing to upload.`);
-  }
-  assertReleaseTargetsCommit(release, commit);
-  if (Boolean(release.prerelease) !== IS_PRERELEASE) {
-    throw new Error(
-      `Draft ${TAG_NAME} prerelease=${release.prerelease}, expected ${IS_PRERELEASE}; recreate it with npm run release:draft.`,
-    );
-  }
-
+/** Stages, verifies, checksums, and GPG-signs this checkout's Windows build. */
+function buildSignedReleaseFiles() {
   const artifacts = findArtifacts();
   if (artifacts.length === 0) {
     throw new Error(
@@ -1116,13 +1161,48 @@ async function main() {
     gpgSign(filePath);
     staged.push(`${filePath}.asc`);
   }
-  await uploadAll(release, staged);
-  if (IS_PRERELEASE) {
+  return staged;
+}
+
+/**
+ * Uploads to the exact-version draft only; the live feed is never touched.
+ *
+ * @param {{
+ *   github?: typeof GITHUB,
+ *   version?: string,
+ *   commit?: string,
+ *   prepare?: () => string[],
+ * }} [options]
+ */
+export async function uploadSignedDraft({
+  github = GITHUB,
+  version = VERSION,
+  commit,
+  prepare = buildSignedReleaseFiles,
+} = {}) {
+  assertStableReleaseOverridesAllowed(process.env, version);
+  github.assertAuthenticated();
+  const releaseCommit = commit ?? currentReleaseCommit();
+  const tag = `v${version}`;
+  const prerelease = BETA_VERSION.test(version);
+  const release = getReleaseByTag(github, tag);
+  if (!release?.draft) {
+    throw new Error(`Release ${tag} is not a draft; refusing to upload.`);
+  }
+  assertReleaseTargetsCommit(release, releaseCommit, { tag });
+  if (Boolean(release.prerelease) !== prerelease) {
+    throw new Error(
+      `Draft ${tag} prerelease=${release.prerelease}, expected ${prerelease}; recreate it with npm run release:draft.`,
+    );
+  }
+
+  await uploadAll(release, prepare(), github);
+  if (prerelease) {
     console.log(
       "[gpg-sign] Beta feed updates when the draft is published (npm run release:publish).",
     );
   }
-  console.log(`[gpg-sign] Done: ${TAG_NAME} uploaded as draft.`);
+  console.log(`[gpg-sign] Done: ${tag} uploaded as draft.`);
 }
 
 function isDirectExecution() {
@@ -1135,7 +1215,7 @@ function isDirectExecution() {
 if (isDirectExecution()) {
   const run = process.argv.includes("--sync-beta-manifests")
     ? syncBetaManifestsAfterPublish
-    : main;
+    : uploadSignedDraft;
   run().catch((error) => {
     console.error(
       `[gpg-sign] FAILED: ${error instanceof Error ? error.message : String(error)}`,

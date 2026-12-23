@@ -191,14 +191,21 @@ test("stable validation rejects a beta section heading outside code fences", () 
   ]);
 });
 
-test("stable validation rejects a beta section heading with an RC suffix", () => {
-  const contents = releaseNotes(
-    "0.5.0",
-    carryForwardSection("## Changes in `v0.5.0-beta.1:` (RC1)"),
-  );
-  assert.deepEqual(validateChangelogForVersion(contents, "0.5.0"), [
-    BETA_LEFTOVER_ERROR,
-  ]);
+// The parser reads the RC marker inside the backticks. The outside form is not a section
+// it accepts, but it is still stale beta notes on a stable.
+test("stable validation rejects a beta section heading with an RC marker", () => {
+  for (const heading of [
+    "## Changes in `v0.5.0-beta.3 (RC2):`",
+    "## Changes in `v0.5.0-beta.1 (RC):`  ",
+    "## Changes in `v0.5.0-beta.1:` (RC1)",
+  ]) {
+    const contents = releaseNotes("0.5.0", carryForwardSection(heading));
+    assert.deepEqual(
+      validateChangelogForVersion(contents, "0.5.0"),
+      [BETA_LEFTOVER_ERROR],
+      heading,
+    );
+  }
 });
 
 test("stable validation accepts beta sections from an older core version", () => {

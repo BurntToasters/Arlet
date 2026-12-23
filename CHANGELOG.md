@@ -25,19 +25,45 @@ Arlet! An Apple Music client for Windows built on Tauri V2!
 
 ## Changes in `v0.5.1-beta.1:`
 
-- **Fix:** Saving a long queue or adding many songs to a playlist stops if the Apple Music account changes partway, and tells you how many songs were saved. The remaining songs are no longer sent with the new account.
-- **Fix:** Cancelling Sign in again and retrying no longer clears your cached library, pinned playlists, and saved queue at the next start when every attempt fails.
-- **Fix:** Playing a song that appears more than once in a long playlist starts the copy you picked.
-- **Fix:** With Explicit content set to Clean, long playlists keep looking for a clean song past the first 100 songs, Shuffle finds a clean song wherever it is in the list, a restored queue no longer starts the next clean song partway through, and pressing Play while the queue is being filtered keeps the new queue.
-- **Fix:** The 4-hour inactivity pause still happens when the limit is reached between two songs.
-- **Fix:** Turning off Resume where I left off keeps the queue on screen playable from its saved position.
-- **Fix:** Playlists with 10,000 songs or more are no longer cut off at 9,999.
+- **NEW - Single-key shortcuts switch:** Settings can now turn off the M and ? shortcuts.
+- **Fix:** Saved library lists are no longer cut to their first 100 items, so your whole library is there offline. Playlists with 10,000 songs or more are no longer cut off at 9,999, and saving large libraries is faster.
+- **Fix:** An album, artist, or playlist that fails to load now says so and offers Try again, and an empty playlist reads as empty.
+- **Fix:** Choosing a song far down a long queue no longer cuts off the rest of the playlist, and a network error no longer drops songs that are still waiting before Arlet has tried them again. Playing a song that appears more than once starts the copy you picked.
+- **Fix:** Clear Playing Next now works, including on a restored queue, instead of showing an error.
+- **Fix:** Starting something else while music is still loading now plays your latest choice, Next, Remove, and row clicks made meanwhile act on the new queue, and a Play that fails shows what is really playing.
+- **Fix:** A restored queue is no longer emptied by changing Shuffle, Autoplay, or Explicit content before pressing Play, and Shuffle and Previous behave correctly after a long pause. Turning off Resume where I left off keeps the queue on screen playable.
+- **Fix:** Shuffle on an album or playlist now works while a station is playing.
+- **Fix:** Play later adds songs at the very end of a long playlist that is still loading, Move down no longer puts a song behind the Autoplay songs, and uploaded songs added to the queue can be saved to a playlist.
+- **Fix:** With Explicit content set to Clean, long playlists keep looking for a clean song past the first 100 songs, Shuffle finds a clean song wherever it is in the list, a restored queue no longer starts the next clean song partway through, and pressing Play while the queue is being filtered keeps the new queue. Turning Clean on no longer restarts the current song, later songs are no longer lost, and checking songs is faster.
+- **Fix:** Saving a long queue or adding many songs to a playlist stops if the Apple Music account changes partway, and tells you how many songs were saved. The remaining songs are no longer sent with the new account. A save that fails after you close its window is still reported.
+- **Fix:** Cancelling Sign in again and retrying no longer clears your cached library, pinned playlists, and saved queue at the next start when every attempt fails. Quitting while the Apple sign-in window is open no longer clears them either.
+- **Fix:** Pinned playlists that could not be read are no longer overwritten, and a damaged library cache is rebuilt.
+- **Fix:** When Apple Music refuses Arlet's access, Arlet now fetches renewed access before asking you to sign in again.
+- **Fix:** Back keeps your search, your place on the page, and your library filters and open folders.
+- **Fix:** F5 and Ctrl+R refresh the current page instead of reloading the app and stopping the music, Ctrl+K keeps your search results, and the sidebar search works in narrow windows.
+- **Fix:** Use system setting keeps following the Windows light or dark theme while Arlet is open.
+- **Fix:** The title bar no longer stops dragging the window after a quick click.
+- **Fix:** Unplugging headphones pauses more reliably, and a docked laptop with its lid closed no longer pauses when the external monitor turns off.
+- **Fix:** The taskbar buttons are set up again when Windows recreates them, and the Windows media controls show the right position for paused and restored songs.
+- **Fix:** Window size and position are kept after quitting in full screen or moving a maximized window to another monitor, and Snap layouts appear in the right place after a change of display scaling.
+- **Fix:** An update installed after Arlet started in the tray now reopens with its window showing, opening Arlet again while it is quitting no longer leaves it closed, and turning off startup in Windows now shows in Settings.
+- **Fix:** A brief stall no longer reloads Arlet and stops the music, repeated crashes restart the app, and shutting down Windows saves your place in the queue.
+- **Fix:** Updates can finish downloading on slow connections, installing waits for a playlist save, and the update window can no longer be confirmed by an accidental Space or Enter.
+- **Fix:** The 4-hour inactivity pause still happens when the limit is reached between two songs. A seek made while a queue loads is kept, moving back from the end of a song no longer sets off the End of song sleep timer, and long times show hours.
 - **Fix:** A failed library refresh or cache write keeps the last saved list, and a page that Apple Music repeats stops loading with a message instead of requesting it over and over.
-- **Fix:** Settings saved by a newer Arlet are read the same way at startup and in Settings.
-- **UI:** Saving large libraries to the local cache is faster.
+- **Fix:** One folder that fails to load no longer hides your other playlist folders, and Add to playlist search lists every match instead of only five.
+- **Fix:** Arlet retries when Apple Music is busy, shows a sentence instead of a bare error number, and no longer sends every Favorite request at once.
+- **Fix:** Settings saved by a newer Arlet are read the same way at startup and in Settings, and a setting that cannot be saved goes back with an error.
+- **UI:** Apple Music names and descriptions follow your Windows language where your storefront offers it, and library filters find letters such as ø and ł and curly apostrophes.
+- **UI:** Easier to read and click, with stronger text and focus contrast, no text under 12 px, and larger small buttons.
+- **UI:** Better keyboard and screen reader support: focus stays in place after actions, menus open above dialogs, long license text and release notes scroll by keyboard, counts and errors are announced, and buttons are named by the text you see.
+- **UI:** Narrow windows keep playback errors, volume, shuffle, repeat, the sleep timer, and the other player controls. The mini player has clearer notifications and shows when an update is ready.
+- **UI:** One wording throughout, such as Playing Next, Next song, and End of song. Release dates are written out, the reset window lists what it resets, and offline pages say you are offline instead of asking you to sign in.
+- **Security:** Signing out erases your account data from the cache file, pasting works only while Arlet is in front, and an update installs only when its signed version matches the version offered.
 - **Codebase:** The beta update feed changes only after GitHub confirms the beta release is public, so beta users are no longer offered an update that cannot be downloaded yet.
-- **Codebase:** Publishing now requires proof that every registered E2E scenario ran, finished, and left the app ready for the next one.
-- **Testing:** Extended the E2E scenarios for account changes during saves, overlapping sign-ins, duplicate songs, Clean playback, the inactivity pause, restored queues, and library paging and caching.
+- **Codebase:** Publishing now requires proof that every registered E2E scenario ran, finished, and left the app ready for the next one. A new weekly check watches the update feed and dependency advisories.
+- **Testing:** Extended the E2E scenarios for account changes during saves, overlapping sign-ins, duplicate songs, Clean playback, long queues, restored queues, library paging and caching, errors from Apple Music, Windows behavior, and accessibility. E2E runs no longer record or replace your clipboard.
+- **PKG:** Updated to Tauri 2.13.1 and other packages.
 
 ## Changes in `v0.5.0:`
 

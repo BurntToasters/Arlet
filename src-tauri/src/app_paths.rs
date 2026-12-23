@@ -364,6 +364,36 @@ pub fn webview_data_dir() -> Result<Option<PathBuf>, String> {
     Ok(Some(e2e_profile_root()?.join("webview")))
 }
 
+/// Switches the E2E runner asks for. Elevated processes make WebView2 ignore its
+/// environment override, so they go through the window builder. Setting them
+/// there replaces wry's defaults, which are repeated here.
+#[cfg(feature = "e2e")]
+pub fn e2e_browser_args() -> Option<String> {
+    let requested = std::env::var("ARLET_E2E_BROWSER_ARGS").ok()?;
+    if requested.trim().is_empty() {
+        return None;
+    }
+    let mut disabled = vec!["msWebOOUI", "msPdfOOUI", "msSmartScreenProtection"];
+    let mut switches = vec!["--autoplay-policy=no-user-gesture-required"];
+    for token in requested.split_whitespace() {
+        // Chromium honors one feature list, so every list is merged into it.
+        if let Some(list) = token.strip_prefix("--disable-features=") {
+            for feature in list.split(',') {
+                if !feature.is_empty() && !disabled.contains(&feature) {
+                    disabled.push(feature);
+                }
+            }
+        } else if !switches.contains(&token) {
+            switches.push(token);
+        }
+    }
+    Some(format!(
+        "--disable-features={} {}",
+        disabled.join(","),
+        switches.join(" ")
+    ))
+}
+
 /// Records the current E2E process in its unique profile for safe harness cleanup.
 #[cfg(feature = "e2e")]
 pub fn record_e2e_process_id() -> Result<(), String> {

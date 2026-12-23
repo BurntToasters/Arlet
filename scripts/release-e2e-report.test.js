@@ -16,6 +16,7 @@ import { SCENARIO_NAMES } from "./e2e-scenario-names.js";
 // - a missing/failed check, missing scenario coverage, or selection error must fail;
 // - selectedScenarios must equal every registered name with no missing, unknown, or duplicate;
 // - every registered scenario needs completedScenarios and its passing isolation check;
+// - a scenario's own check that reuses the isolation name must not stand in for the runner's;
 // - old reports without completion evidence and partial reports must fail closed;
 // - E2E binary and build hashes, source commit, build feature, and build cleanliness must agree;
 // - timestamps must prove a completed run built before the run and within the proof lifetime;
@@ -30,6 +31,7 @@ function isolationCheck(name) {
   return {
     name: `${name} leaves the app ready for the next scenario`,
     passed: true,
+    runnerIsolation: true,
   };
 }
 
@@ -188,6 +190,19 @@ test("release E2E report rejects old reports without completion evidence", () =>
       /completed/i,
     );
   }
+});
+
+test("release E2E report requires the runner's own isolation check", () => {
+  const first = SCENARIO_NAMES[0];
+  const checks = e2eReport().checks.map((check) =>
+    check.name === isolationCheck(first).name
+      ? { name: check.name, passed: true }
+      : check,
+  );
+  assert.throws(
+    () => validateReleaseE2eReport(e2eReport({ checks }), commit, { now }),
+    new RegExp(`isolation check.*${first}`),
+  );
 });
 
 test("release E2E report names every missing scenario readably", () => {

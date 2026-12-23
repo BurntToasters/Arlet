@@ -3,6 +3,10 @@ import type { LibrarySection } from "../routing/router.ts";
 export type LibrarySort =
   "default" | "title-asc" | "title-desc" | "added-desc" | "added-asc";
 
+/**
+ * `"clean"` here means "not marked explicit", so it keeps songs Apple has not
+ * rated. That is wider than the Clean explicit-content setting.
+ */
 export type LibraryContentFilter = "all" | "explicit" | "clean";
 
 export interface LibraryViewOptions {
@@ -194,9 +198,26 @@ export function sortItems<T extends SortableItem>(
   return [...items].sort((left, right) => compareItems(left, right, sort));
 }
 
+/** Letters NFD cannot split, and the apostrophes a keyboard does not type. */
+const FOLDED_CHARACTERS: Readonly<Record<string, string>> = {
+  ø: "o",
+  ł: "l",
+  ß: "ss",
+  "\u2018": "'",
+  "\u2019": "'",
+  "\u02bc": "'",
+};
+
 /** Lowercase, with accents removed, so "Beyonce" matches "Beyoncé". */
 export function foldText(value: string): string {
-  return value.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
+  return value
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(
+      /[øłß\u2018\u2019\u02bc]/gu,
+      (character) => FOLDED_CHARACTERS[character] ?? character,
+    );
 }
 
 export interface SearchableItem {

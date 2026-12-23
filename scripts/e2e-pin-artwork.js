@@ -334,6 +334,26 @@ export async function runPinArtwork({ page, check }) {
       },
     );
 
+    // Failure mode: a right-click that lands on the SVG icon misses the pin and
+    // opens the page menu, with no Unpin.
+    await page.evaluate(`
+      const icon = ${pinLink("Pinned Valid Cover")}?.querySelector("svg");
+      const target = icon?.querySelector("path, rect, line, circle") ?? icon;
+      if (!target) return false;
+      const rect = target.getBoundingClientRect();
+      target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: rect.left + 1, clientY: rect.top + 1 }));
+      return true;`);
+    const iconMenu = await waitFor(
+      page,
+      `document.querySelector('.context-menu [data-menu-item="unpin-playlist"]')`,
+      5000,
+    );
+    check("a right-click on a pin's icon opens the pin's menu", iconMenu);
+    await page.evaluate(
+      `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;`,
+    );
+    await waitFor(page, `!document.querySelector(".context-menu")`);
+
     await checkPinFromExpiredListLink(page, check);
     await checkPinsWithoutCover(page, check);
   } finally {

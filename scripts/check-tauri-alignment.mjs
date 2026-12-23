@@ -72,14 +72,7 @@ function findMisalignments(cargoText, npmText, npmFile = "npm lock") {
   const line = minorLine(tauri);
   const problems = [];
 
-  for (const [name, version] of cargo) {
-    if (
-      (name === "tauri-runtime" || name === "tauri-runtime-wry") &&
-      minorLine(version) !== line
-    ) {
-      problems.push(`${name} ${version} is not on the line of tauri ${tauri}`);
-    }
-  }
+  // The runtime crates are not compared: tauri pins them itself, on their own minor lines, and Cargo enforces it.
   for (const name of ["@tauri-apps/api", "@tauri-apps/cli"]) {
     const version = npm.get(name);
     if (version && minorLine(version) !== line) {

@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  openQueueDrawer,
+  fixtureCall,
+  sleep,
+  waitFor as pollFor,
+} from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const TITLE =
@@ -319,6 +324,202 @@ async function pauseDuringPendingResume(page, check) {
   }
 }
 
+const bigId = (number) => "big-" + String(number).padStart(4, "0");
+
+/** Playlist order after `id`; MusicKit drops big-0001, which cannot stream. */
+function bigIdsAfter(id, count) {
+  const after = [];
+  for (let n = Number(id.slice(4)) + 1; n < 1200 && after.length < count; n++) {
+    if (n !== 1) after.push(bigId(n));
+  }
+  return after;
+}
+
+const clickLabelled = (page, label) =>
+  page.evaluate(
+    "document.querySelector('button[aria-label=\"" +
+      label +
+      "\"]')?.click(); return true;",
+  );
+
+const PROVIDER_PLAYING =
+  "window.MusicKit.getInstance().playbackState === window.MusicKit.PlaybackStates.playing";
+
+/** Pauses and lets the one-minute handoff run at once. */
+async function handOff(page) {
+  const mark = (await state(page)).transitions.length;
+  await page.evaluate(
+    [
+      "const nativeTimeout = window.setTimeout;",
+      "window.__HANDOFF_TIMEOUT__ = nativeTimeout;",
+      "window.setTimeout = (callback, delay, ...args) =>",
+      "  nativeTimeout(callback, delay === 60000 ? 100 : delay, ...args);",
+      "return true;",
+    ].join("\n"),
+  );
+  try {
+    await clickPlayerToggle(page);
+    await required(
+      page,
+      FIXTURE +
+        ".snapshot().transitions.slice(" +
+        mark +
+        ').some((item) => item.type === "stop")',
+      "The paused stream was not handed back",
+    );
+  } finally {
+    await page.evaluate(
+      "window.setTimeout = window.__HANDOFF_TIMEOUT__; return true;",
+    );
+  }
+}
+
+async function playBigFromFirstRow(page) {
+  await fresh(page);
+  await page.evaluate(
+    'location.hash = "#/playlist/playlist-big"; return true;',
+  );
+  await required(
+    page,
+    'document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")',
+    "The big playlist did not open",
+  );
+  await startRow(page, 0, "Big Track 0");
+  await required(
+    page,
+    FIXTURE + ".snapshot().queue.items.length === 115",
+    "The big playlist did not fill its queue",
+  );
+}
+
+const REST_NOTE =
+  'return document.querySelector(".queue-rest-note")?.textContent ?? "";';
+
+/**
+ * Failure modes: a resume after the handoff takes the parked order for the
+ * collection's, so Shuffle off keeps it; Previous then shuffles again; Shuffle
+ * turned on while parked is ignored; the parked queue still says songs are
+ * waiting to be added.
+ */
+async function parkedShuffle(page, check) {
+  try {
+    await playBigFromFirstRow(page);
+    await clickLabelled(page, "Toggle shuffle");
+    await required(
+      page,
+      "JSON.stringify(" +
+        FIXTURE +
+        ".snapshot().queue.items.slice(1, 5).map((item) => item.id)) !== " +
+        q(JSON.stringify(bigIdsAfter(bigId(0), 4))),
+      "Shuffle did not reorder the queue",
+    );
+    await sleep(1500);
+    for (let step = 0; step < 2; step += 1) {
+      const from = (await state(page)).queueIndex;
+      await clickLabelled(page, "Next song");
+      await required(
+        page,
+        FIXTURE + ".snapshot().queue.index !== " + from,
+        "Next did not move",
+      );
+    }
+    const before = await state(page);
+    const previousId = before.queueIds[before.queueIndex - 1];
+    const following = before.queueIds.slice(
+      before.queueIndex,
+      before.queueIndex + 10,
+    );
+    await openQueueDrawer(page);
+    const noteBefore = await page.evaluate(REST_NOTE);
+    await handOff(page);
+    const noteParked = await page.evaluate(REST_NOTE);
+    gatedCheck(
+      check,
+      "a handed-off queue does not say more songs are still to be added",
+      { restSongsBeforeHandoff: noteBefore.includes("more songs") },
+      noteParked === "",
+      { noteBefore, noteParked },
+    );
+
+    await clickPlayerToggle(page);
+    await required(
+      page,
+      PROVIDER_PLAYING +
+        " && " +
+        FIXTURE +
+        ".snapshot().queue.activeId === " +
+        q(before.activeId),
+      "The parked queue did not resume",
+    );
+    await sleep(1000);
+    await fixtureCall(page, "emitPlaybackTime", [0]);
+    await clickLabelled(page, "Previous song");
+    await required(
+      page,
+      FIXTURE + ".snapshot().queue.activeId === " + q(previousId),
+      "Previous did not return to the song before",
+    );
+    await sleep(1000);
+    const back = await state(page);
+    const backOrder = back.queueIds.slice(
+      back.queueIndex,
+      back.queueIndex + 11,
+    );
+    gatedCheck(
+      check,
+      "Previous after a parked resume keeps the shuffled order",
+      { wentBack: back.activeId === previousId },
+      sameIds(backOrder, [previousId, ...following]),
+      { expected: [previousId, ...following], backOrder },
+    );
+
+    const inOrder = bigIdsAfter(previousId, 4);
+    await clickLabelled(page, "Toggle shuffle");
+    const restored = await waitFor(
+      page,
+      "(() => { const queue = " +
+        FIXTURE +
+        ".snapshot().queue; return JSON.stringify(queue.items.slice(queue.index + 1, queue.index + 5).map((item) => item.id)) === " +
+        q(JSON.stringify(inOrder)) +
+        "; })()",
+    );
+    const off = await state(page);
+    check(
+      "Shuffle off after a parked resume returns to the playlist's order",
+      restored && off.activeId === previousId,
+      { inOrder, queueIds: off.queueIds.slice(0, 10), index: off.queueIndex },
+    );
+
+    await playBigFromFirstRow(page);
+    await handOff(page);
+    await clickLabelled(page, "Toggle shuffle");
+    const pressed = await waitFor(
+      page,
+      'Boolean(document.querySelector(\'button[aria-label="Toggle shuffle"][aria-pressed="true"]\'))',
+    );
+    await clickPlayerToggle(page);
+    await required(page, PROVIDER_PLAYING, "The shuffled queue did not resume");
+    await sleep(1000);
+    const shuffled = await state(page);
+    const upcoming = shuffled.queueIds.slice(
+      shuffled.queueIndex + 1,
+      shuffled.queueIndex + 11,
+    );
+    check(
+      "Shuffle turned on while parked resumes in a shuffled order",
+      pressed &&
+        shuffled.activeId === bigId(0) &&
+        upcoming.length === 10 &&
+        !sameIds(upcoming, bigIdsAfter(bigId(0), 10)),
+      { pressed, activeId: shuffled.activeId, upcoming },
+    );
+  } finally {
+    await page.evaluate(
+      'document.querySelector(\'button[aria-label="Toggle shuffle"][aria-pressed="true"]\')?.click(); return true;',
+    );
+  }
+}
+
 async function installHeldQueueEdit(page, key) {
   const source = [
     "return (() => {",
@@ -414,9 +615,7 @@ async function shuffleRebuild(page, check, turnOff) {
     "Shuffle did not turn on",
   );
   const beforeEdit = await state(page);
-  await page.evaluate(
-    'if (!document.querySelector(".queue-drawer")) document.querySelector(\'button[aria-label="Toggle Playing Next"]\')?.click(); return true;',
-  );
+  await openQueueDrawer(page);
   const queueDrawerReady = await waitFor(
     page,
     'document.querySelectorAll(".queue-drawer .queue-list > li").length === 6',
@@ -1070,6 +1269,7 @@ export async function runHandoffSettingsRegressions({
     ["pause-during-pending-resume", (p, c) => pauseDuringPendingResume(p, c)],
     ["shuffle-rebuild-retains-mode", (p, c) => shuffleRebuild(p, c, false)],
     ["shuffle-explicit-off-wins", (p, c) => shuffleRebuild(p, c, true)],
+    ["parked-shuffle", (p, c) => parkedShuffle(p, c)],
     [
       "settings-missing-primary",
       (p, c) =>

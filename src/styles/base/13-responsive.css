@@ -20,7 +20,8 @@
     display: none;
   }
   .sidebar-link {
-    width: 42px;
+    /* A short window's scrollbar takes part of the rail. */
+    width: min(42px, 100%);
     justify-content: center;
     padding: 0;
   }
@@ -29,6 +30,7 @@
   }
   .sidebar-nav {
     width: 100%;
+    scrollbar-width: thin;
   }
   .sidebar-footer {
     width: 100%;
@@ -41,23 +43,27 @@
     padding-right: 42px;
     padding-left: 42px;
   }
+  /* The outer columns hold two rows of 32 px buttons. */
   .player-bar {
-    grid-template-columns: minmax(145px, 1fr) minmax(260px, 1.35fr) minmax(
-        130px,
+    grid-template-columns: minmax(200px, 1fr) minmax(220px, 1.1fr) minmax(
+        200px,
         1fr
       );
     gap: 12px;
     padding-right: 12px;
     padding-left: 12px;
   }
-  .player-actions .volume-control {
-    min-width: 70px;
+}
+
+@media (max-width: 1100px) {
+  .player-actions {
+    gap: 2px 4px;
   }
 }
 
 @media (max-width: 720px) {
   :root {
-    --player-height: 106px;
+    --player-height: 122px;
   }
   .app-body {
     grid-template-columns: minmax(0, 1fr);
@@ -68,8 +74,6 @@
   .titlebar-brand {
     min-width: 62px;
   }
-  .titlebar-navigation,
-  .titlebar-status,
   .titlebar-debug {
     display: none;
   }
@@ -191,42 +195,37 @@
   .diagnostics-checklist {
     grid-template-columns: minmax(0, 1fr);
   }
+  /* Track and transport, then progress, then every other control. */
   .player-bar {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    grid-template-rows: 42px 35px;
-    gap: 6px 12px;
-    padding: 9px 14px 10px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: 42px 18px 32px;
+    gap: 5px 12px;
+    padding: 8px 14px 9px;
   }
-  /* Keeps the track clear of the absolute actions and transport. */
   .player-track {
     grid-column: 1;
     grid-row: 1;
-    padding-right: 156px;
   }
   .player-center {
     display: contents;
   }
-  .transport-controls {
-    position: absolute;
-    top: 12px;
-    right: 13px;
+  .player-bar .transport-controls {
+    grid-column: 2;
+    grid-row: 1;
   }
-  .player-progress {
+  .player-bar .player-progress {
     grid-column: 1 / -1;
     grid-row: 2;
   }
   .player-actions {
-    position: absolute;
-    top: 13px;
-    right: 112px;
+    grid-column: 1 / -1;
+    grid-row: 3;
   }
-  .player-actions .player-error,
-  .volume-control,
-  .player-actions .icon-button {
+  /* The row holds two lines: the error takes the artist's. */
+  .player-track-copy:has(.player-error) {
+    gap: 4px;
+  }
+  .player-track-copy:has(.player-error) .player-track-links {
     display: none;
-  }
-  .player-actions .icon-button:last-child {
-    display: inline-flex;
   }
 }

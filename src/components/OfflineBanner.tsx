@@ -1,13 +1,14 @@
 import { WifiOff } from "lucide-preact";
 import type { JSX } from "preact";
 import { useEffect, useState } from "preact/hooks";
+import { reloadAfterDownload } from "../app/controller-support.ts";
 
 /**
  * Shown while MusicKit cannot start. MusicKit loads from Apple's CDN, so a
  * reload is the reliable way to retry once the connection is back.
  */
 export function OfflineBanner({
-  reload = () => window.location.reload(),
+  reload = reloadAfterDownload,
 }: {
   reload?: () => void;
 }): JSX.Element {

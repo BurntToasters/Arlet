@@ -8,6 +8,7 @@
 //
 //   npm run min-version:publish -- --stable X --beta Y --dry-run   sign and check, upload nothing
 //   npm run min-version:publish -- --stable X --beta Y             publish
+//   add --first-publish only when no policy was ever published (the live file answers 404)
 //   npm run min-version:check                                      read-only live check (no secrets)
 
 import { spawnSync } from "node:child_process";
@@ -33,6 +34,7 @@ import {
   scrubSecrets,
   waitForPublicBytes,
 } from "./publish-musickit-token.js";
+import { safeChildEnv } from "./safe-child-env.cjs";
 
 export { MINIMUM_VERSION_PUBLIC_URL };
 export const MINIMUM_VERSION_OBJECT_KEY = "musickit/min-version.json";
@@ -50,16 +52,6 @@ const BETA_FEED_NAMES = [
 ];
 const ZERO = "0.0.0";
 const FEED_TIMEOUT_MS = 20_000;
-const SPACES_SECRET_KEYS = [
-  "ARLET_TOKEN_SPACES_KEY",
-  "ARLET_TOKEN_SPACES_SECRET",
-];
-const ALL_SECRET_KEYS = [
-  ...SPACES_SECRET_KEYS,
-  "TAURI_SIGNING_PRIVATE_KEY",
-  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
-  "TAURI_SIGNING_PRIVATE_KEY_PATH",
-];
 const VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.(0|[1-9]\d*))?$/u;
 
@@ -69,12 +61,6 @@ const defaultSleep = (ms) =>
   new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
-
-function withoutKeys(env, keys) {
-  const copy = { ...env };
-  for (const key of keys) delete copy[key];
-  return copy;
-}
 
 function parseVersion(text) {
   const match = VERSION.exec(String(text ?? ""));
@@ -107,7 +93,12 @@ export function parseArguments(
   { nowSeconds = Math.floor(Date.now() / 1000) } = {},
 ) {
   const values = {};
-  const options = { issuedAt: nowSeconds, allowLower: false, dryRun: false };
+  const options = {
+    issuedAt: nowSeconds,
+    allowLower: false,
+    dryRun: false,
+    firstPublish: false,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--allow-lower") {
@@ -116,6 +107,10 @@ export function parseArguments(
     }
     if (argument === "--dry-run") {
       options.dryRun = true;
+      continue;
+    }
+    if (argument === "--first-publish") {
+      options.firstPublish = true;
       continue;
     }
     if (!["--stable", "--beta", "--issued-at"].includes(argument)) {
@@ -281,14 +276,14 @@ export async function publishMinimumVersion(options = {}) {
   const issuedAt = options.issuedAt ?? nowSeconds;
   const allowLower = options.allowLower === true;
   const dryRun = options.dryRun === true;
-  const publicEnv = withoutKeys(env, ALL_SECRET_KEYS);
+  const publicEnv = safeChildEnv(env);
   const config = readPublishConfig(env);
 
   const signed = signMinimumVersionPolicy({
     issuedAt,
     stable: options.stable,
     beta: options.beta,
-    env: withoutKeys(env, SPACES_SECRET_KEYS),
+    env,
     runner,
     root,
     tempRoot,
@@ -321,9 +316,13 @@ export async function publishMinimumVersion(options = {}) {
     log(
       `min-version:publish: live policy is issuedAt ${live.policy.issuedAt}, stable ${live.policy.stable}, beta ${live.policy.beta}.`,
     );
-  } else {
+  } else if (options.firstPublish === true) {
     log(
-      `min-version:publish: the live file answers HTTP ${live.httpStatus}; this is the first publish.`,
+      `min-version:publish: the live file answers HTTP ${live.httpStatus}; publishing for the first time.`,
+    );
+  } else {
+    throw new Error(
+      `The live min-version.json answers HTTP ${live.httpStatus}, so the new floors cannot be compared with it. Pass --first-publish only if no policy was ever published.`,
     );
   }
 

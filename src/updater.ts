@@ -10,7 +10,9 @@ import {
 } from "./state.ts";
 
 export const UPDATE_CHECK_TIMEOUT_MS = 30_000;
-export const UPDATE_DOWNLOAD_TIMEOUT_MS = 120_000;
+// The plugin only has a limit on the whole download, and a slow link that runs
+// into it starts from zero every time.
+export const UPDATE_DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 /**
  * Public beta manifests can briefly point at an asset while GitHub finishes
  * publishing it. Keep the retry window finite so a real download failure is
@@ -63,7 +65,11 @@ export interface UpdaterService {
   startupCheck(): Promise<void>;
   checkNow(): Promise<void>;
   dismissPending(): void;
-  installPending(): Promise<void>;
+  /**
+   * Installs the downloaded update. `prepare` runs first, with the state
+   * already "installing"; when it throws, nothing is installed.
+   */
+  installPending(prepare?: () => Promise<void>): Promise<void>;
   dispose(): void;
 }
 
@@ -199,7 +205,6 @@ export function createUpdaterService(
   let state: UpdateState = {
     status: "idle",
     channel: settings.updateChannel,
-    resolvedChannel: STABLE_CHANNEL,
     promptOpen: false,
   };
   let pendingUpdate: UpdaterUpdate | null = null;
@@ -669,7 +674,10 @@ export function createUpdaterService(
       const channelChanged =
         settings.updateChannel !== nextSettings.updateChannel;
       settings = { ...nextSettings };
-      emit({ channel: settings.updateChannel });
+      emit({
+        channel: settings.updateChannel,
+        ...(channelChanged ? { resolvedChannel: undefined } : {}),
+      });
       if (channelChanged) discardPending();
     },
 
@@ -692,7 +700,7 @@ export function createUpdaterService(
       });
     },
 
-    async installPending(): Promise<void> {
+    async installPending(prepare?: () => Promise<void>): Promise<void> {
       const update = pendingUpdate;
       if (!update || installInFlight) return;
       const installGeneration = generation;
@@ -703,7 +711,18 @@ export function createUpdaterService(
         error: undefined,
         message: `Installing version ${update.version}…`,
       });
+      let installing = false;
       try {
+        await prepare?.();
+        // A channel change or dispose while preparing drops this update.
+        if (
+          disposed ||
+          installGeneration !== generation ||
+          discardPendingAfterInstall
+        ) {
+          return;
+        }
+        installing = true;
         // On Windows the passive NSIS updater exits and starts Arlet again.
         // Do not invoke a second process restart; it would race that handoff.
         await update.install();
@@ -734,7 +753,7 @@ export function createUpdaterService(
           status: "ready",
           promptOpen: true,
           message: "Update is ready to install.",
-          error: `Failed to install update. ${message}`,
+          error: installing ? `Failed to install update. ${message}` : message,
         });
         throw error;
       } finally {

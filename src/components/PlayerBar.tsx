@@ -8,7 +8,7 @@ import {
   Star,
 } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   useAppController,
   useAppRouter,
@@ -25,7 +25,10 @@ import {
   type LiveMetadata,
 } from "../musickit/live-metadata.ts";
 import type { TrackNavigation } from "../musickit/song-navigation.ts";
-import { toggleMiniPlayer } from "../app/mini-player.ts";
+import {
+  takeMiniPlayerReturnFocus,
+  toggleMiniPlayer,
+} from "../app/mini-player.ts";
 import { getState, setUiState } from "../state.ts";
 import { Artwork } from "./Artwork.tsx";
 import { IconButton } from "./IconButton.tsx";
@@ -85,9 +88,49 @@ export function liveSubtitle(
   return text || stationName;
 }
 
+/** Why playback stopped. "Subscription needed" also reopens its notice. */
+export function PlayerError({
+  error,
+  announce = true,
+  onSubscription = reopenPreviewNotice,
+}: {
+  error: { code: AppErrorCode; message: string };
+  announce?: boolean;
+  onSubscription?: () => void;
+}): JSX.Element {
+  return (
+    <div
+      className="player-error"
+      role={announce ? "status" : undefined}
+      title={error.message}
+    >
+      <CircleAlert aria-hidden="true" size={15} strokeWidth={1.9} />
+      {error.code === "SUBSCRIPTION_REQUIRED" ? (
+        <button
+          className="player-error-action"
+          type="button"
+          data-no-drag
+          onClick={onSubscription}
+        >
+          {playerErrorLabel(error.code)}
+        </button>
+      ) : (
+        <span>{playerErrorLabel(error.code)}</span>
+      )}
+    </div>
+  );
+}
+
 export function PlayerBar(): JSX.Element {
   const state = useAppSlices("initialization", "playback");
   const queueOpen = useAppSelector((store) => store.ui.queueOpen);
+  // Now Playing covers the bar, so it does the announcing while it is open.
+  const covered = useAppSelector((store) => store.ui.nowPlayingOpen);
+  const miniToggleRef = useRef<HTMLButtonElement>(null);
+  // A layout effect, so a dialog opening with the shell still takes focus last.
+  useLayoutEffect(() => {
+    if (takeMiniPlayerReturnFocus()) miniToggleRef.current?.focus();
+  }, []);
   const controller = useAppController();
   const router = useAppRouter();
   const playback = state.playback;
@@ -191,7 +234,7 @@ export function PlayerBar(): JSX.Element {
   };
 
   return (
-    <footer className="player-bar" aria-label="Now playing">
+    <footer className="player-bar" aria-label="Now Playing">
       <div
         className="player-track"
         data-context-kind={current ? "track" : undefined}
@@ -229,7 +272,13 @@ export function PlayerBar(): JSX.Element {
                 type="button"
                 data-player-navigation="album"
                 data-player-navigation-id={navigation.album.id}
-                aria-label={`Go to album: ${navigation.album.name ?? current.title}`}
+                // The name starts with the visible song title.
+                aria-label={
+                  navigation.album.name &&
+                  navigation.album.name !== current.title
+                    ? `${current.title}, go to album: ${navigation.album.name}`
+                    : `Go to album: ${current.title}`
+                }
                 onClick={() => navigateTo("album", navigation.album!)}
               >
                 {current.title}
@@ -242,7 +291,7 @@ export function PlayerBar(): JSX.Element {
             {liveText !== undefined ? (
               <span
                 className="live-metadata-text"
-                aria-live="polite"
+                aria-live={covered ? "off" : "polite"}
                 title={liveText}
               >
                 {liveText}
@@ -272,12 +321,15 @@ export function PlayerBar(): JSX.Element {
               <span>Choose something to listen to</span>
             )}
           </div>
+          {playback.error ? (
+            <PlayerError error={playback.error} announce={!covered} />
+          ) : null}
         </div>
         {favoriteKey && favoriteTarget ? (
           <IconButton
             icon={Star}
-            label={favorite ? "Undo Favorite" : "Favorite"}
-            pressed={favorite}
+            label={favorite ? "Undo favorite" : "Favorite"}
+            className={favorite ? "is-active" : ""}
             disabled={!canControl}
             onClick={() =>
               run(() => controller.rate(favoriteTarget, favorite ? 0 : 1))
@@ -329,7 +381,6 @@ export function PlayerBar(): JSX.Element {
             icon={playback.repeatMode === "one" ? Repeat1 : Repeat}
             label={`Repeat ${playback.repeatMode ?? "off"}`}
             disabled={playback.queue[playback.queueIndex]?.autoplay === true}
-            pressed={playback.repeatMode !== "off"}
             className={playback.repeatMode !== "off" ? "is-active" : ""}
             onClick={() =>
               void Promise.resolve(controller.cycleRepeatMode()).catch(
@@ -339,28 +390,9 @@ export function PlayerBar(): JSX.Element {
           />
         ) : null}
         <SleepTimerButton />
-        {playback.error ? (
-          <span
-            className="player-error"
-            role="status"
-            title={playback.error.message}
-          >
-            <CircleAlert aria-hidden="true" size={15} strokeWidth={1.9} />
-            {playback.error.code === "SUBSCRIPTION_REQUIRED" ? (
-              <button
-                className="player-error-action"
-                type="button"
-                onClick={reopenPreviewNotice}
-              >
-                {playerErrorLabel(playback.error.code)}
-              </button>
-            ) : (
-              <span>{playerErrorLabel(playback.error.code)}</span>
-            )}
-          </span>
-        ) : null}
         <VolumeControl />
         <button
+          ref={miniToggleRef}
           className="icon-button"
           type="button"
           data-mini-player-toggle

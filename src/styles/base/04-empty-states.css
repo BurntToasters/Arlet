@@ -24,7 +24,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border));
   border-radius: 18px;
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .empty-state.compact .empty-icon {
@@ -33,12 +33,14 @@
   margin-bottom: 10px;
   border-radius: 14px;
 }
+.empty-state h1,
 .empty-state h2 {
   margin: 0 0 6px;
   font-size: 17px;
   letter-spacing: -0.02em;
 }
 /* RouteView focuses this heading after navigation; it is not a control. */
+.empty-state h1:focus,
 .empty-state h2:focus {
   outline: none;
 }

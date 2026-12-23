@@ -22,14 +22,14 @@
 .library-source-badge,
 .library-updated {
   color: var(--text-faint);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .library-source-badge {
   padding: 4px 7px;
   border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
   border-radius: var(--radius-pill);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .library-list-panel {
@@ -186,7 +186,7 @@
 .library-row-number {
   color: var(--text-faint);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   text-align: center;
 }
 
@@ -211,7 +211,7 @@
 .library-row-copy span,
 .library-row-duration {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .library-row-duration {
@@ -265,7 +265,7 @@
   align-items: center;
   justify-content: center;
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .library-card-copy {
@@ -288,7 +288,7 @@
 
 .library-card-copy small {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .playlist-tree {
@@ -375,15 +375,22 @@
   font-size: 12px;
 }
 
+/* Off matches the fields beside it. */
 .library-toolbar-toggle {
   min-height: 34px;
+  border-color: var(--border);
+  background: var(--surface-raised);
+  font-weight: 400;
 }
 
-/* Pressed Favorites reads as active, as on the album and playlist headers. */
-.library-toolbar-toggle[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+/* On adds a thicker accent border and weight to the filled star, so it does
+   not rest on colour alone. */
+.library-toolbar-toggle[aria-pressed="true"],
+.library-toolbar-toggle[aria-pressed="true"]:hover:not(:disabled) {
+  border: 2px solid var(--accent-strong);
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
+  font-weight: 700;
 }
 
 .library-toolbar-status {
@@ -393,7 +400,7 @@
   gap: 4px 10px;
   margin-left: auto;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .library-result-count {
@@ -406,10 +413,29 @@
   margin: 16px auto 0;
 }
 
+/* Busy buttons keep focus, so they are marked rather than disabled. */
+.library-load-more[aria-disabled="true"],
+.library-heading-actions [aria-disabled="true"],
+.empty-action [aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
+.library-retry-note {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  margin: 0 0 16px;
+}
+
+.library-retry-note p {
+  margin: 0;
+}
+
 .library-stale-note {
   margin: 12px 0 0;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   text-align: center;
 }
 
@@ -479,7 +505,7 @@
   justify-content: center;
   border-radius: var(--radius-md);
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .library-detail-copy {
@@ -511,6 +537,33 @@
   margin-top: 16px;
 }
 
+/* The icon buttons wrap together, so Refresh is never alone on a row. */
+.library-detail-icon-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: inherit;
+}
+
+/* Tighter below a wide window, so a playlist's actions fit one row. */
+@media (max-width: 1100px) {
+  .library-detail-hero {
+    gap: 16px;
+  }
+
+  .library-detail-actions {
+    gap: 6px;
+  }
+
+  .library-detail-icon-actions {
+    gap: 4px;
+  }
+
+  .library-detail-actions .primary-button,
+  .library-detail-actions .secondary-button {
+    padding: 0 10px;
+  }
+}
+
 /* Refresh indicator in the action row. A zero basis means it never wraps the
    row onto a new line, so showing or hiding it cannot move the track list. */
 .library-detail-refresh-status {
@@ -519,7 +572,7 @@
   max-width: 180px;
   overflow: hidden;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -528,7 +581,7 @@
 .library-detail-actions .secondary-button[aria-pressed="true"] {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 
 .library-detail-copy .library-detail-meta {

@@ -25,6 +25,7 @@ import {
   setInitializationState,
 } from "../state.ts";
 import {
+  reloadAfterDownload,
   safeErrorMessage,
   type ControllerContext,
 } from "./controller-support.ts";
@@ -91,7 +92,7 @@ function reloadWhenOnline(
     }
     lastReload = at;
     log("Connection restored. Reloading to retry Apple Music.");
-    window.location.reload();
+    reloadAfterDownload();
   };
   window.addEventListener("online", onOnline);
   return () => window.removeEventListener("online", onOnline);
@@ -172,9 +173,9 @@ export function createMusicKitStartup(
     try {
       await createNativeTokenProvider().getToken();
       tokenReady = true;
-    } catch (error) {
-      // An update is required, so reloading cannot help and would loop.
-      if (isUpdateRequired(error)) return;
+    } catch {
+      // Including an update requirement: a reload cannot help until the
+      // policy is relaxed, which only a later tick can see.
     }
     if (generation !== recoveryGeneration) return;
     const scriptReady =
@@ -186,7 +187,7 @@ export function createMusicKitStartup(
     if (generation !== recoveryGeneration) return;
     if (scriptReady) {
       log("Apple Music is reachable again. Reloading to retry.");
-      window.location.reload();
+      reloadAfterDownload();
       return;
     }
     scheduleRecovery();
@@ -250,8 +251,10 @@ export function createMusicKitStartup(
           undefined,
           () => playback.syncPlaybackModes(instance),
           {
+            // While a queue is parked the provider's is empty or stale. Every
+            // resume clears the parked queue before it touches the provider.
             ignoreProviderPlayback: () =>
-              getState().playback.pendingRestore?.released === true,
+              getState().playback.pendingRestore !== undefined,
             onAuthorizationChange: () =>
               accounts.onMusicKitAuthorizationChange(instance),
             onMusicVolumeChange: (volume) => {
@@ -267,6 +270,9 @@ export function createMusicKitStartup(
       syncMusicKitQueue(instance);
       preferences.applyAutoplaySetting(instance);
       preferences.applyAudioQuality(instance);
+      // Before anything reads account data: a fence left by a sign-in window
+      // is decided by whether MusicKit now holds a token.
+      await accounts.settlePendingSignIn(instance);
       restoreAuthProbe = installAuthPopupProbe(log);
       stopRecovery();
       writeRecoveryAttempt(0);
@@ -308,15 +314,14 @@ export function createMusicKitStartup(
         setDeveloperTokenExpiry(now());
       }
       // Under the update gate a reload cannot help, so the connection listener
-      // is installed only for other failures.
+      // is installed only for other failures. The scheduled retry still runs:
+      // it reloads only after the policy lets a token out again.
       stopOnlineReload?.();
       stopOnlineReload = undefined;
-      if (isUpdateRequired(error)) {
-        stopRecovery();
-      } else {
+      if (!isUpdateRequired(error)) {
         stopOnlineReload = reloadWhenOnline(now, log);
-        scheduleRecovery();
       }
+      scheduleRecovery();
       if (await library.enterOfflineMode()) {
         log("Showing the cached library offline.");
       }

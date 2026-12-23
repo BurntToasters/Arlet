@@ -99,6 +99,16 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** A save outlives its dialog, so a failure after closing is still told. */
+function reportLateFailure(action: string, reason: unknown): void {
+  // A partial save already says how many songs arrived.
+  reportActionError(
+    reason instanceof PlaylistPartialSaveError
+      ? reason
+      : `${action} ${errorMessage(reason)}`,
+  );
+}
+
 function isFolderEntity(item: LibraryEntity): boolean {
   if (item.isFolder === true) return true;
   return [item.type, item.kind, item.resourceType].some(
@@ -315,15 +325,24 @@ export function PlaylistDialogs(): JSX.Element | null {
       return;
     }
     const generation = dialogGeneration.current;
+    const count = dialog.tracks.length;
     setBusy(true);
     setError(undefined);
     void controller
       .addTracksToPlaylist(playlist.id, dialog.tracks)
       .then(() => {
-        if (isOpenDialog(generation)) closeDialog();
+        if (isOpenDialog(generation)) {
+          closeDialog();
+          return;
+        }
+        const songs = count === 1 ? "song" : "songs";
+        reportNotice(`Added ${count} ${songs} to “${playlist.name}”.`);
       })
       .catch((reason: unknown) => {
-        if (!isOpenDialog(generation)) return;
+        if (!isOpenDialog(generation)) {
+          reportLateFailure(`Could not add to “${playlist.name}”.`, reason);
+          return;
+        }
         // Some batches were saved; leaving the form open would let a retry
         // add them again. Close it and report how much was saved.
         if (reason instanceof PlaylistPartialSaveError) {
@@ -351,9 +370,13 @@ export function PlaylistDialogs(): JSX.Element | null {
         .createPlaylistFolder(trimmed, selectedFolderId)
         .then(() => {
           if (isOpenDialog(generation)) closeDialog();
+          else reportNotice(`Created “${trimmed}”.`);
         })
         .catch((reason: unknown) => {
-          if (!isOpenDialog(generation)) return;
+          if (!isOpenDialog(generation)) {
+            reportLateFailure(`Could not create “${trimmed}”.`, reason);
+            return;
+          }
           setBusy(false);
           setError(errorMessage(reason));
         });
@@ -374,14 +397,20 @@ export function PlaylistDialogs(): JSX.Element | null {
       selectedFolderId,
     )
       .then(() => {
-        if (!isOpenDialog(generation)) return;
-        closeDialog();
-        if (seedTracks.length > PLAYLIST_TRACK_CHUNK_SIZE) {
-          reportNotice(`Saved ${seedTracks.length} songs to “${trimmed}”.`);
+        const open = isOpenDialog(generation);
+        if (open) closeDialog();
+        const count = seedTracks.length;
+        if (count > PLAYLIST_TRACK_CHUNK_SIZE || (!open && count > 1)) {
+          reportNotice(`Saved ${count} songs to “${trimmed}”.`);
+        } else if (!open) {
+          reportNotice(`Created “${trimmed}”.`);
         }
       })
       .catch((reason: unknown) => {
-        if (!isOpenDialog(generation)) return;
+        if (!isOpenDialog(generation)) {
+          reportLateFailure(`Could not save “${trimmed}”.`, reason);
+          return;
+        }
         // The playlist already exists; leaving the form open would invite a
         // second one. Close it and report how much was saved.
         if (reason instanceof PlaylistPartialSaveError) {

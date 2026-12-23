@@ -1,4 +1,6 @@
 import type { Track } from "../domain/music.ts";
+import { foldText } from "../library/view-options.ts";
+import { isRateLimited, retryAfterMs } from "../musickit/catalog.ts";
 import { getState, type LibraryEntity } from "../state.ts";
 import {
   asLibraryEntities,
@@ -32,6 +34,32 @@ export interface PlaylistEditingDependencies {
  */
 export const PLAYLIST_TRACK_CHUNK_SIZE = 100;
 
+/** Waits between tries of a rate-limited write when Apple names none. */
+const RATE_LIMIT_WAITS_MS = [2_000, 5_000, 10_000];
+
+/**
+ * Sends a write again only after a 429: Apple rejected it, so nothing can be
+ * duplicated. Any other failure may have been applied and is not retried.
+ */
+async function sendWhenAllowed<T>(
+  send: () => Promise<T>,
+  stillWanted: () => boolean,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await send();
+    } catch (error) {
+      const wait = RATE_LIMIT_WAITS_MS[attempt];
+      if (wait === undefined || !isRateLimited(error)) throw error;
+      await new Promise((resolve) =>
+        setTimeout(resolve, retryAfterMs(error) ?? wait),
+      );
+      // The account may have changed during the wait.
+      if (!stillWanted()) throw error;
+    }
+  }
+}
+
 /** A save that created its playlist but stopped partway through its tracks. */
 export class PlaylistPartialSaveError extends Error {
   readonly savedCount: number;
@@ -41,7 +69,7 @@ export class PlaylistPartialSaveError extends Error {
   constructor(savedCount: number, totalCount: number, playlistId?: string) {
     const missing = totalCount - savedCount;
     super(
-      `Saved ${savedCount} of ${totalCount} songs. ${missing} could not be added.`,
+      `Saved ${savedCount} of ${totalCount} ${totalCount === 1 ? "song" : "songs"}. ${missing} could not be added.`,
     );
     this.name = "PlaylistPartialSaveError";
     this.savedCount = savedCount;
@@ -83,6 +111,37 @@ export function createPlaylistEditing(
   const isCurrentAccount = (generation: number): boolean =>
     accountGeneration() === generation;
 
+  /** Saves still running, so an update install does not cut one off. */
+  const writes = new Set<Promise<unknown>>();
+  const tracked = <A extends unknown[], R>(
+    write: (...args: A) => Promise<R>,
+  ): ((...args: A) => Promise<R>) => {
+    return (...args: A): Promise<R> => {
+      const running = write(...args);
+      writes.add(running);
+      const done = (): void => {
+        writes.delete(running);
+      };
+      void running.then(done, done);
+      return running;
+    };
+  };
+
+  /** Appends one batch, waiting out a rate limit. */
+  const addBatch = (
+    playlistId: string,
+    chunk: ReturnType<typeof trackRefs>,
+    generation: number,
+  ): Promise<unknown> =>
+    sendWhenAllowed(
+      async () =>
+        libraryMethod(requireLibrary(), "addTracksToPlaylist")(
+          playlistId,
+          chunk,
+        ),
+      () => isCurrentAccount(generation),
+    );
+
   /** Reloads the edited playlist after a write; a failed reload only logs. */
   const refreshEditedPlaylist = async (playlistId: string): Promise<void> => {
     try {
@@ -94,17 +153,37 @@ export function createPlaylistEditing(
     }
   };
 
-  return {
-    async searchPlaylists(query: string): Promise<LibraryEntity[]> {
-      const trimmed = query.trim();
-      if (!trimmed) return [];
-      const raw = await libraryMethod(
-        requireLibrary(),
-        "searchPlaylists",
-      )(trimmed);
-      return asLibraryEntities(raw);
-    },
+  /**
+   * Apple's search misses some of the user's own playlists, so loaded matches
+   * are added to its answer. Read-only playlists are left out.
+   */
+  const searchPlaylists = async (query: string): Promise<LibraryEntity[]> => {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const raw = await libraryMethod(
+      requireLibrary(),
+      "searchPlaylists",
+    )(trimmed);
+    const field = (item: LibraryEntity, key: "name" | "canEdit"): unknown =>
+      item[key] ?? asRecord(item.attributes)?.[key];
+    const needle = foldText(trimmed);
+    const loaded = getState().library.collections.playlists.items;
+    const local = loaded.filter((item) =>
+      foldText(String(field(item, "name") ?? "")).includes(needle),
+    );
+    const seen = new Set(
+      loaded
+        .filter((item) => field(item, "canEdit") === false)
+        .map((item) => item.id),
+    );
+    return [...local, ...asLibraryEntities(raw)].filter((item) => {
+      if (seen.has(item.id) || field(item, "canEdit") === false) return false;
+      seen.add(item.id);
+      return true;
+    });
+  };
 
+  const operations = {
     async createPlaylist(
       requestOrName: CreatePlaylistRequest | string,
       legacyDescription?: string,
@@ -129,18 +208,22 @@ export function createPlaylistEditing(
       // first batch in the create and append the rest sequentially, so a
       // failed batch never leaves a half-written request in flight.
       const firstChunk = refs.slice(0, PLAYLIST_TRACK_CHUNK_SIZE);
-      const raw = await libraryMethod(
-        requireLibrary(),
-        "createPlaylist",
-      )({
-        name: trimmed,
-        description:
-          request.description && request.description.trim().length > 0
-            ? request.description.trim()
-            : undefined,
-        parentFolderId: request.parentFolderId,
-        ...(firstChunk.length > 0 ? { tracks: firstChunk } : {}),
-      });
+      const raw = await sendWhenAllowed(
+        async () =>
+          libraryMethod(
+            requireLibrary(),
+            "createPlaylist",
+          )({
+            name: trimmed,
+            description:
+              request.description && request.description.trim().length > 0
+                ? request.description.trim()
+                : undefined,
+            parentFolderId: request.parentFolderId,
+            ...(firstChunk.length > 0 ? { tracks: firstChunk } : {}),
+          }),
+        () => isCurrentAccount(generation),
+      );
       const items = asLibraryEntities(raw);
       const playlist = items[0];
       if (!playlist || refs.length <= PLAYLIST_TRACK_CHUNK_SIZE) {
@@ -166,10 +249,7 @@ export function createPlaylistEditing(
             );
           }
           const chunk = refs.slice(start, start + PLAYLIST_TRACK_CHUNK_SIZE);
-          await libraryMethod(requireLibrary(), "addTracksToPlaylist")(
-            playlist.id,
-            chunk,
-          );
+          await addBatch(playlist.id, chunk, generation);
           saved += chunk.length;
         }
       } catch (error) {
@@ -202,10 +282,14 @@ export function createPlaylistEditing(
       const generation = accountGeneration();
       const trimmed = name.trim();
       if (!trimmed) throw new Error("Folder name is required.");
-      const raw = await libraryMethod(
-        requireLibrary(),
-        "createPlaylistFolder",
-      )({ name: trimmed, parentFolderId });
+      const raw = await sendWhenAllowed(
+        async () =>
+          libraryMethod(
+            requireLibrary(),
+            "createPlaylistFolder",
+          )({ name: trimmed, parentFolderId }),
+        () => isCurrentAccount(generation),
+      );
       const items = asLibraryEntities(raw);
       if (isCurrentAccount(generation)) {
         await library.refreshPlaylistsAfterMutation(
@@ -222,7 +306,7 @@ export function createPlaylistEditing(
       const generation = accountGeneration();
       const ids = trackIds(tracks);
       if (!playlistId.trim()) throw new Error("Playlist id is required.");
-      if (ids.length === 0) throw new Error("At least one track is required.");
+      if (ids.length === 0) throw new Error("At least one song is required.");
       const detail = getState().library.details.playlist[playlistId];
       const listed = getState().library.collections.playlists.items.find(
         (item) => item.id === playlistId,
@@ -233,7 +317,9 @@ export function createPlaylistEditing(
       }
       for (const track of tracks) {
         if (typeof track !== "string" && track.addable === false) {
-          throw new Error(`Track cannot be added to playlist: ${track.title}`);
+          throw new Error(
+            `This song cannot be added to the playlist: ${track.title}`,
+          );
         }
       }
       const refs = trackRefs(tracks);
@@ -255,10 +341,7 @@ export function createPlaylistEditing(
             );
           }
           const chunk = refs.slice(start, start + PLAYLIST_TRACK_CHUNK_SIZE);
-          await libraryMethod(requireLibrary(), "addTracksToPlaylist")(
-            playlistId,
-            chunk,
-          );
+          await addBatch(playlistId, chunk, generation);
           saved += chunk.length;
         }
       } catch (error) {
@@ -273,6 +356,29 @@ export function createPlaylistEditing(
       }
       if (isCurrentAccount(generation)) {
         await refreshEditedPlaylist(playlistId);
+      }
+    },
+  };
+
+  return {
+    searchPlaylists,
+    createPlaylist: tracked(operations.createPlaylist),
+    createPlaylistFolder: tracked(operations.createPlaylistFolder),
+    addTracksToPlaylist: tracked(operations.addTracksToPlaylist),
+    /** False when a save is still running after `timeoutMs`. */
+    async waitForWrites(timeoutMs: number): Promise<boolean> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      });
+      const finished = async (): Promise<true> => {
+        while (writes.size > 0) await Promise.allSettled([...writes]);
+        return true;
+      };
+      try {
+        return await Promise.race([finished(), timedOut]);
+      } finally {
+        clearTimeout(timer);
       }
     },
   };

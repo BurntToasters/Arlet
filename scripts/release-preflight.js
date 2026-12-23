@@ -3,7 +3,7 @@
 // original. Verifies branch/version hygiene plus Arlet-specific safety gates:
 // no .p8 keys, a live signed MusicKit token, updater pubkey present.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,7 +11,13 @@ import {
   isIgnorableReleaseDirtyPath,
   porcelainPaths,
 } from "./release-session.js";
-import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
+import {
+  assertStableReleaseOverridesAllowed,
+  isStableReleaseVersion,
+  WINDOWS_SIGNING_ENV,
+} from "./release-policy.cjs";
+import { assertGitHubCliAuthenticated } from "./github-cli.cjs";
+import { safeChildEnv } from "./safe-child-env.cjs";
 import { validateChangelogForVersion } from "./changelog.cjs";
 import { verifyUpdaterSignaturePayload } from "./updater-signature-verifier.js";
 
@@ -70,6 +76,7 @@ function checkVersionSync() {
         cwd: root,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
+        env: safeChildEnv(),
       },
     );
   } catch (error) {
@@ -102,6 +109,91 @@ function checkUpdaterPubkey() {
   if (typeof pubkey !== "string" || !pubkey.trim()) {
     throw new Error(
       "Updater pubkey is missing in src-tauri/tauri.conf.json (plugins.updater.pubkey).",
+    );
+  }
+}
+
+/**
+ * Everything the steps after the builds need, so a missing value is found now and not an
+ * hour later. Returns one line per problem; never returns a value.
+ */
+export function missingReleaseSettings({
+  env = process.env,
+  version,
+  assertGitHubAuth = assertGitHubCliAuthenticated,
+}) {
+  const isSet = (name) => Boolean(String(env[name] ?? "").trim());
+  const required = ["TAURI_SIGNING_PRIVATE_KEY"];
+  if (String(env.SKIP_WIN_CODESIGN ?? "").trim() !== "1") {
+    required.push(...WINDOWS_SIGNING_ENV);
+  }
+  if (isStableReleaseVersion(version)) required.push("AFTER_PACK_LOC");
+  const missing = required.filter((name) => !isSet(name));
+  if (!isSet("GPG_KEY_ID") && !isSet("GPG_RELEASE_FINGERPRINT")) {
+    missing.unshift("GPG_KEY_ID or GPG_RELEASE_FINGERPRINT");
+  }
+  try {
+    assertGitHubAuth();
+  } catch {
+    missing.push("a working `gh auth status` (run gh auth login)");
+  }
+  return missing;
+}
+
+function checkReleaseSettings(version) {
+  const missing = missingReleaseSettings({ version });
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing release settings:\n  ${missing.join("\n  ")}\nSet them in .env (see .env.example) and run through dotenv, as npm run prerelease:prepare does.`,
+    );
+  }
+}
+
+// File names only, NUL-separated, so no matched key can reach the log. `git grep` exits 1
+// for "no match", which is the only non-zero status that is not a failure.
+/**
+ * @param {string} directory
+ * @param {string[]} args
+ * @param {number} [noMatchStatus]
+ */
+function gitFileList(directory, args, noMatchStatus) {
+  const result = spawnSync("git", args, {
+    cwd: directory,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 64 * 1024 * 1024,
+    env: safeChildEnv(),
+  });
+  if (noMatchStatus !== undefined && result.status === noMatchStatus) return [];
+  if (result.status !== 0) {
+    throw new Error(
+      `Could not scan tracked files: git ${args[0]} exited with ${result.status}.`,
+    );
+  }
+  return result.stdout.split("\0").filter(Boolean);
+}
+
+/**
+ * Refuses private keys and `.env*` files in tracked content. The tree is clean at
+ * release time, so a staged-diff scan would see nothing already committed.
+ */
+export function assertNoTrackedSecrets(directory = root) {
+  const envFiles = gitFileList(directory, ["ls-files", "-z"]).filter((file) => {
+    const name = path.posix.basename(file).toLowerCase();
+    return /^\.env(?:\.|$)/.test(name) && name !== ".env.example";
+  });
+  const keyFiles = gitFileList(
+    directory,
+    ["grep", "-l", "-z", "-E", "-e", "-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----"],
+    1,
+  );
+  const problems = [
+    ...envFiles.map((file) => `tracked environment file: ${file}`),
+    ...keyFiles.map((file) => `private key header in: ${file}`),
+  ];
+  if (problems.length > 0) {
+    throw new Error(
+      `Tracked files must not hold credentials:\n  ${problems.join("\n  ")}`,
     );
   }
 }
@@ -145,28 +237,12 @@ function checkCredentialLeaks() {
   if (!envExample.includes("MUSICKIT_DEVELOPER_TOKEN=")) {
     throw new Error(".env.example must document MUSICKIT_DEVELOPER_TOKEN.");
   }
-  const staged = git(["status", "--porcelain=v1", "--untracked-files=all"]);
-  const paths = porcelainPaths(staged);
-  if (paths.some((p) => p === ".env" || p.startsWith(".env."))) {
-    throw new Error(".env must never be staged in a release.");
-  }
   if (fs.existsSync(path.join(root, ".env.local"))) {
     console.warn(
       "release-preflight: warning: .env.local is ignored. House style is `.env`.",
     );
   }
-  // Private-key markers must not be staged. The staged content is scanned;
-  // file names alone can never contain the marker.
-  const diff = (() => {
-    try {
-      return git(["diff", "--cached", "-U0", "--no-color", "--text"]);
-    } catch {
-      return "";
-    }
-  })();
-  if (diff && /^\+.*-----BEGIN[A-Z ]*PRIVATE KEY-----/m.test(diff)) {
-    throw new Error("Staged diff appears to contain a private key.");
-  }
+  assertNoTrackedSecrets();
 }
 
 function checkWindowsTargets() {
@@ -184,7 +260,10 @@ function checkWindowsTargets() {
 function checkArm64Clang() {
   if (process.platform !== "win32") return;
   try {
-    execFileSync("clang", ["--version"], { stdio: "ignore" });
+    execFileSync("clang", ["--version"], {
+      stdio: "ignore",
+      env: safeChildEnv(),
+    });
   } catch {
     throw new Error(
       "clang is not on PATH; the ARM64 build needs it. Run `npm run wc` and release from inside that shell (VS needs the C++ Clang tools component).",
@@ -298,6 +377,13 @@ export function parseHostedTokenFile(bytes) {
       `The hosted MusicKit token file has unsupported version ${String(file.version)}; expected 1.`,
     );
   }
+  // The app verifies the token exactly as stored, so trimming here would pass a file it
+  // rejects.
+  if (typeof file.token === "string" && file.token !== file.token.trim()) {
+    throw new Error(
+      "The hosted MusicKit token file has whitespace around its token; the app would reject it.",
+    );
+  }
   if (
     typeof file.token !== "string" ||
     !file.token.trim() ||
@@ -310,7 +396,7 @@ export function parseHostedTokenFile(bytes) {
   }
   return {
     version: file.version,
-    token: file.token.trim(),
+    token: file.token,
     signature: file.signature.trim(),
   };
 }
@@ -418,6 +504,7 @@ async function runPreflight() {
   const version = String(packageJson.version ?? "");
   checkChangelog(version);
   assertStableReleaseOverridesAllowed(process.env, version);
+  checkReleaseSettings(version);
   const expectedBranch = expectedReleaseBranch(version);
   const branch = git(["branch", "--show-current"]);
   if (branch !== expectedBranch) {
@@ -458,7 +545,12 @@ async function runPreflight() {
   checkCredentialLeaks();
   await checkLiveMusicKitToken({
     verifySignature: ({ payload, signature }) =>
-      verifyUpdaterSignaturePayload({ root, payload, signature }),
+      verifyUpdaterSignaturePayload({
+        root,
+        payload,
+        signature,
+        env: safeChildEnv(),
+      }),
   });
   console.log(
     `release-preflight: ok (${version}, ${expectedBranch}@${head.slice(0, 12)})`,

@@ -7,8 +7,8 @@
  * the fixture's recorded modes, so a drifted enum shows up as a failed check.
  * The groups drive the real Repeat, Shuffle, Next, Previous, and Playing Next
  * controls, plus the Selection and stations group (Playing Next selection,
- * station mode buttons, and Play Next during a station) and the Autoplay
- * group (autoplay songs in Playing Next, Play Later order, Clear, Repeat, the
+ * station mode buttons, and Play next during a station) and the Autoplay
+ * group (autoplay songs in Playing Next, Play later order, Clear, Repeat, the
  * autoplay toggle, the saved paths, the playlist refill, and a refused
  * station). The run ends with repeat off, shuffle off, a fixture reset, and no
  * menu open. */
@@ -16,15 +16,15 @@
 import { readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import { openQueueDrawer, fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const PLAYLIST_ID = "playlist-1";
 const PLAYLIST_FIRST_TITLE = "Track A";
 const PLAYLIST_SIZE = 6;
 const REPEAT_SELECTOR = '.player-bar button[aria-label^="Repeat "]';
-const NEXT_SELECTOR = 'button[aria-label="Next track"]';
-const PREVIOUS_SELECTOR = 'button[aria-label="Previous track"]';
+const NEXT_SELECTOR = 'button[aria-label="Next song"]';
+const PREVIOUS_SELECTOR = 'button[aria-label="Previous song"]';
 const PLAYING_NEXT_SELECTOR = 'button[aria-label="Toggle Playing Next"]';
 const TITLE = `(document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null)`;
 const PLAY_LABEL = `(document.querySelector(".play-button")?.getAttribute("aria-label") ?? null)`;
@@ -42,6 +42,8 @@ const ALBUM_ID = "album-1";
 const ALBUM_TITLE = "Fixture Album";
 const ALBUM_QUEUE = ["album-a", "album-b", "album-c", "album-d"];
 const ALBUM_START = 1;
+const KEPT_POSITION = 37;
+const POSITION = `(document.querySelector('.player-bar input[aria-label="Playback position"]')?.value ?? null)`;
 // Must match the 1-min stream handoff delay in src/app/stream-release.ts.
 const RELEASE_DELAY_MS = 60_000;
 const RELEASE_FAST_MS = 400;
@@ -63,7 +65,8 @@ const SHUFFLE_CHECKS = {
     "a Play with shuffle on starts the chosen song even though MusicKit reshuffles the queue",
   parkedResume:
     "a parked queue resumed with shuffle on keeps its saved order and still shows shuffle on",
-  offKeeps: "turning shuffle off after a kept-order resume does not reshuffle",
+  offRestores:
+    "turning shuffle off after a kept-order resume returns to the album's order around the playing song",
   rebuildKeeps: "a queue rebuild with shuffle on keeps the edited order",
   selectionKeeps:
     "choosing a Playing Next song while the shuffled order is held plays that song and keeps the order",
@@ -75,15 +78,15 @@ const SELECTION_CHECKS = {
     "choosing a song in Playing Next never clears the player or the Windows media controls",
   modes: "during a station, shuffle and repeat are hidden",
   playNext:
-    "Play Next during a station explains it is unavailable instead of showing MusicKit's error",
+    "Play next during a station explains it is unavailable instead of showing MusicKit's error",
 };
 const STATION_TOAST =
-  "Play Next and Play Later aren't available while a station is playing.";
+  "Play next and Play later aren't available while a station is playing.";
 // Radio's Pop genre station (ra.genre-pop-1). radio-artist only starts
 // ra.song-one and ra.artist-two, so its song-to-station cache is untouched.
 const RADIO_GENRE_CHIP = "Pop";
 const RADIO_STATION_CARD = "Pop Station One";
-// A plain playlist song whose track menu has Play Next, and no station lookup.
+// A plain playlist song whose track menu has Play next, and no station lookup.
 const PLAY_NEXT_CONTEXT_ID = "song-c";
 const PLAYER_SHUFFLE_SELECTOR =
   '.player-bar button[aria-label="Toggle shuffle"]';
@@ -268,7 +271,7 @@ async function checkRepeatOnePrevious(page, check, modesEnum) {
 async function checkRepeatAllWraps(page, check, modesEnum) {
   await cycleRepeatTo(page, "Repeat all");
   // Choose the last song from the Playing Next drawer, as a listener would.
-  await clickSelector(page, PLAYING_NEXT_SELECTOR);
+  await openQueueDrawer(page);
   const drawerReady = await waitFor(
     page,
     `document.querySelectorAll(".queue-drawer .queue-list li").length >= ${PLAYLIST_SIZE}`,
@@ -403,40 +406,13 @@ async function parkThroughHandoff(page) {
   return stopped;
 }
 
-/**
- * Opens Playing Next and waits until it is fully open with `rows` song rows.
- * A drawer still sliding out stays mounted for SLIDE_MS, so the toggle is
- * pressed only after it unmounts; pressing it then would close nothing.
- */
+/** Opens Playing Next and waits until it is open with `rows` song rows. */
 async function openDrawer(page, rows = PLAYLIST_SIZE) {
-  await page.evaluate(`
-    if (!document.querySelector(".queue-drawer")) {
-      document.querySelector(${q(PLAYING_NEXT_SELECTOR)})?.click();
-    }
-    return true;`);
-  return waitFor(
-    page,
-    `document.querySelectorAll(${q(DRAWER_ROWS)}).length === ${rows}`,
-  );
-}
-
-/**
- * Waits until Playing Next is fully open with `rows` song rows. A drawer still
- * sliding out (data-state closing) stays mounted for SLIDE_MS, so it is waited
- * out first: an open call would otherwise see it and press nothing.
- */
-async function openDrawerIdle(page, rows) {
-  const settled = await waitFor(
-    page,
-    `document.querySelector(".queue-drawer")?.getAttribute("data-state") !== "closing"`,
-  );
-  if (!settled) return false;
-  const ready = await openDrawer(page, rows);
   return (
-    ready &&
+    (await openQueueDrawer(page)) &&
     waitFor(
       page,
-      `document.querySelector(".queue-drawer")?.getAttribute("data-state") === "open"`,
+      `document.querySelectorAll(${q(DRAWER_ROWS)}).length === ${rows}`,
     )
   );
 }
@@ -459,7 +435,7 @@ const drawerState = (page) =>
 
 async function closeDrawer(page) {
   await page.evaluate(`
-    if (document.querySelector(".queue-drawer")) {
+    if (document.querySelector('.queue-drawer[data-state="open"]')) {
       document.querySelector(${q(PLAYING_NEXT_SELECTOR)})?.click();
     }
     return true;`);
@@ -582,30 +558,52 @@ async function checkParkedResume(page, check) {
   );
 }
 
-/** Turning shuffle off after the kept-order resume leaves the provider order alone. */
-async function checkShuffleOffKeepsOrder(page, check) {
+/**
+ * The album is still the collection after a kept-order resume, so turning
+ * shuffle off returns to its order around the playing song, at the same place.
+ */
+async function checkShuffleOffRestoresAlbum(page, check) {
+  await fixtureCall(page, "emitPlaybackTime", [KEPT_POSITION]);
+  const positioned = await waitFor(page, `${POSITION} === "${KEPT_POSITION}"`);
   const before = await snapshot(page);
   const beforeTitle = await readPage(page, TITLE);
   const at = await transitionCount(page);
   const turnedOff = await setShuffleTo(page, false);
+  // The provider queue is rebuilt after the button has changed.
+  const restored = await waitFor(
+    page,
+    `JSON.stringify(${FIXTURE}.snapshot().queue.items.map((item) => item.id)) === ${q(JSON.stringify(ALBUM_QUEUE))} && ${FIXTURE}.snapshot().transitions.slice(${at}).some((item) => item.type === "play") && ${PLAY_LABEL} === "Pause"`,
+  );
+  await sleep(300);
   const after = await snapshot(page);
   const afterTitle = await readPage(page, TITLE);
+  const position = await readPage(page, POSITION);
   const pressed = await shufflePressed(page);
+  const transitions = await transitionsSince(page, at);
+  const seeks = transitions
+    .filter((item) => item.type === "seekToTime")
+    .map((item) => item.seconds);
   check(
-    SHUFFLE_CHECKS.offKeeps,
-    turnedOff &&
-      sameList(idsOf(after), idsOf(before)) &&
-      after.queue.index === before.queue.index &&
+    SHUFFLE_CHECKS.offRestores,
+    positioned &&
+      turnedOff &&
+      restored &&
+      !sameList(idsOf(before), ALBUM_QUEUE) &&
+      sameList(idsOf(after), ALBUM_QUEUE) &&
       after.queue.activeId === before.queue.activeId &&
+      after.queue.index === ALBUM_QUEUE.indexOf(before.queue.activeId) &&
       afterTitle === beforeTitle &&
+      seeks.at(-1) === KEPT_POSITION &&
+      position === String(KEPT_POSITION) &&
       pressed === "false",
     {
       beforeIds: idsOf(before),
       afterIds: idsOf(after),
       beforeTitle,
       afterTitle,
+      position,
       modes: { before: before.modes, after: after.modes },
-      transitions: await transitionsSince(page, at),
+      transitions,
     },
   );
 }
@@ -880,10 +878,7 @@ async function checkSelectionKeepsPlayer(page, check) {
   const shuffleOff = await setShuffleTo(page, false);
   const started = await openPlaylistRow(page, 0);
   const providerBefore = await snapshot(page);
-  const drawerReady = await openDrawerIdle(
-    page,
-    providerBefore.queue.items.length,
-  );
+  const drawerReady = await openDrawer(page, providerBefore.queue.items.length);
   const drawerBefore = await drawerState(page);
   const at = await transitionCount(page);
   let samples = [];
@@ -994,7 +989,7 @@ async function checkStationHidesModes(page, check) {
   );
 }
 
-/** Play Next during a station explains the refusal and never reaches MusicKit. */
+/** Play next during a station explains the refusal and never reaches MusicKit. */
 async function checkStationPlayNext(page, check) {
   await fixtureCall(page, "selectContext", [PLAY_NEXT_CONTEXT_ID]);
   const menuReady = await waitFor(
@@ -1030,7 +1025,7 @@ async function checkStationPlayNext(page, check) {
 // Check names copied verbatim from docs/TESTING.md ("MusicKit parity", Autoplay).
 const AUTOPLAY_CHECKS = {
   shows: "autoplay songs show under an Autoplay heading after the queue",
-  playLater: "Play Later adds songs before the autoplay songs",
+  playLater: "Play later adds songs before the autoplay songs",
   clear: "Clear removes queued songs and keeps the autoplay songs",
   repeat: "Repeat on removes autoplay songs and Repeat off brings them back",
   toggle:
@@ -1045,7 +1040,7 @@ const AUTOPLAY_CHECKS = {
 };
 const AUTOPLAY_SECTION = ".queue-drawer section.queue-autoplay";
 const AUTOPLAY_TOGGLE_SELECTOR = 'button[aria-label="Autoplay"]';
-const CLEAR_UP_NEXT_SELECTOR = 'button[aria-label="Clear up next"]';
+const CLEAR_UP_NEXT_SELECTOR = 'button[aria-label="Clear Playing Next"]';
 const SETTINGS_SELECTOR = 'button[aria-label="Settings"]';
 const STATION_PATH = "/v1/me/stations/continuous";
 // The line controller.ts logs 10 s after a Play when Apple refuses the station.
@@ -1307,7 +1302,7 @@ async function checkAutoplayShows(page, check) {
   );
 }
 
-/** Upcoming user songs get Play Later; the new song must land before the autoplay songs. */
+/** Upcoming user songs get Play later; the new song must land before the autoplay songs. */
 async function checkPlayLaterOrder(page, check) {
   const started = await startAutoplayPlaylist(page);
   const drawer = await openDrawer(page);
@@ -1834,19 +1829,6 @@ const waitForUpcoming = (page, expected) =>
 const drawerTitlesMatch = (titles) =>
   `[...document.querySelectorAll(${q(DRAWER_ROWS)})].map((row) => row.querySelector(".queue-copy strong")?.textContent?.trim() ?? null).join("|") === ${q(titles.join("|"))}`;
 
-/** Opens the Playing Next drawer and waits until it lists `count` rows. */
-async function openDrawerRows(page, count) {
-  await page.evaluate(`
-    if (!document.querySelector(".queue-drawer")) {
-      document.querySelector(${q(PLAYING_NEXT_SELECTOR)})?.click();
-    }
-    return true;`);
-  return waitFor(
-    page,
-    `document.querySelectorAll(${q(DRAWER_ROWS)}).length === ${count}`,
-  );
-}
-
 /** The drawer's row titles in order, and the index of the row marked current. */
 function readDrawerRows(page) {
   return page.evaluate(`
@@ -1937,7 +1919,7 @@ async function checkShuffleOffAlbumOrder(page, check) {
   const after = await snapshot(page);
   const now = await nowPlaying(page);
   const pressed = await shufflePressed(page);
-  const drawerOpened = await openDrawerRows(page, after.queue.items.length);
+  const drawerOpened = await openDrawer(page, after.queue.items.length);
   const drawerMatches = await waitFor(page, drawerTitlesMatch(titlesOf(after)));
   const drawer = await readDrawerRows(page);
   await closeDrawer(page);
@@ -2590,8 +2572,8 @@ export async function runMusicKitParity({ page, check, logDir, artifactDir }) {
       await guarded(check, SHUFFLE_CHECKS.parkedResume, () =>
         checkParkedResume(page, check),
       );
-      await guarded(check, SHUFFLE_CHECKS.offKeeps, () =>
-        checkShuffleOffKeepsOrder(page, check),
+      await guarded(check, SHUFFLE_CHECKS.offRestores, () =>
+        checkShuffleOffRestoresAlbum(page, check),
       );
       await guarded(check, SHUFFLE_CHECKS.rebuildKeeps, () =>
         checkRebuildKeepsEditedOrder(page, check),

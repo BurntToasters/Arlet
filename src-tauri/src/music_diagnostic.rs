@@ -3,11 +3,8 @@ use url::Url;
 
 pub const WINDOW_LABEL: &str = "music-diagnostic";
 pub const DIAGNOSTIC_URL: &str = "https://music.apple.com/";
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub const AUTO_OPEN_ENV: &str = "ARLET_OPEN_MUSIC_DIAGNOSTIC";
 
-// Only debug builds auto-open the diagnostic window (see main.rs).
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub fn should_auto_open_music_diagnostic(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1"))
 }
@@ -51,6 +48,12 @@ pub fn open_music_diagnostic_window(app: &AppHandle) -> Result<String, String> {
         builder.data_directory(directory)
     } else {
         builder
+    };
+    // Webviews sharing a data folder must be created with the same switches.
+    #[cfg(feature = "e2e")]
+    let builder = match crate::app_paths::e2e_browser_args() {
+        Some(args) => builder.additional_browser_args(&args),
+        None => builder,
     };
     builder.build().map_err(|err| err.to_string())?;
     Ok("opened".to_string())

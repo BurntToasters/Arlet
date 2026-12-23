@@ -10,7 +10,8 @@
 }
 
 @media (forced-colors: active) {
-  :root {
+  /* Twice, to outrank the dark theme blocks in tokens.css. */
+  :root:root {
     --border: CanvasText;
     --border-strong: CanvasText;
     --accent: Highlight;
@@ -18,6 +19,8 @@
     --accent-fill: Highlight;
     --accent-fill-strong: Highlight;
     --accent-ink: HighlightText;
+    --accent-text: Highlight;
+    --focus-ring: Highlight;
   }
   .app-shell,
   .sidebar,
@@ -68,8 +71,21 @@
     color: HighlightText;
   }
   .sidebar-link.is-active,
-  .icon-button.is-active {
+  .icon-button.is-active,
+  .icon-button[aria-pressed="true"],
+  .volume-mute-button.is-active,
+  .volume-mute-button[aria-pressed="true"],
+  .browse-chip[aria-pressed="true"] {
     outline: 1px solid Highlight;
+  }
+  /* A border colour alone does not survive forced colors. */
+  .sidebar-search:has(input:focus),
+  .search-form:has(input:focus),
+  .playlist-dialog-search:focus-within,
+  .playlist-dialog-form input:focus,
+  .playlist-dialog-form select:focus,
+  .playlist-dialog-form textarea:focus {
+    outline: 2px solid Highlight;
   }
   .artwork {
     forced-color-adjust: none;
@@ -80,7 +96,7 @@
 @media (forced-colors: active) {
   .search-source-tabs button.is-active,
   .diagnostics-tabs button[aria-selected="true"] {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
   }
 }

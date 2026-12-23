@@ -4,6 +4,8 @@ import type { LucideIcon } from "lucide-preact";
 export interface IconButtonProps {
   icon: LucideIcon;
   label: string;
+  /** Tooltip; the label unless the caller needs other words. */
+  title?: string;
   onClick?: () => void;
   pressed?: boolean;
   disabled?: boolean;
@@ -15,6 +17,7 @@ export interface IconButtonProps {
 export function IconButton({
   icon: Icon,
   label,
+  title = label,
   onClick,
   pressed,
   disabled = false,
@@ -27,6 +30,7 @@ export function IconButton({
       className={`icon-button ${className}`.trim()}
       type={type}
       aria-label={label}
+      title={title}
       aria-pressed={pressed}
       disabled={disabled}
       onClick={onClick}

@@ -138,6 +138,38 @@ function syncBetaCallout(changelog, version) {
   );
 }
 
+/** Prettier pads a table to its widest cell, so a new version length needs the padding redone. */
+function padTable(text) {
+  const cellsOf = (line) =>
+    line
+      .trim()
+      .slice(1, -1)
+      .split("|")
+      .map((cell) => cell.trim());
+  const lines = text.split("\n");
+  const rows = lines.filter((line) => line.startsWith("|")).map(cellsOf);
+  // The second row is the delimiter; its dashes follow the others and never set a width.
+  const widths = rows[0]?.map((_, column) =>
+    Math.max(
+      3,
+      ...rows.filter((_row, i) => i !== 1).map((r) => r[column].length),
+    ),
+  );
+  let row = 0;
+  return lines
+    .map((line) => {
+      if (!line.startsWith("|")) return line;
+      const isDelimiter = row++ === 1;
+      const cells = cellsOf(line).map((cell, column) => {
+        if (!isDelimiter) return cell.padEnd(widths[column]);
+        const colons = cell.replace(/-/g, "").length;
+        return cell.replace(/-+/, "-".repeat(widths[column] - colons));
+      });
+      return `| ${cells.join(" | ")} |${line.endsWith("\r") ? "\r" : ""}`;
+    })
+    .join("\n");
+}
+
 /**
  * Like Zinnia: point the CHANGELOG download table at `version`, toggle the
  * beta callout, and add a placeholder section when it is missing. The release
@@ -154,7 +186,7 @@ export function syncChangelogForVersion(changelog, version) {
   }
   let updated =
     changelog.slice(0, start) +
-    pointAssetsAt(changelog.slice(start, end), version) +
+    padTable(pointAssetsAt(changelog.slice(start, end), version)) +
     changelog.slice(end);
   const heading = `## Changes in \`v${version}:\``;
   if (!updated.includes(heading)) {

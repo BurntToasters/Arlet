@@ -5,8 +5,9 @@
 //! OS version, remote sessions, or transparency settings), so every request
 //! has a deterministic fallback ending in an opaque, theme-aware surface.
 
+use crate::settings::ThemePreference;
 use serde::Serialize;
-use tauri::{Theme, WebviewWindow};
+use tauri::WebviewWindow;
 
 /// Material values are deliberately represented by their public lowercase
 /// strings so the command wire format remains stable for the renderer.
@@ -81,33 +82,17 @@ fn paint_opaque_background(window: &WebviewWindow, dark: bool) -> Result<(), Str
         .map_err(|error| format!("could not paint opaque background: {error}"))
 }
 
-/// Keep WebView2 and the native material on the same resolved theme. This is
-/// intentionally explicit even when switching to Acrylic: window-vibrancy
-/// 0.8 ignores Acrylic tint on modern Windows, and clearing Mica does not
-/// reset its immersive dark-mode attribute.
-fn set_resolved_theme(window: &WebviewWindow, dark: bool) -> Result<(), String> {
-    let webview_result = window
-        .set_theme(Some(if dark { Theme::Dark } else { Theme::Light }))
-        .map_err(|error| format!("could not apply resolved WebView2 theme: {error}"));
-
-    #[cfg(target_os = "windows")]
-    let native_result = set_resolved_dwm_theme(window, dark);
-    #[cfg(not(target_os = "windows"))]
-    let native_result: Result<(), String> = Ok(());
-
-    let failures = [webview_result.err(), native_result.err()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+/// Puts the native material on the resolved theme. This is intentionally
+/// explicit even when switching to Acrylic: window-vibrancy 0.8 ignores
+/// Acrylic tint on modern Windows, and clearing Mica does not reset its
+/// immersive dark-mode attribute.
+#[cfg(not(target_os = "windows"))]
+fn set_resolved_theme(_window: &WebviewWindow, _dark: bool) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn set_resolved_dwm_theme(window: &WebviewWindow, dark: bool) -> Result<(), String> {
+fn set_resolved_theme(window: &WebviewWindow, dark: bool) -> Result<(), String> {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 
     let hwnd = window
@@ -253,13 +238,20 @@ fn apply_candidate(
     }
 }
 
-/// Apply a requested material and return the material that actually won.
-/// Earlier failures are included in `fallback_reason` for the debug drawer.
+/// Apply a theme and a requested material and return the material that
+/// actually won. Earlier failures are included in `fallback_reason` for the
+/// debug drawer.
 pub fn apply_preference(
     window: &WebviewWindow,
     requested: WindowEffectPreference,
-    dark: bool,
+    theme: ThemePreference,
 ) -> Result<WindowEffectResult, String> {
+    // Only an explicit choice pins a theme. "System" hands the window and the
+    // webview back to Windows, so the dark flag is read from them afterwards.
+    window
+        .set_theme(theme.window_theme())
+        .map_err(|error| format!("could not apply the theme: {error}"))?;
+    let dark = theme.resolve_dark(window);
     let mut failures = Vec::new();
 
     for candidate in fallback_chain(requested) {
@@ -273,7 +265,7 @@ pub fn apply_preference(
             }
             Err(error) => {
                 let failure = format!("{} failed: {error}", candidate.as_str());
-                eprintln!("Window effect fallback: {failure}");
+                crate::logging::write_native_log(&format!("Window effect fallback: {failure}"));
                 failures.push(failure);
             }
         }
@@ -291,10 +283,11 @@ pub fn apply_preference(
 pub fn set_window_fx(
     window: WebviewWindow,
     preference: String,
-    dark: bool,
+    theme: String,
 ) -> Result<WindowEffectResult, String> {
     let requested = WindowEffectPreference::parse_command(&preference)?;
-    apply_preference(&window, requested, dark)
+    let theme = ThemePreference::parse_command(&theme)?;
+    apply_preference(&window, requested, theme)
 }
 
 pub fn supports_native_fx() -> bool {

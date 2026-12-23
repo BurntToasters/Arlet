@@ -32,8 +32,6 @@ function Find-VsDevShell {
 
 $launcher = Find-VsDevShell
 Write-Host "Launching VS developer environment: $launcher ($Arch)"
-if ($Arch -eq 'arm64') {
-  & $launcher -SkipAutomaticLocation -Arch arm64 -HostArch amd64
-} else {
-  & $launcher -SkipAutomaticLocation
-}
+# Visual Studio calls x64 "amd64" and defaults to x86 when -Arch is omitted.
+$targetArch = if ($Arch -eq 'x64') { 'amd64' } else { $Arch }
+& $launcher -SkipAutomaticLocation -Arch $targetArch -HostArch amd64

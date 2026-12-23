@@ -13,7 +13,12 @@ import { IconButton } from "./IconButton.tsx";
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
   const total = Math.floor(seconds);
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const rest = String(total % 60).padStart(2, "0");
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}`
+    : `${minutes}:${rest}`;
 }
 
 export interface TransportControlsProps {
@@ -37,7 +42,7 @@ export function TransportControls({
     <div className="transport-controls">
       <IconButton
         icon={SkipBack}
-        label="Previous track"
+        label="Previous song"
         disabled={!canControl}
         onClick={onPrevious}
       />
@@ -74,7 +79,7 @@ export function TransportControls({
       </button>
       <IconButton
         icon={SkipForward}
-        label="Next track"
+        label="Next song"
         disabled={!canControl}
         onClick={onNext}
       />

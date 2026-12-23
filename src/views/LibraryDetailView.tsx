@@ -7,7 +7,13 @@ import {
   RefreshCw,
   Shuffle,
 } from "lucide-preact";
-import { useEffect, useMemo } from "preact/hooks";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "preact/hooks";
 import type { JSX } from "preact";
 import {
   useAppController,
@@ -19,6 +25,7 @@ import {
   canEditOf,
   editInAppleMusicAttribute,
 } from "../components/context-target.ts";
+import { OfflineState, useOffline } from "./CatalogPage.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { readCollection, readDetail, toTrack } from "./LibraryView.tsx";
 import type { AlbumShelves, Track } from "../domain/music.ts";
@@ -49,7 +56,10 @@ import {
   type DetailKind,
   type DetailSource,
 } from "./library-detail-helpers.ts";
-import { DetailHeroActions } from "./library-detail-hero-actions.tsx";
+import {
+  DetailHeroActions,
+  DetailMoreActions,
+} from "./library-detail-hero-actions.tsx";
 import { DetailMore } from "./library-detail-more.tsx";
 import {
   DetailSummary,
@@ -117,8 +127,40 @@ export function LibraryDetailView({
     state.auth.status === "authorized" &&
     state.initialization.status === "ready";
   const offline = state.library.offline;
-  const loading =
-    detail.status === "loading" && !resource && resources.length === 0;
+  // "idle" is a load that has not started yet, not an empty item.
+  const busy = detail.status === "loading" || detail.status === "refreshing";
+  const arriving = busy || detail.status === "idle";
+  const known = Boolean(resource) || resources.length > 0;
+  const outOfReach = useOffline();
+  // Another item can reuse this component, so what follows is kept per item.
+  const itemKey = `${kind}:${source ?? ""}:${id}`;
+  // The error stays on screen while its retry runs, so its button keeps focus.
+  const [retried, setRetried] = useState<{ item: string; error?: string }>();
+  const shownError =
+    detail.error ??
+    (busy && retried?.item === itemKey ? retried.error : undefined);
+  useEffect(() => {
+    if (detail.status === "success") setRetried(undefined);
+  }, [detail.status]);
+  const retrying = useRef<string | undefined>(undefined);
+  const waited = useRef<string | undefined>(undefined);
+  // The heading takes the focus that a loading notice or a retry button left
+  // behind.
+  useLayoutEffect(() => {
+    const retryingThis = retrying.current === itemKey;
+    if (
+      retryingThis ? busy || shownError : waited.current !== itemKey || !known
+    ) {
+      return;
+    }
+    retrying.current = undefined;
+    waited.current = undefined;
+    const active = document.activeElement;
+    if (active !== document.body && active?.tagName !== "MAIN") return;
+    document
+      .querySelector<HTMLElement>(".content-scroll h1")
+      ?.focus({ preventScroll: true });
+  });
 
   useEffect(() => {
     if (!authorized && !offline) return;
@@ -242,8 +284,10 @@ export function LibraryDetailView({
     kind !== "artist" && pending?.kind === kind && pending.id === id;
 
   if (!authorized && !offline) {
+    if (outOfReach) return <OfflineState />;
     return (
       <EmptyState
+        headingLevel={1}
         icon={copy.icon}
         title="Sign in to open this library item"
         description="Connect your Apple Music account to view its details and play it."
@@ -271,46 +315,70 @@ export function LibraryDetailView({
     </div>
   );
 
-  if (loading) {
-    if (kind === "artist") return <ArtistShelvesSkeleton />;
-    return loadingNotice;
-  }
+  const refresh = (): void => {
+    const loader =
+      kind === "album"
+        ? controller.loadAlbum
+        : kind === "artist"
+          ? controller.loadArtist
+          : controller.loadPlaylist;
+    callLoader(loader, id, source, { refresh: true });
+  };
+  /** A failed load with nothing to list; `level` 1 when it is the whole page. */
+  const errorState = (level: 1 | 2): JSX.Element => (
+    <EmptyState
+      headingLevel={level}
+      icon={AlertCircle}
+      title={`${copy.fallback} could not be loaded`}
+      description={shownError ?? ""}
+      compact={level === 2}
+      action={
+        <button
+          className="secondary-button"
+          type="button"
+          aria-disabled={busy || undefined}
+          onClick={() => {
+            if (busy) return;
+            setRetried({ item: itemKey, error: detail.error });
+            retrying.current = itemKey;
+            refresh();
+          }}
+        >
+          Try again
+        </button>
+      }
+    />
+  );
 
-  if (detail.error && !resource && resources.length === 0) {
+  // Until the item is known there is nothing to name the page with.
+  if (!known) {
+    if (shownError) return errorState(1);
+    if (arriving) {
+      waited.current = itemKey;
+      if (kind === "artist") return <ArtistShelvesSkeleton />;
+      return loadingNotice;
+    }
     return (
       <EmptyState
-        icon={AlertCircle}
-        title={`${copy.fallback} could not be loaded`}
-        description={detail.error}
-        action={
-          <button
-            className="secondary-button"
-            type="button"
-            onClick={() => {
-              const loader =
-                kind === "album"
-                  ? controller.loadAlbum
-                  : kind === "artist"
-                    ? controller.loadArtist
-                    : controller.loadPlaylist;
-              callLoader(loader, id, source, { refresh: true });
-            }}
-          >
-            Try again
-          </button>
+        headingLevel={1}
+        icon={DetailIcon}
+        title={kind === "artist" ? "No albums found" : "Nothing here yet"}
+        description={
+          kind === "artist"
+            ? "Apple Music did not return albums for this artist."
+            : "This item has no playable songs."
         }
       />
     );
   }
 
-  const title = resource?.title ?? id;
+  const title = resource?.title ?? copy.fallback;
   const artist = resource?.artistName;
   const artworkTrack = resource ? toTrack(resource) : undefined;
   const isArtist = kind === "artist";
-  const updating =
-    detail.source === "cache" ||
-    detail.stale === true ||
-    detail.isStale === true;
+  // A saved list without an error is still being refreshed, unless offline.
+  const refreshing =
+    !offline && (busy || (detail.stale === true && !detail.error));
   // Album and playlist headers glow behind their cover; artist pages keep
   // their own banner/backdrop selectors (e2e-discovery checks those).
   const detailBackdrop =
@@ -318,7 +386,7 @@ export function LibraryDetailView({
       ? artworkTrack.artwork.url
       : undefined;
   // Totals only count songs that are all loaded; a partial list would under-state them.
-  const complete = !detail.next && detail.status !== "loading";
+  const complete = !detail.next && !arriving;
   // Apple's editorial banner when it has one; otherwise the blurred portrait.
   const artistBanner = isArtist ? artistBannerOf(resource) : undefined;
   const artistBackdrop =
@@ -335,6 +403,7 @@ export function LibraryDetailView({
     topSongs.length === 0 &&
     !topSongsPending &&
     !artistHasShelves(artistShelves);
+  const nothingListed = isArtist ? artistEmpty : resources.length === 0;
   return (
     <>
       {offline ? <OfflineBanner /> : null}
@@ -419,7 +488,7 @@ export function LibraryDetailView({
                 ) : (
                   <Play aria-hidden="true" size={16} fill="currentColor" />
                 )}{" "}
-                Play all
+                Play
               </button>
             ) : null}
             {!isArtist && resources.length ? (
@@ -467,33 +536,29 @@ export function LibraryDetailView({
               <DetailHeroActions
                 kind={kind}
                 id={id}
-                title={title}
                 resource={resource}
                 controller={controller}
                 online={authorized && !offline}
               />
             ) : null}
-            <button
-              className="icon-button"
-              type="button"
-              aria-label="Refresh details"
-              onClick={() => {
-                const loader =
-                  kind === "album"
-                    ? controller.loadAlbum
-                    : kind === "artist"
-                      ? controller.loadArtist
-                      : controller.loadPlaylist;
-                callLoader(loader, id, source, { refresh: true });
-              }}
-            >
-              <RefreshCw
-                aria-hidden="true"
-                size={16}
-                className={updating ? "spin" : undefined}
-              />
-            </button>
-            {updating ? (
+            <span className="library-detail-icon-actions">
+              {kind !== "artist" && resource ? (
+                <DetailMoreActions title={title} />
+              ) : null}
+              <button
+                className="icon-button"
+                type="button"
+                aria-label="Refresh this page"
+                onClick={refresh}
+              >
+                <RefreshCw
+                  aria-hidden="true"
+                  size={16}
+                  className={refreshing ? "spin" : undefined}
+                />
+              </button>
+            </span>
+            {refreshing && resources.length ? (
               <span
                 className="library-detail-refresh-status"
                 role="status"
@@ -509,25 +574,16 @@ export function LibraryDetailView({
         <DetailMore kind={kind} resource={resource} />
       ) : null}
       {artistBio ? <ArtistBio key={id} notes={artistBio} /> : null}
-      {detail.error && resources.length ? (
+      {detail.error && !nothingListed ? (
         <p className="library-stale-note" role="status">
-          Refresh failed; showing saved data. {detail.error}
+          {detail.stale
+            ? "Refresh failed. Showing saved data."
+            : "Could not load more."}{" "}
+          {detail.error}
         </p>
       ) : null}
-      {isArtist ? (
-        artistEmpty ? (
-          // Albums and songs are still arriving; no empty state until they land.
-          detail.status === "loading" ? (
-            <ArtistShelvesSkeleton />
-          ) : (
-            <EmptyState
-              icon={Disc3}
-              title="No albums found"
-              description="Apple Music did not return albums for this artist."
-              compact
-            />
-          )
-        ) : (
+      {!nothingListed ? (
+        isArtist ? (
           <ArtistShelves
             shelves={artistShelves}
             albums={artistAlbums}
@@ -536,23 +592,37 @@ export function LibraryDetailView({
             authorized={authorized}
             playbackSource={playbackSource}
           />
+        ) : (
+          <TrackList
+            resources={resources}
+            canPlay={authorized}
+            onPlay={playTrack}
+            parentKind={kind === "playlist" ? "playlist" : "album"}
+            parentId={id}
+            parentSource={playbackSource}
+          />
         )
-      ) : resources.length ? (
-        <TrackList
-          resources={resources}
-          canPlay={authorized}
-          onPlay={playTrack}
-          parentKind={kind === "playlist" ? "playlist" : "album"}
-          parentId={id}
-          parentSource={playbackSource}
+      ) : shownError ? (
+        errorState(2)
+      ) : arriving ? (
+        // Albums and songs are still arriving; no empty state until they land.
+        isArtist ? (
+          <ArtistShelvesSkeleton />
+        ) : (
+          loadingNotice
+        )
+      ) : isArtist ? (
+        <EmptyState
+          icon={Disc3}
+          title="No albums found"
+          description="Apple Music did not return albums for this artist."
+          compact
         />
-      ) : detail.status === "loading" ? (
-        loadingNotice
       ) : (
         <EmptyState
           icon={DetailIcon}
           title="Nothing here yet"
-          description="This item has no playable tracks."
+          description="This item has no playable songs."
           compact
         />
       )}

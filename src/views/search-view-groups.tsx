@@ -104,7 +104,7 @@ export function searchGroupItems(
                     ? "Live radio"
                     : (station.description ?? "Station")
                 }
-                kindLabel="Station"
+                kindLabel={station.isLive ? "Live radio" : "Station"}
                 artwork={station.artwork}
                 onOpen={play}
                 onPlay={play}
@@ -129,7 +129,7 @@ export function searchGroupItems(
               key={label.id}
               title={label.name}
               subtitle="Record label"
-              kindLabel="Record Label"
+              kindLabel="Record label"
               artwork={label.artwork}
               href={serializeRoute({ kind: "label", id: label.id })}
             />

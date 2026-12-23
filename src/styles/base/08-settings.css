@@ -35,7 +35,7 @@
   justify-content: center;
   border-radius: var(--radius-sm);
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 .account-card {
   display: flex;
@@ -58,7 +58,7 @@
 }
 .account-card-copy span {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .settings-fields {
   display: grid;
@@ -141,7 +141,7 @@
   border: 0;
   border-radius: 3px;
   background: transparent;
-  color: var(--accent-strong);
+  color: var(--accent-text);
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -151,7 +151,7 @@
   text-decoration: underline;
 }
 .settings-disclosure-toggle:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 .settings-disclosure-panel[hidden] {
@@ -194,10 +194,11 @@
   gap: 6px;
   margin-top: 12px;
   color: var(--success);
-  font-size: 11px;
+  font-size: 12px;
 }
 .effect-status small {
   flex-basis: 100%;
+  font-size: 12px;
   padding-left: 21px;
   color: var(--text-muted);
 }
@@ -210,12 +211,35 @@
 .settings-field-help {
   margin: 10px 1px 0;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
+}
+.settings-item .settings-field-help {
+  margin-top: 5px;
+}
+/* The shared disabled opacity makes these labels and values hard to read. */
+.settings-section button:disabled,
+.settings-section select:disabled {
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+.settings-section .primary-button:disabled {
+  color: var(--accent-ink);
+}
+.settings-section input:disabled {
+  opacity: 0.65;
+}
+@media (forced-colors: active) {
+  .settings-section button:disabled,
+  .settings-section select:disabled {
+    border-color: GrayText;
+    color: GrayText;
+    opacity: 1;
+  }
 }
 .update-dev-note {
   margin: 10px 1px 0;
   color: var(--text-faint);
-  font-size: 11px;
+  font-size: 12px;
 }
 .update-status {
   display: flex;
@@ -224,10 +248,10 @@
   gap: 7px;
   margin-top: 14px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .update-status-ready {
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 .update-status-up-to-date {
   color: var(--success);

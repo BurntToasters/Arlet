@@ -4,6 +4,7 @@ export { asRecord };
 import { normalizeLibraryItems } from "../musickit/normalize.ts";
 import type { AppleMusicLibraryClient } from "../musickit/library.ts";
 import type { CachedPage } from "../library/cache.ts";
+import { resourceTypeForId } from "../domain/music.ts";
 import type {
   MusicResourceRef,
   MusicSource,
@@ -11,7 +12,7 @@ import type {
   Track,
 } from "../domain/music.ts";
 import { redactSensitive } from "../platform/redact.ts";
-import type { LibraryEntity } from "../state.ts";
+import { getState, subscribe, type LibraryEntity } from "../state.ts";
 
 /** Shared services the controller passes to its domain modules. */
 export interface ControllerContext {
@@ -34,6 +35,33 @@ export function safeErrorMessage(error: unknown): string {
     .replace(/[\r\n]+/gu, " ")
     .trim()
     .slice(0, 500);
+}
+
+/** Longest a reload waits for an update download before going ahead. */
+const RELOAD_DOWNLOAD_WAIT_MS = 10 * 60_000;
+let reloadWaiting = false;
+
+/**
+ * Reloads the page once no update is downloading, as a reload drops the
+ * download and the next one starts from zero.
+ */
+export function reloadAfterDownload(): void {
+  if (getState().updates.status !== "downloading") {
+    window.location.reload();
+    return;
+  }
+  if (reloadWaiting) return;
+  reloadWaiting = true;
+  const finish = (): void => {
+    clearTimeout(timer);
+    unsubscribe();
+    reloadWaiting = false;
+    window.location.reload();
+  };
+  const unsubscribe = subscribe(() => {
+    if (getState().updates.status !== "downloading") finish();
+  });
+  const timer = setTimeout(finish, RELOAD_DOWNLOAD_WAIT_MS);
 }
 
 export function timestamp(now: () => number): string {
@@ -179,19 +207,23 @@ const playlistTrackTypes = new Set<PlaylistTrackResourceType>([
 export function trackRefs(
   tracks: readonly Track[] | readonly string[],
 ): MusicResourceRef[] {
+  // Apple refuses a library ID sent as a catalog type, and the other way round,
+  // so the type follows the ID being sent.
+  const ref = (id: string, kind: string): MusicResourceRef => ({
+    id,
+    type: resourceTypeForId(id, kind) as PlaylistTrackResourceType,
+  });
   return tracks.map((track) => {
-    if (typeof track === "string") {
-      return { id: track, type: "songs" };
-    }
-    const type = playlistTrackTypes.has(
+    if (typeof track === "string") return ref(track, "songs");
+    const kind = playlistTrackTypes.has(
       track.resourceType as PlaylistTrackResourceType,
     )
       ? (track.resourceType as PlaylistTrackResourceType)
       : "songs";
-    const id = type.startsWith("library-")
+    const id = kind.startsWith("library-")
       ? track.id
       : (track.catalogId ?? track.id);
-    return { id, type };
+    return ref(id, kind);
   });
 }
 

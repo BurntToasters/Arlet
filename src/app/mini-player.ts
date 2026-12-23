@@ -7,6 +7,15 @@ import { getState, setUiState } from "../state.ts";
 let queue: Promise<void> = Promise.resolve();
 // Full screen when the mini player opened; leaving it returns there.
 let resumeFullscreen = false;
+// The shell remounts on the way back; its mini player button takes focus.
+let returnFocus = false;
+
+/** True once after leaving the mini player. */
+export function takeMiniPlayerReturnFocus(): boolean {
+  const due = returnFocus;
+  returnFocus = false;
+  return due;
+}
 
 function serialize(task: () => Promise<void>): Promise<void> {
   const next = queue.then(task);
@@ -56,6 +65,7 @@ async function enter(): Promise<void> {
 async function exit(): Promise<void> {
   if (!getState().ui.miniPlayer) return;
   await setMiniPlayer(false);
+  returnFocus = true;
   setUiState({ miniPlayer: false });
   if (resumeFullscreen) {
     resumeFullscreen = false;

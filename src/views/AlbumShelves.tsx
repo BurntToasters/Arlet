@@ -29,18 +29,22 @@ export function AlbumCard({
   album,
   fallbackSource,
   featured = false,
+  listItem,
 }: {
   album: ResourceLike;
   /** Origin for albums whose type does not say (catalog shelves pass "catalog"). */
   fallbackSource: MusicSource;
   /** The larger card that leads a page, such as the latest release. */
   featured?: boolean;
+  /** For a card in a grid with role="list". */
+  listItem?: boolean;
 }): JSX.Element {
   const router = useAppRouter();
   const controller = useAppController();
   const source = resourceSource(album) ?? fallbackSource;
   return (
     <CardShell
+      listItem={listItem}
       contextData={detailContext(album, "album")}
       catalogUrl={album.catalogUrl}
     >
@@ -77,20 +81,19 @@ export function AlbumCard({
   );
 }
 
-/** A grid of album cards; the label names the grid for assistive tech. */
+/** A grid of album cards; the section around it carries the heading. */
 export function AlbumCardGrid({
   albums,
-  label,
   fallbackSource,
 }: {
   albums: readonly ResourceLike[];
-  label: string;
   fallbackSource: MusicSource;
 }): JSX.Element {
   return (
-    <div className="library-card-grid" aria-label={label}>
+    <div className="library-card-grid" role="list">
       {albums.map((album) => (
         <AlbumCard
+          listItem
           key={album.id}
           album={album}
           fallbackSource={fallbackSource}
@@ -139,11 +142,7 @@ export function AlbumPageShelves({
           aria-labelledby={`${section.id}-heading`}
         >
           <h2 id={`${section.id}-heading`}>{section.title}</h2>
-          <AlbumCardGrid
-            albums={section.albums}
-            label={section.title}
-            fallbackSource="catalog"
-          />
+          <AlbumCardGrid albums={section.albums} fallbackSource="catalog" />
         </section>
       ))}
     </>

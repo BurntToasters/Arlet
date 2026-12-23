@@ -24,9 +24,10 @@ import {
 
 // Failure modes this file guards, written before scripts/publish-min-version.js.
 // Live read (min-version.json on the CDN):
-// - 403 or 404 means first publish and proceeds; unreachable, 500, a body that is not
-//   JSON, has extra keys, or has a non-canonical floor, or a signature that does not
-//   verify refuses before any upload.
+// - Only 404 with --first-publish means first publish and proceeds. 404 without the flag,
+//   or 403 (an edge refusal would skip the downgrade checks) with or without it, refuses.
+// - Unreachable, 500, a body that is not JSON, has extra keys, or has a non-canonical
+//   floor, or a signature that does not verify refuses before any upload.
 // - issuedAt equal to or older than the live policy refuses; a newer one proceeds.
 // - A stable or beta floor below the live policy refuses unless --allow-lower
 //   (0.0.0 counts as lower).
@@ -47,7 +48,7 @@ import {
 
 // Secrets and arguments:
 // - Secrets never reach logs or errors; the signer gets only the signing key, and
-//   cargo and doctl get no signing or Spaces secret.
+//   cargo and doctl get no release secret at all.
 // - Missing --stable or --beta, a non-integer --issued-at, and unknown flags are refused.
 
 // Helpers:
@@ -241,6 +242,8 @@ function fixture({ world: worldInit = {}, env = {}, options = {} } = {}) {
     nowMs: NOW_MS,
     stable: "0.9.0",
     beta: "0.9.1-beta.2",
+    // The default world has nothing published yet.
+    firstPublish: true,
     ...options,
   };
   return {
@@ -281,13 +284,26 @@ function assertNoUploadOrFlush(world) {
   assert.equal(flushesOf(world).length, 0, "no CDN flush");
 }
 
-test("first publish proceeds when the live policy answers 403 or 404", async () => {
-  for (const status of [403, 404]) {
-    await withFixture({ world: { live: { status } } }, async (fx) => {
-      const result = await publishMinimumVersion(fx.publishOptions);
-      assert.equal(result.published, true);
-      assert.equal(httpOf(fx.world, "PUT").length, 1);
-      assert.equal(flushesOf(fx.world).length, 1);
+test("first publish needs a 404 and --first-publish", async () => {
+  await withFixture({}, async (fx) => {
+    const result = await publishMinimumVersion(fx.publishOptions);
+    assert.equal(result.published, true);
+    assert.equal(httpOf(fx.world, "PUT").length, 1);
+    assert.equal(flushesOf(fx.world).length, 1);
+    assert.deepEqual(readdirSync(fx.tempRoot), []);
+  });
+  const refusals = [
+    [{ status: 404 }, false, /--first-publish/],
+    [{ status: 403 }, false, /answered HTTP 403/],
+    [{ status: 403 }, true, /answered HTTP 403/],
+  ];
+  for (const [live, firstPublish, pattern] of refusals) {
+    await withFixture({ world: { live } }, async (fx) => {
+      await assert.rejects(
+        publishMinimumVersion({ ...fx.publishOptions, firstPublish }),
+        pattern,
+      );
+      assertNoUploadOrFlush(fx.world);
       assert.deepEqual(readdirSync(fx.tempRoot), []);
     });
   }
@@ -664,11 +680,13 @@ test("secrets never reach logs or errors, and each child gets only the env it ne
       assert.equal(everything.includes(secret), false, "no secret printed");
     }
   });
-  await withFixture({}, async (fx) => {
+  const unrelated = { GPG_PASSPHRASE: "secret", AZURE_CLIENT_SECRET: "secret" };
+  await withFixture({ env: unrelated }, async (fx) => {
     await publishMinimumVersion(fx.publishOptions);
     const [signer] = runsOf(fx.world, process.execPath);
     assert.equal(signer.env.TAURI_SIGNING_PRIVATE_KEY, SIGNING_KEY);
     assert.equal(signer.env.ARLET_TOKEN_SPACES_SECRET, undefined);
+    assert.equal(signer.env.GPG_PASSPHRASE, undefined);
     const children = [
       ...runsOf(fx.world, "cargo"),
       ...runsOf(fx.world, "doctl"),
@@ -677,6 +695,8 @@ test("secrets never reach logs or errors, and each child gets only the env it ne
     for (const child of children) {
       assert.equal(child.env.TAURI_SIGNING_PRIVATE_KEY, undefined);
       assert.equal(child.env.ARLET_TOKEN_SPACES_SECRET, undefined);
+      assert.equal(child.env.GPG_PASSPHRASE, undefined);
+      assert.equal(child.env.AZURE_CLIENT_SECRET, undefined);
     }
     assert.equal(fx.world.logs.join("\n").includes(SPACES_SECRET), false);
   });
@@ -690,10 +710,18 @@ test("arguments require --stable and --beta, validate --issued-at, and refuse un
     beta: "0.9.1-beta.2",
     allowLower: false,
     dryRun: false,
+    firstPublish: false,
   });
   assert.deepEqual(
     parseArguments(
-      [...base, "--allow-lower", "--dry-run", "--issued-at", "1800000100"],
+      [
+        ...base,
+        "--allow-lower",
+        "--dry-run",
+        "--first-publish",
+        "--issued-at",
+        "1800000100",
+      ],
       { nowSeconds: NOW },
     ),
     {
@@ -702,6 +730,7 @@ test("arguments require --stable and --beta, validate --issued-at, and refuse un
       beta: "0.9.1-beta.2",
       allowLower: true,
       dryRun: true,
+      firstPublish: true,
     },
   );
   assert.throws(

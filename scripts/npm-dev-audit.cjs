@@ -6,7 +6,7 @@ const path = require("node:path");
 const { npmInvocation } = require("./npm-cli.cjs");
 const { spawnSync } = require("node:child_process");
 
-const REVIEW_EXPIRES = "2026-12-01";
+// GHSA id to package name, for dev-only advisories someone has looked at. Nothing is under review.
 const REVIEWED_ADVISORIES = new Map();
 
 function advisoryId(via) {
@@ -46,13 +46,11 @@ function nodesAreProvenDevOnly(nodes, lock) {
   return nodes.length > 0 && nodes.every((node) => isDevOnlyNode(node, lock));
 }
 
-function evaluateAudit(report, lock, now = new Date()) {
+function evaluateAudit(report, lock) {
   const vulnerabilities = report?.vulnerabilities || {};
   const errors = [];
   const reviewed = new Map();
   const unreviewed = new Map();
-  const reviewExpired =
-    now.getTime() >= Date.parse(`${REVIEW_EXPIRES}T00:00:00Z`);
 
   for (const [name, vulnerability] of Object.entries(vulnerabilities)) {
     const nodes = Array.isArray(vulnerability?.nodes)
@@ -102,7 +100,6 @@ function evaluateAudit(report, lock, now = new Date()) {
     errors,
     reviewed: [...reviewed.entries()],
     unreviewed: [...unreviewed.entries()],
-    reviewExpired,
   };
 }
 
@@ -152,10 +149,7 @@ function main() {
   const lock = JSON.parse(
     fs.readFileSync(path.join(root, "package-lock.json"), "utf8"),
   );
-  const { errors, reviewed, unreviewed, reviewExpired } = evaluateAudit(
-    report,
-    lock,
-  );
+  const { errors, reviewed, unreviewed } = evaluateAudit(report, lock);
   if (errors.length > 0) {
     for (const error of errors)
       console.error(`[npm-dev-audit] FAILED: ${error}`);
@@ -179,11 +173,6 @@ function main() {
   console.warn(
     `[npm-dev-audit] Proven dev-only advisories (${details}); these do not ship to users.`,
   );
-  if (reviewExpired && reviewed.length > 0) {
-    console.warn(
-      `[npm-dev-audit] Review date ${REVIEW_EXPIRES} has passed; re-evaluate the reviewed dev-only advisories.`,
-    );
-  }
 }
 
 if (require.main === module) {
@@ -198,7 +187,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  REVIEW_EXPIRES,
   REVIEWED_ADVISORIES,
   advisoryId,
   collectAdvisories,

@@ -1,6 +1,6 @@
 import { ListMusic, LoaderCircle } from "lucide-preact";
 import type { ComponentChildren, JSX } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   useAppController,
   useAppRouter,
@@ -32,7 +32,8 @@ const CURATOR_TEXTS = {
 
 /** Playlists read past the first page, with the state of the next request. */
 interface MoreState {
-  key: string;
+  /** The page these continue; a newly read page starts over. */
+  page: CuratorPage;
   playlists: Playlist[];
   /** The path of the next page, or undefined once Apple has no more. */
   next?: string;
@@ -61,6 +62,7 @@ function CuratorPlaylistCard({
   const curator = playlist.curatorName ?? "Playlist";
   return (
     <CardShell
+      listItem
       contextData={playlistContextData(playlist)}
       catalogUrl={playlist.catalogUrl}
     >
@@ -104,7 +106,7 @@ function CuratorPlaylistCard({
 
 function PlaylistGrid({ playlists }: { playlists: Playlist[] }): JSX.Element {
   return (
-    <div className="library-card-grid curator-card-grid">
+    <div className="library-card-grid curator-card-grid" role="list">
       {playlists.map((playlist) => (
         <CuratorPlaylistCard key={playlist.id} playlist={playlist} />
       ))}
@@ -144,7 +146,7 @@ export function CuratorView({
   id: string;
   kind: CuratorKind;
 }): JSX.Element {
-  const state = useAppSlices("auth", "initialization");
+  const state = useAppSlices("auth", "initialization", "curatorRevision");
   const controller = useAppController();
   const authorized =
     state.auth.status === "authorized" &&
@@ -153,9 +155,16 @@ export function CuratorView({
   const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState<{ key: string; load: CuratorLoad }>();
   const [more, setMore] = useState<MoreState>();
+  const loadingMore = useRef<CuratorPage | undefined>(undefined);
+  const content = useRef<HTMLDivElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  // The card to focus once the last page has removed "Load more".
+  const focusCard = useRef<number | undefined>(undefined);
   const key = `${kind}:${id}:${attempt}`;
+  // A refresh reads again while the page on screen stays.
+  const revision = state.curatorRevision ?? 0;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!authorized) return;
     let current = true;
     const finish = (load: CuratorLoad): void => {
@@ -171,45 +180,68 @@ export function CuratorView({
     return () => {
       current = false;
     };
-  }, [authorized, controller, id, kind, key]);
+  }, [authorized, controller, id, kind, key, revision]);
+
+  useLayoutEffect(() => {
+    const index = focusCard.current;
+    if (index === undefined) return;
+    focusCard.current = undefined;
+    const cards = content.current?.querySelectorAll<HTMLElement>(
+      '[data-curator-shelf="playlists"] .library-card',
+    );
+    (cards?.[index] ?? cards?.[cards.length - 1])?.focus();
+  }, [more]);
 
   const current = loaded?.key === key ? loaded.load : undefined;
-  const moreFor = more?.key === key ? more : undefined;
 
-  const loadMore = (from: string): void => {
-    const base = moreFor?.playlists ?? [];
-    setMore({ key, playlists: base, next: from, busy: true });
+  const loadMore = (
+    page: CuratorPage,
+    base: Playlist[],
+    from: string,
+  ): void => {
+    if (loadingMore.current === page) return;
+    loadingMore.current = page;
+    setMore({ page, playlists: base, next: from, busy: true });
     Promise.resolve()
       .then(() => controller.loadMoreCuratorPlaylists(from))
       .then(
-        (result) =>
+        (result) => {
+          const button = moreButton.current;
+          if (!result.next && button && document.activeElement === button) {
+            focusCard.current = page.playlists.length + base.length;
+          }
           setMore({
-            key,
+            page,
             playlists: [...base, ...result.playlists],
             next: result.next,
             busy: false,
-          }),
+          });
+        },
         (error: unknown) =>
           setMore({
-            key,
+            page,
             playlists: base,
             next: from,
             busy: false,
             error: safeErrorMessage(error),
           }),
-      );
+      )
+      .finally(() => {
+        if (loadingMore.current === page) loadingMore.current = undefined;
+      });
   };
 
   const renderPage = (page: CuratorPage): JSX.Element => {
     const curatorBackdrop = page.artwork?.url;
     // Apple's groups replace the flat list, so an empty group is not shown.
     const groups = page.groups.filter((group) => group.playlists.length > 0);
+    const moreFor = more?.page === page ? more : undefined;
     const playlists = [...page.playlists, ...(moreFor?.playlists ?? [])];
     const nextPath = moreFor ? moreFor.next : page.next;
     const hasFlatShelf = playlists.length > 0 || nextPath !== undefined;
 
     return (
-      <div className="curator-page" data-curator-kind={page.kind}>
+      <div className="curator-page" data-curator-kind={page.kind} ref={content}>
         <header
           className={`library-detail-hero curator-header${
             curatorBackdrop ? " has-hero-backdrop" : ""
@@ -276,11 +308,14 @@ export function CuratorView({
             {nextPath ? (
               <div className="curator-more">
                 <button
+                  ref={moreButton}
                   className="secondary-button curator-load-more"
                   type="button"
                   aria-busy={moreFor?.busy ? true : undefined}
-                  disabled={moreFor?.busy}
-                  onClick={() => loadMore(nextPath)}
+                  aria-disabled={moreFor?.busy ? true : undefined}
+                  onClick={() =>
+                    loadMore(page, moreFor?.playlists ?? [], nextPath)
+                  }
                 >
                   {moreFor?.busy ? (
                     <LoaderCircle

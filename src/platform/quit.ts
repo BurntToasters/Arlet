@@ -21,15 +21,6 @@ export async function quitArlet(): Promise<void> {
   await invoke<void>("quit_app");
 }
 
-/** Restarts Arlet. The native side has the page save its queue first. */
-export async function restartArlet(): Promise<void> {
-  if (!inTauri()) {
-    window.location.reload();
-    return;
-  }
-  await invoke<void>("restart_app");
-}
-
 /**
  * Runs `save` when Arlet is about to quit, then tells the native side it may
  * exit. The native side waits a short while for this and then exits anyway,

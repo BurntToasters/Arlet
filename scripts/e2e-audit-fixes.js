@@ -12,8 +12,24 @@
 // Offline auto-reload, the ratings caps and the updater are code-reviewed
 // (TESTING.md).
 
-import { restoreClipboard } from "./e2e-clipboard.js";
-import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  borrowClipboard,
+  readCopiedText,
+  REPORT_PREFIX,
+  restoreClipboard,
+} from "./e2e-clipboard.js";
+import {
+  openQueueDrawer,
+  fixtureCall,
+  sleep,
+  waitFor as pollFor,
+  leaveNoParkedQueue,
+} from "./e2e-helpers.js";
+import {
+  FIXTURE_PIN_ID,
+  pinFixturePlaylist,
+  storedPinIds,
+} from "./e2e-account-session.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -414,8 +430,10 @@ async function onlineWithoutOutage(page, check) {
 }
 
 /**
- * The diagnostics copy must answer within 6 s: "Copied", or the busy error
- * when the plugin and the browser clipboard both fail. The log names the path.
+ * The diagnostics copy must say "Copied" within 6 s with the report on the
+ * clipboard. The log names the path. Failure modes: an image or a file list is
+ * written over; the owner's text is not put back and nobody notices; a copy that
+ * never writes passes because the app only reported a busy clipboard.
  */
 async function clipboardCopy(page, check, logDir) {
   const shown = await openHash(
@@ -424,31 +442,44 @@ async function clipboardCopy(page, check, logDir) {
     `[...document.querySelectorAll("button")].some((node) => node.textContent.includes("Copy diagnostics report"))`,
     15_000,
   );
-  const previous = await page.evaluate(`
-    try {
-      return (await window.__TAURI_INTERNALS__.invoke("plugin:clipboard-manager|read_text")) ?? null;
-    } catch {
-      return null;
-    }`);
-  const clickedAt = Date.now();
-  await page.evaluate(`
-    [...document.querySelectorAll("button")]
-      .find((node) => node.textContent.includes("Copy diagnostics report"))
-      ?.click();
-    return true;`);
-  let outcome = { copied: false, busy: false };
-  while (Date.now() - clickedAt < 6000) {
-    outcome = await page.evaluate(`
-      return {
-        copied: [...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Copied"),
-        busy: [...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("clipboard is busy")),
-      };`);
-    if (outcome.copied || outcome.busy) break;
-    await sleep(100);
+  const clipboard = await borrowClipboard(page);
+  if (!clipboard.writable) {
+    check("the copy check is skipped to keep what the owner copied", true, {
+      shown,
+      skipped: clipboard.reason,
+      kind: clipboard.kind,
+    });
+    return;
   }
-  const elapsed = Date.now() - clickedAt;
-  // Best effort, and kept out of clipboard history (e2e-clipboard.js).
-  restoreClipboard(previous);
+  let outcome = { copied: false, busy: false };
+  let elapsed;
+  let report;
+  try {
+    const clickedAt = Date.now();
+    await page.evaluate(`
+      [...document.querySelectorAll("button")]
+        .find((node) => node.textContent.includes("Copy diagnostics report"))
+        ?.click();
+      return true;`);
+    while (Date.now() - clickedAt < 6000) {
+      outcome = await page.evaluate(`
+        return {
+          copied: [...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Copied"),
+          busy: [...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("clipboard is busy")),
+        };`);
+      if (outcome.copied || outcome.busy) break;
+      await sleep(100);
+    }
+    elapsed = Date.now() - clickedAt;
+    report = await readCopiedText(page, REPORT_PREFIX);
+  } finally {
+    const restored = restoreClipboard(clipboard.previous, report);
+    check(
+      "the clipboard is restored or left safe after Copy diagnostics",
+      ["restored", "cleared", "changed"].includes(restored),
+      { restored, hadPreviousText: clipboard.previous !== null },
+    );
+  }
   // Observed, not asserted: the log names the path that ran, when readable.
   const logFile = path.join(logDir, "arlet.log");
   let paths = [];
@@ -464,10 +495,11 @@ async function clipboardCopy(page, check, logDir) {
       paths = [];
     }
   }
+  const reportCopied = report !== undefined;
   check(
-    "copy answers within 6 s with Copied or the busy error",
-    shown && (outcome.copied || outcome.busy) && elapsed <= 6000,
-    { shown, ...outcome, elapsedMs: elapsed, logged: paths },
+    "copy answers within 6 s with Copied and the report on the clipboard",
+    shown && outcome.copied && reportCopied && elapsed <= 6000,
+    { shown, ...outcome, reportCopied, elapsedMs: elapsed, logged: paths },
   );
 }
 
@@ -786,7 +818,7 @@ const clickNoticeSignIn = (page) =>
 const noticeNow = (page) =>
   page.evaluate(`return Boolean(document.querySelector(${q(NOTICE)}));`);
 
-/** Sends one Play-bar transport button (Previous track or Next track). */
+/** Sends one Play-bar transport button (Previous song or Next song). */
 const clickTransport = (page, label) =>
   page.evaluate(
     `document.querySelector('button[aria-label="${label}"]')?.click(); return true;`,
@@ -942,7 +974,7 @@ async function lostToken(page, check, logDir) {
   await waitFor(page, `Boolean(document.querySelector(".connection-popover"))`);
   await page.evaluate(`
     [...document.querySelectorAll(".connection-popover [role=menuitem]")]
-      .find((node) => node.textContent.trim() === "Refresh current view")?.click();
+      .find((node) => node.textContent.trim() === "Refresh this page")?.click();
     return true;`);
   const expired = await noticeShown(page, 10_000);
   const logged = await logGrew(logDir, TOKEN_LINE, logBefore);
@@ -1076,7 +1108,7 @@ async function signOutThenIn(page, check) {
   await waitFor(page, `Boolean(document.querySelector(".connection-popover"))`);
   await page.evaluate(`
     [...document.querySelectorAll(".connection-popover [role=menuitem]")]
-      .find((node) => node.textContent.trim() === "Refresh current view")?.click();
+      .find((node) => node.textContent.trim() === "Refresh this page")?.click();
     return true;`);
   const loaded = await waitFor(
     page,
@@ -1134,7 +1166,7 @@ async function signOutThenIn(page, check) {
   await waitFor(page, `Boolean(document.querySelector(".connection-popover"))`);
   await page.evaluate(`
     [...document.querySelectorAll(".connection-popover [role=menuitem]")]
-      .find((node) => node.textContent.trim() === "Refresh current view")?.click();
+      .find((node) => node.textContent.trim() === "Refresh this page")?.click();
     return true;`);
   // The banner depends on the probe cooldown; the readable card text does not.
   const readable = await waitFor(
@@ -1210,7 +1242,7 @@ async function parkedQueueOrder(page, check) {
 
   // Next queues the songs after the start song, in the saved order.
   const nextAt = await mark(page);
-  await clickTransport(page, "Next track");
+  await clickTransport(page, "Next song");
   await waitFor(
     page,
     `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${nextAt.transitions}).some((item) => item.type === "setQueue")`,
@@ -1235,7 +1267,7 @@ async function parkedQueueOrder(page, check) {
   await waitForTransition(page, pauseAt, "stop");
   await sleep(300);
   const stepAt = await mark(page);
-  await clickTransport(page, "Next track");
+  await clickTransport(page, "Next song");
   await waitFor(
     page,
     `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${stepAt.transitions}).some((item) => item.type === "setQueue")`,
@@ -1249,7 +1281,7 @@ async function parkedQueueOrder(page, check) {
 
   // Previous steps back to the song before the parked one, and queues from it.
   const previousAt = await mark(page);
-  await clickTransport(page, "Previous track");
+  await clickTransport(page, "Previous song");
   await waitFor(
     page,
     `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${previousAt.transitions}).some((item) => item.type === "setQueue")`,
@@ -1271,7 +1303,7 @@ async function parkedQueueOrder(page, check) {
   await waitForTransition(page, pauseAt, "stop");
   await sleep(300);
   const backToStartAt = await mark(page);
-  await clickTransport(page, "Previous track");
+  await clickTransport(page, "Previous song");
   await waitFor(
     page,
     `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${backToStartAt.transitions}).some((item) => item.type === "setQueue")`,
@@ -1326,7 +1358,7 @@ async function parkedQueueOrder(page, check) {
   await waitForTransition(page, pauseAt, "stop");
   await sleep(300);
   const parkedRestartAt = await mark(page);
-  await clickTransport(page, "Previous track");
+  await clickTransport(page, "Previous song");
   await waitForTransition(page, parkedRestartAt, "setQueue");
   await buttonIs(page, "Pause", 5000);
   await sleep(300);
@@ -1354,7 +1386,7 @@ async function parkedQueueOrder(page, check) {
     `document.querySelector(${q(POSITION)})?.textContent === "0:42"`,
   );
   const liveRestartAt = await mark(page);
-  await clickTransport(page, "Previous track");
+  await clickTransport(page, "Previous song");
   const restartShown = await waitFor(
     page,
     `document.querySelector(${q(POSITION)})?.textContent === "0:00"`,
@@ -1466,16 +1498,6 @@ async function playLastAlbumSong(page) {
 
 const PLAYING_NEXT_OPEN = 'aside.queue-drawer[data-state="open"]';
 
-/** Opens Playing Next from its player-bar toggle unless it is already open. */
-async function openPlayingNext(page) {
-  await page.evaluate(`
-    if (!document.querySelector(${q(PLAYING_NEXT_OPEN)})) {
-      document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-    }
-    return true;`);
-  return waitFor(page, `document.querySelector(${q(PLAYING_NEXT_OPEN)})`, 4000);
-}
-
 async function closePlayingNext(page) {
   await page.evaluate(`
     document.querySelector('aside.queue-drawer button[aria-label="Close Playing Next"]')?.click();
@@ -1578,7 +1600,7 @@ async function repeatAllWrap(page, check) {
     const passAgain =
       (await waitForTransition(page, replayAt, "playLater")) &&
       (await waitForProviderIds(page, withPass));
-    await clickTransport(page, "Next track");
+    await clickTransport(page, "Next song");
     const wrapped = await nowPlayingIs(page, "Album Track A", 5000);
     check(
       "with Repeat All, Next on the last song of a Play from mid-album plays the album's first song",
@@ -1627,7 +1649,7 @@ async function repeatAllWrap(page, check) {
     const parkedLast = await park(page);
     const repeatParked = await setRepeat(page, "all");
     const nextAt = await mark(page);
-    await clickTransport(page, "Next track");
+    await clickTransport(page, "Next song");
     await waitForTransition(page, nextAt, "setQueue", 5000);
     const nextQueues = await queuedSince(page, nextAt);
     check(
@@ -1651,7 +1673,7 @@ async function repeatAllWrap(page, check) {
     await buttonIs(page, "Pause", 5000);
     const parkedFirst = await park(page);
     const previousAt = await mark(page);
-    await clickTransport(page, "Previous track");
+    await clickTransport(page, "Previous song");
     await waitForTransition(page, previousAt, "setQueue", 5000);
     const previousQueues = await queuedSince(page, previousAt);
     check(
@@ -1681,7 +1703,7 @@ async function repeatAllWrap(page, check) {
     const onSong25 = await nowPlayingIs(page, "Catalog Playlist Track 25");
     let steppedTo = null;
     for (let song = 24; song >= 1; song -= 1) {
-      await clickTransport(page, "Previous track");
+      await clickTransport(page, "Previous song");
       const title = `Catalog Playlist Track ${song}`;
       if (!(await nowPlayingIs(page, title, 3000))) break;
       steppedTo = title;
@@ -1700,7 +1722,7 @@ async function repeatAllWrap(page, check) {
     await playSong25();
     let onLastLong = await nowPlayingIs(page, "Catalog Playlist Track 25");
     for (let song = 26; song <= 30 && onLastLong; song += 1) {
-      await clickTransport(page, "Next track");
+      await clickTransport(page, "Next song");
       onLastLong = await nowPlayingIs(page, `Catalog Playlist Track ${song}`);
     }
     await waitForTransition(page, longAt, "playLater");
@@ -1730,7 +1752,7 @@ async function repeatAllWrap(page, check) {
     const parkedAt25 = await park(page);
     const stepped = [];
     for (let song = 24; song >= 1; song -= 1) {
-      await clickTransport(page, "Previous track");
+      await clickTransport(page, "Previous song");
       const title = `Catalog Playlist Track ${song}`;
       if (!(await nowPlayingIs(page, title, 3000))) break;
       stepped.push(title);
@@ -1760,7 +1782,7 @@ async function repeatAllWrap(page, check) {
     await playSong25();
     const song25Again = await nowPlayingIs(page, "Catalog Playlist Track 25");
     const parkedAgain = await park(page);
-    const drawerOpen = await openPlayingNext(page);
+    const drawerOpen = await openQueueDrawer(page);
     const drawerInView = await waitFor(page, ACTIVE_ROW_NEAR_TOP, 4000);
     const placement = await page.evaluate(`return ${ACTIVE_ROW_PLACEMENT};`);
     await closePlayingNext(page);
@@ -1783,7 +1805,7 @@ async function repeatAllWrap(page, check) {
     let onLastResumed = await nowPlayingIs(page, "Catalog Playlist Track 25");
     const onSong25Resumed = onLastResumed;
     for (let song = 26; song <= 30 && onLastResumed; song += 1) {
-      await clickTransport(page, "Next track");
+      await clickTransport(page, "Next song");
       onLastResumed = await nowPlayingIs(
         page,
         `Catalog Playlist Track ${song}`,
@@ -1839,6 +1861,124 @@ async function restoreHealthy(page, check) {
   );
 }
 
+// Fails `load_pins` on both IPC transports while the page flag is set.
+const PIN_FAULT_SCRIPT = `(() => {
+  window.__ARLET_E2E_PIN_FAULT__ = true;
+  const failed = "E2E pins file is unreadable";
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const url = String(input?.url ?? input);
+    if (
+      window.__ARLET_E2E_PIN_FAULT__ === true &&
+      url.includes("ipc.localhost") &&
+      url.endsWith("/load_pins")
+    ) {
+      return Promise.resolve(
+        new Response(failed, {
+          status: 500,
+          headers: { "Content-Type": "text/plain", "Tauri-Response": "error" },
+        }),
+      );
+    }
+    return nativeFetch(input, init);
+  };
+  const webview = window.chrome?.webview;
+  if (webview && typeof webview.postMessage === "function") {
+    const nativePost = webview.postMessage.bind(webview);
+    webview.postMessage = (message) => {
+      let parsed = message;
+      try {
+        if (typeof message === "string") parsed = JSON.parse(message);
+      } catch {
+        return nativePost(message);
+      }
+      if (
+        window.__ARLET_E2E_PIN_FAULT__ === true &&
+        parsed?.cmd === "load_pins" &&
+        parsed.error !== undefined
+      ) {
+        setTimeout(
+          () => window.__TAURI_INTERNALS__.runCallback(parsed.error, failed),
+          0,
+        );
+        return undefined;
+      }
+      return nativePost(message);
+    };
+  }
+})();`;
+
+/**
+ * The saved pins cannot be read. Failure modes: the app takes them for "no
+ * pins" and writes the next pin over the file; once the file reads again, the
+ * earlier pins do not come back.
+ */
+async function unreadablePins(page, check) {
+  const second = {
+    id: "playlist-big",
+    kind: "playlist",
+    source: "library",
+  };
+  const before = await storedPinIds(page);
+  const pinned = await pinFixturePlaylist(page);
+  const injection = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: PIN_FAULT_SCRIPT,
+  });
+  try {
+    await page.send("Page.reload", { ignoreCache: true });
+    const reloaded = await waitFor(
+      page,
+      `window.__ARLET_E2E_PIN_FAULT__ === true && ${FIXTURE} && document.querySelector(".app-shell .player-bar") && document.querySelector(${q(STATUS)})?.textContent.includes("Connected")`,
+      30_000,
+    );
+    const tried = await openMenuAndClick(page, second, "pin-playlist");
+    const told = await waitFor(
+      page,
+      `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent === "Pinned playlists could not be read, so this change was not saved.")`,
+      8000,
+    );
+    await page.evaluate(`window.__ARLET_E2E_PIN_FAULT__ = false; return true;`);
+    const kept = await storedPinIds(page);
+    check(
+      "a pin made while the pins cannot be read does not overwrite the file",
+      pinned &&
+        reloaded &&
+        tried &&
+        told &&
+        kept?.includes(FIXTURE_PIN_ID) === true &&
+        !kept.includes(second.id),
+      { pinned, reloaded, tried, told, kept },
+    );
+    const again = await openMenuAndClick(page, second, "pin-playlist");
+    let merged = null;
+    for (let tries = 0; tries < 20; tries += 1) {
+      merged = await storedPinIds(page);
+      if (merged?.includes(second.id)) break;
+      await sleep(250);
+    }
+    check(
+      "once the pins read again, a new pin is added to the saved ones",
+      again &&
+        merged?.includes(FIXTURE_PIN_ID) === true &&
+        merged.includes(second.id),
+      { again, merged },
+    );
+    await openMenuAndClick(page, second, "unpin-playlist");
+    if (before?.includes(FIXTURE_PIN_ID) === false) {
+      await openMenuAndClick(
+        page,
+        { ...second, id: FIXTURE_PIN_ID },
+        "unpin-playlist",
+      );
+    }
+  } finally {
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+      identifier: injection.identifier,
+    });
+    await page.evaluate(`window.__ARLET_E2E_PIN_FAULT__ = false; return true;`);
+  }
+}
+
 /** Audit-fix checks (see the header and docs/TESTING.md "Audit fixes"). */
 export async function runAuditFixes({ page, check, logDir, artifactDir }) {
   try {
@@ -1847,6 +1987,7 @@ export async function runAuditFixes({ page, check, logDir, artifactDir }) {
       await openHash(page, "#/home");
       const ready = await ensureSignedIn(page);
       check("audit fixes start from a signed-in fixture", ready, { ready });
+      await leaveNoParkedQueue(page);
     });
     await group(check, "idle cap", () => idleCap(page, check, artifactDir));
     await group(check, "native pause", () => nativePause(page, check));
@@ -1869,6 +2010,7 @@ export async function runAuditFixes({ page, check, logDir, artifactDir }) {
     );
     await group(check, "repeat all wrap", () => repeatAllWrap(page, check));
     await group(check, "parked station", () => parkedStation(page, check));
+    await group(check, "unreadable pins", () => unreadablePins(page, check));
   } finally {
     await restoreTimers(page);
     await group(check, "audit fixes cleanup", () =>

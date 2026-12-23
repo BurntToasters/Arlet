@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /* UI audit fixes against the MusicKit fixture (docs/TESTING.md "UI audit
- * fixes"): Up Next spacing, the narrow player's queue button, shelf card
+ * fixes"): Playing Next spacing, the narrow player's queue button, shelf card
  * widths, heading focus after keyboard navigation, the Playing Next active
  * row, the Search source tab color, the licenses and shared modal dialogs,
  * Home refresh announcements and its Try again notice, the collapsed record
@@ -10,19 +10,26 @@
  * check's measured values go to ui-audit-trace.json in the artifact folder.
  * The run ends with every fixture control reset and the app on Home. */
 
+// Also: a dialog over Now Playing that loses Tab or Escape to it; license
+// entries the keyboard cannot open or scroll; focus lost after a menu action;
+// a menu Search that leaves the field unfocused; a raw ISO release date; a
+// reopened Get info that shows its last answer while the new one loads.
+
 import { writeFile } from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  openQueueDrawer,
   blockFixtureUrls,
   fixtureCall,
   sleep,
   waitFor,
+  leaveNoParkedQueue,
 } from "./e2e-helpers.js";
 
 const CHECKS = {
   upNext:
-    "Up Next rows in Now Playing stack without gaps when only a few songs are queued",
+    "Playing Next rows in Now Playing stack without gaps when only a few songs are queued",
   narrowPlayer: "at 360 px the queue button does not cover the Favorite button",
   shelf: "a shelf with two cards keeps the same card width as a full shelf",
   headingFocus:
@@ -39,7 +46,15 @@ const CHECKS = {
   mediaLog: "a failed Windows media control command is written to the log",
   textSize: "no text in the main views is smaller than 11 px",
   contentWidth: "the content column grows to 1180 px on wide windows",
-  ready: "ui-audit leaves the app ready for the next scenario",
+  stacked: "a dialog over Now Playing keeps Tab and Escape to itself",
+  menuFocus:
+    "a menu action returns focus, or moves it to the next row when its own row is gone",
+  menuSearch: "Search Apple Music in the menu focuses the Search field",
+  releaseDate:
+    "Get info writes the release date out, as precisely as Apple gave it",
+  names:
+    "every visible button or link names its visible text, and no image has an empty name",
+  ready: "ui-audit's own checks leave the home screen as they found it",
 };
 
 const UP_NEXT_IDS = ["song-a", "song-c", "song-e", "song-f"];
@@ -49,14 +64,72 @@ const LABEL_HASH = "#/label/rl-fixture-1";
 const LABEL_DESCRIPTION_START = "releases, reissues, and archival collections";
 const LICENSE_URLS = ["*licenses.json*", "*licenses-cargo.json*"];
 const HOME_HISTORY_PATH = "/v1/me/history/heavy-rotation";
-const NOTICE_TEXT = "Some Home sections could not be refreshed.";
+const NOTICE_TEXT = "Refresh failed. Some Home sections show saved data.";
 const MEDIA_TEXT = "Media control next failed: Fixture skip rejected";
 const CONTENT_MAX = 1180;
 const NARROW_WIDTH = 360;
 const WIDE_WIDTH = 1600;
 const MID_WIDTH = 1000;
 const REFRESH_HOME = `document.querySelector('button[aria-label="Refresh Home"]')`;
-const HOME_READY = `document.querySelector('.home-feed') && ${REFRESH_HOME} && !${REFRESH_HOME}.disabled`;
+// A busy Refresh is marked aria-disabled, not disabled, so it keeps focus.
+const HOME_READY = `document.querySelector('.home-feed') && ${REFRESH_HOME} && !${REFRESH_HOME}.disabled && ${REFRESH_HOME}.getAttribute("aria-disabled") !== "true"`;
+
+/* Accessible names (WCAG 2.5.3 and 4.1.2). Ways it fails:
+ * - an aria-label replaces visible words, so voice control cannot press what
+ *   is on screen: the connection, account and sleep timer buttons, a song row
+ *   without its album or length, the player's title named after its album;
+ * - an image role with no name is announced as an unnamed image;
+ * - a page is still loading, so nothing is scanned and the check passes empty.
+ * Case, white space and symbols are ignored. Hidden text and named images
+ * inside a control are not part of what it shows. */
+const NAME_PAGES = [
+  ["home", "#/home", ".home-feed"],
+  ["browse", "#/browse", 'section[aria-labelledby="browse-songs-heading"]'],
+  ["radio", "#/radio", ".content-scroll h1"],
+  ["search", "#/search?q=artwork", ".search-groups"],
+  ["recent", "#/library/recent", ".content-scroll h1"],
+  ["songs", "#/library/songs", ".library-track-row"],
+  ["albums", "#/library/albums", ".content-scroll h1"],
+  ["artists", "#/library/artists", ".content-scroll h1"],
+  ["playlists", "#/library/playlists", ".content-scroll h1"],
+  ["history", "#/library/history", ".content-scroll h1"],
+  ["album", "#/album/album-1", ".library-detail-hero h1"],
+  ["playlist", "#/playlist/playlist-1", ".library-track-row"],
+  ["artist", "#/artist/artist-views?source=catalog", ".library-detail-hero h1"],
+  ["label", "#/label/rl-fixture-1", ".content-scroll h1"],
+  ["settings", "#/settings", ".settings-layout"],
+];
+const SCAN_NAMES = String.raw`
+  const words = (value) => String(value ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const shown = (node) => node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && !node.closest('[aria-hidden="true"], [inert], .sr-only');
+  const offenders = [];
+  let scanned = 0;
+  for (const control of [...document.querySelectorAll("button[aria-label], a[aria-label]")].filter(shown)) {
+    scanned += 1;
+    const name = control.getAttribute("aria-label");
+    const walker = document.createTreeWalker(control, NodeFilter.SHOW_TEXT);
+    const texts = [];
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      const skipped = parent.closest('[aria-hidden="true"], [role="img"], .sr-only');
+      if ((skipped && control.contains(skipped)) || !words(node.textContent) || !shown(parent)) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const box = range.getBoundingClientRect();
+      if (box.width >= 1 && box.height >= 1) texts.push(node.textContent.trim());
+    }
+    if (!texts.length) continue;
+    const missing = texts.filter((text) => !words(name).includes(words(text)));
+    if (missing.length) offenders.push({ name, missing });
+  }
+  const unnamed = [...document.querySelectorAll('[role="img"]')]
+    .filter((node) => !node.closest('[aria-hidden="true"]'))
+    .filter((node) => {
+      const labelled = (node.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join("");
+      return !(labelled || node.getAttribute("aria-label") || node.getAttribute("title") || "").trim();
+    })
+    .map((node) => node.outerHTML.slice(0, 160));
+  return { scanned, offenders, unnamed };`;
 
 const q = (value) => JSON.stringify(value);
 const snapshot = (page) => fixtureCall(page, "snapshot");
@@ -232,7 +305,7 @@ async function narrowPlayer(page, check, trace, artifactDir) {
       await sleep(250);
       const favorite = await waitFor(
         page,
-        `document.querySelector('.player-track button[aria-label="Favorite"], .player-track button[aria-label="Undo Favorite"]')`,
+        `document.querySelector('.player-track button[aria-label="Favorite"], .player-track button[aria-label="Undo favorite"]')`,
         5000,
       );
       const boxes = await readPage(
@@ -242,7 +315,7 @@ async function narrowPlayer(page, check, trace, artifactDir) {
            return { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
          };
          const visible = (node) => node.getClientRects().length > 0 && getComputedStyle(node).display !== "none";
-         const favorite = document.querySelector('.player-track button[aria-label="Favorite"], .player-track button[aria-label="Undo Favorite"]');
+         const favorite = document.querySelector('.player-track button[aria-label="Favorite"], .player-track button[aria-label="Undo favorite"]');
          const title = document.querySelector(".player-bar .player-track-copy strong");
          const actions = [...document.querySelectorAll(".player-actions button")].filter(visible);
          const transport = document.querySelector(".transport-controls");
@@ -396,11 +469,7 @@ async function activeRow(page, check, trace, artifactDir) {
       `document.querySelector('.player-bar .player-track-copy strong')`,
       10_000,
     );
-    const toggled = await page.evaluate(`
-      if (!document.querySelector("aside.queue-drawer")) {
-        document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-      }
-      return true;`);
+    const toggled = await openQueueDrawer(page);
     const shown = await waitFor(
       page,
       `document.querySelector('.queue-row-shell.is-active .queue-row')`,
@@ -501,6 +570,54 @@ async function tabInside(page, dialogSelector, presses) {
   return { leaks, distinct: seen.size };
 }
 
+const pressEnter = (page) =>
+  pressKey(page, "Enter", { code: "Enter", keyCode: 13, text: "\r" });
+
+/** Opens a license entry from the search field and scrolls its text by key. */
+async function licenseEntries(page) {
+  const search = `document.querySelector(".licenses-dialog input[type='search']")`;
+  await page.evaluate(`${search}?.focus(); return true;`);
+  await pressTab(page);
+  const onSummary = await readPage(
+    page,
+    `return document.activeElement?.tagName === "SUMMARY";`,
+  );
+  await pressEnter(page);
+  const expanded = await waitFor(
+    page,
+    `document.activeElement?.parentElement?.open === true`,
+    3000,
+  );
+  await pressTab(page);
+  const onText = await readPage(
+    page,
+    `const active = document.activeElement;
+     return active?.tagName === "PRE" && active.closest("details")?.open === true;`,
+  );
+  const scrollable = await readPage(
+    page,
+    `const active = document.activeElement;
+     return active.scrollHeight > active.clientHeight;`,
+  );
+  await pressKey(page, "ArrowDown", { keyCode: 40 });
+  const scrolled =
+    !scrollable ||
+    (await waitFor(page, `document.activeElement.scrollTop > 0`, 3000));
+  await pressTab(page, true);
+  await pressEnter(page);
+  // Backwards from the first control lands on the last, closed, entry.
+  await page.evaluate(
+    `document.querySelector('.licenses-dialog [aria-label="Close licenses"]')?.focus(); return true;`,
+  );
+  await pressTab(page, true);
+  const onLast = await readPage(
+    page,
+    `const all = document.querySelectorAll(".licenses-dialog summary");
+     return document.activeElement === all[all.length - 1];`,
+  );
+  return { onSummary, expanded, onText, scrollable, scrolled, onLast };
+}
+
 async function licensesCheck(page, check, trace, artifactDir) {
   await runCheck(check, trace, CHECKS.licenses, async () => {
     const parts = {};
@@ -524,6 +641,7 @@ async function licensesCheck(page, check, trace, artifactDir) {
       10_000,
     );
     parts.tab = await tabInside(page, ".licenses-dialog", 30);
+    parts.entries = await licenseEntries(page);
     await pressEscape(page);
     parts.closed = await waitFor(
       page,
@@ -574,6 +692,11 @@ async function licensesCheck(page, check, trace, artifactDir) {
         parts.opened &&
         parts.loaded &&
         tabOk &&
+        parts.entries.onSummary &&
+        parts.entries.expanded &&
+        parts.entries.onText &&
+        parts.entries.scrolled &&
+        parts.entries.onLast &&
         parts.closed &&
         parts.focusReturned &&
         failureOk,
@@ -653,14 +776,14 @@ async function modalsCheck(page, check, trace) {
         },
       },
       {
-        name: "Get Info",
+        name: "Get info",
         dialog: ".song-info-dialog",
         open: async (detail) => {
           await fixtureCall(page, "reset");
           await openHomeSettled(page);
           detail.opener = await focusOpener(page, REFRESH_HOME);
           // The menu is anchored to a button, as the app's own card and row
-          // action buttons anchor it (requestContextMenu), so Get Info returns
+          // action buttons anchor it (requestContextMenu), so Get info returns
           // focus to that button.
           await fixtureCall(page, "selectContext", ["get-info-song"]);
           await page.evaluate(`
@@ -772,6 +895,229 @@ async function modalsCheck(page, check, trace) {
     return {
       passed: Object.values(results).every((item) => item.passed),
       detail: results,
+    };
+  });
+}
+
+const NOW_PLAYING = `document.querySelector(".now-playing")`;
+
+/** Queues and plays the Playing Next songs. */
+function playUpNext(page) {
+  return page.evaluate(`
+    const music = window.MusicKit.getInstance();
+    await music.setQueue({ songs: ${q(UP_NEXT_IDS)} });
+    await music.play();
+    return true;`);
+}
+
+async function stackedDialogs(page, check, trace) {
+  await runCheck(check, trace, CHECKS.stacked, async () => {
+    const detail = {};
+    await fixtureCall(page, "reset");
+    await playUpNext(page);
+    await waitFor(
+      page,
+      `document.querySelector('.player-artwork-button:not(:disabled)')`,
+      10_000,
+    );
+    await page.evaluate(
+      `document.querySelector('.player-artwork-button').click(); return true;`,
+    );
+    detail.opened = await waitFor(
+      page,
+      `${NOW_PLAYING}?.contains(document.activeElement)`,
+    );
+    await pressKey(page, "?", {
+      code: "Slash",
+      keyCode: 191,
+      modifiers: 8,
+      text: "?",
+    });
+    detail.overlay = await waitFor(
+      page,
+      `document.querySelector(".shortcut-overlay")?.contains(document.activeElement)`,
+    );
+    detail.overlayTab = await tabInside(page, ".shortcut-overlay", 4);
+    await pressEscape(page);
+    detail.overlayOnly = await waitFor(
+      page,
+      `!document.querySelector(".shortcut-overlay") && ${NOW_PLAYING}`,
+    );
+    await page.evaluate(`
+      window.dispatchEvent(new CustomEvent("arlet:playlist-dialog", { detail: { mode: "create", tracks: [] } }));
+      return true;`);
+    detail.form = await waitFor(
+      page,
+      `document.querySelector(".playlist-dialog-form")?.contains(document.activeElement)`,
+    );
+    detail.formTab = await tabInside(page, ".playlist-dialog", 8);
+    await pressEscape(page);
+    detail.formOnly = await waitFor(
+      page,
+      `!document.querySelector(".playlist-dialog") && ${NOW_PLAYING}`,
+    );
+    await closeOverlays(page);
+    return {
+      passed:
+        detail.opened &&
+        detail.overlay &&
+        detail.overlayTab.leaks.length === 0 &&
+        detail.overlayOnly &&
+        detail.form &&
+        detail.formTab.leaks.length === 0 &&
+        detail.formTab.distinct >= 5 &&
+        detail.formOnly,
+      detail,
+    };
+  });
+}
+
+const MORE_BUTTONS = `[...document.querySelectorAll(".queue-drawer .queue-row-more")]`;
+
+/** Opens a queue row's menu from its More button and picks one item. */
+async function pickFromRow(page, place, item) {
+  await page.evaluate(
+    `const button = ${MORE_BUTTONS}[${place}];
+     button?.focus();
+     button?.click();
+     window.__uiAuditOpener = button;
+     return true;`,
+  );
+  const node = `document.querySelector('.context-menu [data-menu-item="${item}"]')`;
+  if (!(await waitFor(page, node))) return false;
+  await page.evaluate(`${node}.click(); return true;`);
+  return waitFor(page, `!document.querySelector(".context-menu")`);
+}
+
+async function menuFocus(page, check, trace) {
+  await runCheck(check, trace, CHECKS.menuFocus, async () => {
+    const detail = {};
+    await fixtureCall(page, "reset");
+    await playUpNext(page);
+    detail.drawer = await openQueueDrawer(page);
+    await waitFor(page, `${MORE_BUTTONS}.length >= 3`);
+    detail.picked = await pickFromRow(page, 1, "favorite");
+    detail.kept = await waitFor(
+      page,
+      `document.activeElement === window.__uiAuditOpener`,
+      3000,
+    );
+    // Toggle back, so the rating is as it was.
+    await pickFromRow(page, 1, "favorite");
+    const before = await readPage(
+      page,
+      `return ${MORE_BUTTONS}.map((node) => node.getAttribute("aria-label"));`,
+    );
+    detail.removed = await pickFromRow(page, 1, "remove-from-queue");
+    detail.next = await waitFor(
+      page,
+      `${MORE_BUTTONS}.length === ${before.length - 1} && document.activeElement === ${MORE_BUTTONS}[1] && document.activeElement.getAttribute("aria-label") === ${q(before[2] ?? null)}`,
+      8000,
+    );
+    detail.active = await readPage(
+      page,
+      `const describe = ${DESCRIBE}; return describe(document.activeElement);`,
+    );
+    await page.evaluate(`
+      window.__uiAuditOpener = undefined;
+      document.querySelector('.queue-drawer button[aria-label="Close Playing Next"]')?.click();
+      return true;`);
+    await waitFor(page, `!document.querySelector(".queue-drawer")`);
+    return {
+      passed:
+        detail.drawer &&
+        detail.picked &&
+        detail.kept &&
+        detail.removed &&
+        detail.next,
+      detail,
+    };
+  });
+}
+
+async function menuSearch(page, check, trace) {
+  await runCheck(check, trace, CHECKS.menuSearch, async () => {
+    const ready = await openHomeSettled(page);
+    await page.evaluate(`
+      document.querySelector(".content-scroll").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 300, clientY: 200 }));
+      return true;`);
+    const item = `document.querySelector('.context-menu [data-menu-item="search"]')`;
+    const offered = await waitFor(page, item);
+    if (offered) await page.evaluate(`${item}.click(); return true;`);
+    const focused = await waitFor(
+      page,
+      `location.hash.startsWith("#/search") && document.activeElement?.matches(".search-form input")`,
+    );
+    return { passed: ready && offered && focused, detail: { ready, focused } };
+  });
+}
+
+const INFO_SONG = "/songs/1700000001";
+
+async function releaseDate(page, check, trace) {
+  await runCheck(check, trace, CHECKS.releaseDate, async () => {
+    await fixtureCall(page, "reset");
+    await openHomeSettled(page);
+    // Apple also gives a year alone or a year and month.
+    await page.evaluate(`
+      const api = window.MusicKit.getInstance().api;
+      const native = api.music;
+      window.__uiAuditDate = { api, native, value: null };
+      api.music = async (path, query, options) => {
+        const result = await native(path, query, options);
+        const value = window.__uiAuditDate?.value;
+        const song = result?.data?.data?.[0];
+        if (value && String(path).includes(${q(INFO_SONG)}) && song) song.attributes.releaseDate = value;
+        return result;
+      };
+      return true;`);
+    const cases = [];
+    try {
+      const expected = await readPage(
+        page,
+        `const format = (options, time) => new Intl.DateTimeFormat(undefined, { ...options, timeZone: "UTC" }).format(time);
+         return [
+           [null, format({ year: "numeric", month: "long", day: "numeric" }, Date.UTC(2026, 2, 1))],
+           ["2019-05", format({ year: "numeric", month: "long" }, Date.UTC(2019, 4, 1))],
+           ["2019", "2019"],
+         ];`,
+      );
+      for (const [value, text] of expected) {
+        await page.evaluate(
+          `window.__uiAuditDate.value = ${q(value)}; return true;`,
+        );
+        await fixtureCall(page, "selectContext", ["get-info-song"]);
+        const item = `document.querySelector('.context-menu [data-menu-item="get-info"]')`;
+        await waitFor(page, item);
+        await page.evaluate(`${item}?.click(); return true;`);
+        await waitFor(
+          page,
+          `document.querySelector(".song-info-dialog .song-info-row")`,
+          10_000,
+        );
+        const shown = await readPage(
+          page,
+          `return [...document.querySelectorAll(".song-info-dialog .song-info-row")]
+             .find((row) => row.querySelector("dt").textContent === "Release date")
+             ?.querySelector("dd").textContent ?? null;`,
+        );
+        cases.push({ value, expected: text, shown });
+        await closeOverlays(page);
+        await waitFor(page, `!document.querySelector(".song-info-dialog")`);
+      }
+    } finally {
+      await page.evaluate(`
+        const patched = window.__uiAuditDate;
+        if (patched) patched.api.music = patched.native;
+        delete window.__uiAuditDate;
+        return true;`);
+      await closeOverlays(page);
+    }
+    return {
+      passed:
+        cases.length === 3 &&
+        cases.every((item) => item.shown === item.expected),
+      detail: { cases },
     };
   });
 }
@@ -1033,9 +1379,7 @@ async function textSize(page, check, trace) {
         open: async () => {
           await go(page, "#/home");
           await openHome(page);
-          await page.evaluate(
-            `if (!document.querySelector("aside.queue-drawer")) document.querySelector('button[aria-label="Toggle Playing Next"]')?.click(); return true;`,
-          );
+          await openQueueDrawer(page);
           return waitFor(
             page,
             `document.querySelector("aside.queue-drawer .queue-row")`,
@@ -1124,6 +1468,96 @@ async function contentWidth(page, check, trace) {
   });
 }
 
+async function accessibleNames(page, check, trace) {
+  await runCheck(check, trace, CHECKS.names, async () => {
+    const scans = {};
+    const notReady = [];
+    const scan = async (name, ready) => {
+      if (
+        !(await waitFor(
+          page,
+          `document.querySelector(${q(ready)}) && !document.querySelector(".skeleton-status")`,
+          10_000,
+        ))
+      ) {
+        notReady.push(name);
+      }
+      await sleep(400);
+      scans[name] = await readPage(page, SCAN_NAMES);
+    };
+    const chooseTimer = async (label) => {
+      await page.evaluate(
+        `document.querySelector(".sleep-timer-button")?.click(); return true;`,
+      );
+      await waitFor(page, `document.querySelector(".sleep-timer-menu")`, 3000);
+      await page.evaluate(`
+        [...document.querySelectorAll(".sleep-timer-menu button")]
+          .find((item) => item.textContent.trim() === ${q(label)})?.click();
+        return true;`);
+    };
+    const baseWidth = await readPage(page, "return window.innerWidth;");
+    try {
+      await fixtureCall(page, "reset");
+      await page.evaluate(`
+        const music = window.MusicKit.getInstance();
+        await music.setQueue({ songs: ${q(UP_NEXT_IDS)} });
+        await music.play();
+        return true;`);
+      await waitFor(
+        page,
+        `document.querySelector(".player-artwork-button:not(:disabled)")`,
+        10_000,
+      );
+      // An armed timer gives its button visible text.
+      await chooseTimer("End of song");
+      for (const [name, hash, ready] of NAME_PAGES) {
+        await go(page, hash);
+        await scan(name, ready);
+      }
+      await openQueueDrawer(page);
+      await scan("playingNext", ".queue-drawer .queue-row");
+      await page.evaluate(`
+        document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+        document.querySelector(".player-artwork-button").click();
+        return true;`);
+      await scan("nowPlaying", ".now-playing .now-playing-queue");
+      await closeOverlays(page);
+      await page.evaluate(
+        `document.querySelector("[data-mini-player-toggle]")?.click(); return true;`,
+      );
+      await scan("miniPlayer", ".mini-player");
+    } finally {
+      await page.evaluate(
+        `document.querySelector("[data-mini-expand]")?.click(); return true;`,
+      );
+      await waitFor(
+        page,
+        `document.querySelector(".app-shell") && Math.abs(window.innerWidth - ${baseWidth}) <= 2`,
+        10_000,
+      );
+      await chooseTimer("Off");
+    }
+    const offenders = Object.entries(scans).flatMap(([page, result]) =>
+      result.offenders.map((offender) => ({ page, ...offender })),
+    );
+    const unnamed = Object.entries(scans).flatMap(([page, result]) =>
+      result.unnamed.map((html) => ({ page, html })),
+    );
+    const empty = Object.entries(scans)
+      .filter(([, result]) => result.scanned === 0)
+      .map(([name]) => name);
+    return {
+      passed:
+        Object.keys(scans).length === NAME_PAGES.length + 3 &&
+        !notReady.length &&
+        !empty.length &&
+        !offenders.length &&
+        !unnamed.length,
+      detail: { offenders, unnamed, notReady, empty },
+    };
+  });
+}
+
 async function readyForNext(page, check, trace, baseline) {
   let detail;
   let passed = false;
@@ -1185,7 +1619,7 @@ export async function runUiAudit({ page, check, artifactDir, logDir }) {
   const trace = {};
   const baseline = await readPage(page, `return { width: window.innerWidth };`);
   try {
-    await fixtureCall(page, "reset");
+    await leaveNoParkedQueue(page);
     await upNextGaps(page, check, trace, artifactDir);
     await narrowPlayer(page, check, trace, artifactDir);
     await shelfWidths(page, check, trace, artifactDir);
@@ -1194,12 +1628,17 @@ export async function runUiAudit({ page, check, artifactDir, logDir }) {
     await searchTab(page, check, trace);
     await licensesCheck(page, check, trace, artifactDir);
     await modalsCheck(page, check, trace);
+    await stackedDialogs(page, check, trace);
+    await menuFocus(page, check, trace);
+    await menuSearch(page, check, trace);
+    await releaseDate(page, check, trace);
     await homeStatus(page, check, trace, artifactDir);
     await homeRetry(page, check, trace);
     await labelMore(page, check, trace);
     await mediaLog(page, check, trace, logDir);
     await textSize(page, check, trace);
     await contentWidth(page, check, trace);
+    await accessibleNames(page, check, trace);
   } finally {
     await readyForNext(page, check, trace, baseline);
     const fixture = await snapshot(page).catch((error) => ({

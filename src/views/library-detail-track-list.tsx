@@ -62,7 +62,7 @@ export function TrackList({
             "data-context-parent-source": parentSource,
             "data-context-parent-index": String(index),
           }}
-          selected={selection.isSelected(item.id)}
+          selected={selection.isSelected(index)}
           onSelect={selection.handleClick}
         />
       )}
@@ -73,7 +73,7 @@ export function TrackList({
       <>
         <section
           className="library-list-panel"
-          aria-label="Tracks"
+          aria-label="Songs"
           ref={selection.setPanel}
           onKeyDown={selection.onKeyDown}
         >

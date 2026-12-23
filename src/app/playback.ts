@@ -11,7 +11,10 @@ import {
   settleSeek,
   setRepeatMode as setMusicRepeatMode,
   setAutoplayEnabled,
+  SET_QUEUE_WAIT_MS,
+  setProviderQueue,
   setShuffleMode as setMusicShuffleMode,
+  settledWithin,
   setVolume as setMusicVolume,
   skipToNext,
   skipToPrevious,
@@ -69,10 +72,20 @@ import {
   sameTrackIds,
   type ControllerContext,
 } from "./controller-support.ts";
-import { createPlayRequests, createPlayTracks } from "./playback-play.ts";
+import {
+  type BeforePlay,
+  createPlayRequests,
+  createPlayTracks,
+  rememberBeforePlay,
+  restoreBeforePlay,
+} from "./playback-play.ts";
 import { createQueueInsert } from "./playback-insert.ts";
 import { createQueueContinuation } from "./queue-continuation.ts";
-import { beginQueueSetup, waitForCleanClear } from "./queue-setup.ts";
+import {
+  beginQueueSetup,
+  stationShuffle,
+  waitForCleanClear,
+} from "./queue-setup.ts";
 import { isUpdateRequired } from "../platform/min-version.ts";
 
 /**
@@ -91,6 +104,10 @@ export interface PlaybackSession {
   // aborts if another setup claims the provider before its calls land.
   queueSetupGeneration: number;
   queueSetup: Promise<void> | undefined;
+  // What the app showed before the Play being set up, to return to if it
+  // fails, and how many plays have failed.
+  beforePlay: BeforePlay | undefined;
+  playFailures: number;
   // Provider calls of a Clean clear still running. A Play waits for them so
   // its older empty setQueue cannot land after the new Play's queue.
   cleanClear: Promise<void> | undefined;
@@ -102,7 +119,6 @@ export interface PlaybackSession {
   // generation drops a pending refill for a queue that has been replaced.
   queueRest: Track[];
   restGeneration: number;
-  refilling: boolean;
   // Last song this playlist added. If the queue no longer holds it, the
   // queue was replaced elsewhere and the rest must not be appended.
   restAnchor: Track | undefined;
@@ -128,8 +144,6 @@ export interface PlaybackSession {
   labeledQueue: readonly Track[] | undefined;
   // Shuffle toggles run one after another, each reading what the last left.
   shuffleChain: Promise<void>;
-  // The refill in flight, if any, so a toggle can wait for it.
-  refillSettled: Promise<void> | undefined;
 }
 
 /** The controller context plus the one shared playback session. */
@@ -150,7 +164,7 @@ const STATION_SHUFFLE_MESSAGE =
 const STATION_REPEAT_MESSAGE =
   "Repeat isn't available while a station is playing.";
 const STATION_CLEAR_MESSAGE =
-  "Clear Up Next isn't available while a station is playing.";
+  "Clear Playing Next isn't available while a station is playing.";
 const AUTOPLAY_MODE_MESSAGE =
   "Shuffle and Repeat aren't available while an Autoplay song is playing.";
 
@@ -164,10 +178,11 @@ export function createPlayback(context: ControllerContext) {
     pauseListeners: new Set<() => void>(),
     queueSetupGeneration: 0,
     queueSetup: undefined,
+    beforePlay: undefined,
+    playFailures: 0,
     cleanClear: undefined,
     queueRest: [],
     restGeneration: 0,
-    refilling: false,
     restAnchor: undefined,
     startHistory: [],
     historyAnchor: undefined,
@@ -179,7 +194,6 @@ export function createPlayback(context: ControllerContext) {
     occurrences: [],
     labeledQueue: undefined,
     shuffleChain: Promise.resolve(),
-    refillSettled: undefined,
   };
   const shared: PlaybackContext = { ...context, session };
   const subscriptions: Array<() => void> = [];
@@ -354,7 +368,7 @@ export function createPlayback(context: ControllerContext) {
     if (autoplayPlaying()) throw new Error(AUTOPLAY_MODE_MESSAGE);
     const current = readPlaybackModes(instance);
     if (!current.capabilities.repeat) {
-      throw new Error("Repeat is not available in this MusicKit runtime.");
+      throw new Error("Repeat is not available right now.");
     }
     if (!setMusicRepeatMode(instance, mode)) {
       setPlaybackModes({
@@ -363,7 +377,7 @@ export function createPlayback(context: ControllerContext) {
           repeat: false,
         }),
       });
-      throw new Error("Repeat could not be changed in this MusicKit runtime.");
+      throw new Error("Repeat could not be changed right now.");
     }
     syncPlaybackModes(instance);
   };
@@ -379,8 +393,9 @@ export function createPlayback(context: ControllerContext) {
           shuffle: false,
         }),
       });
-      throw new Error("Shuffle is not available in this MusicKit runtime.");
+      throw new Error("Shuffle is not available right now.");
     }
+    stationShuffle.delete(instance);
     syncPlaybackModes(instance);
   };
 
@@ -389,6 +404,7 @@ export function createPlayback(context: ControllerContext) {
 
   const cancelPendingPlayback = (): void => {
     session.playIntent += 1;
+    session.beforePlay = undefined;
   };
 
   const pausePlayback = (): void => {
@@ -418,13 +434,44 @@ export function createPlayback(context: ControllerContext) {
     shared,
     continuation,
     requests,
+    { syncModes: syncPlaybackModes },
   );
   // This is the shared entry point for collection, restore, retry, and queue
   // navigation plays, so one gate covers every path into MusicKit setQueue.
   const playTracks: typeof startTracks = (...args) =>
     isUpdateRequired() ? Promise.resolve(undefined) : startTracks(...args);
-  const insert = createQueueInsert(shared, { playTracks });
+  const insert = createQueueInsert(shared, {
+    playTracks,
+    playLast: continuation.playLast,
+  });
   const { insertTracks } = insert;
+
+  // A handed-off queue already holds the songs that were still waiting, so
+  // they are no longer counted or added.
+  let handedOff = false;
+  watch(() => {
+    const released = getState().playback.pendingRestore?.released === true;
+    const parkedNow = released && !handedOff;
+    handedOff = released;
+    if (parkedNow) clearContinuation({ keepPages: true });
+  });
+
+  /**
+   * Queue commands wait for a Play still being set up, so they act on the queue
+   * the user will hear. False when that Play failed or a newer one replaced it.
+   */
+  const afterPlaySetup = async (): Promise<boolean> => {
+    const generation = session.queueSetupGeneration;
+    const failures = session.playFailures;
+    while (session.queueSetup) await session.queueSetup;
+    // The Play's first refill starts with its setup, and goes in first.
+    await settledWithin(continuation.settleRefills(), SET_QUEUE_WAIT_MS);
+    return (
+      session.queueSetupGeneration === generation &&
+      session.playFailures === failures &&
+      getState().playback.queue.length > 0
+    );
+  };
 
   /** A user edit or a station ends the collection the queue was built from. */
   const breakCollection = (): void => {
@@ -476,30 +523,31 @@ export function createPlayback(context: ControllerContext) {
     const anchor = session.restAnchor ?? lastUserSong(queue);
     const listLength = session.collection.length;
     setRest([]);
-    session.refilling = true;
     let inserted = false;
     let bigList = false;
-    try {
-      if (listLength <= MAX_QUEUE_LENGTH) {
-        if (adds.length > 0) {
-          // Before the shuffle, so MusicKit shuffles the whole list at once.
-          await insert.insertTracks("playLater", adds, { quiet: true });
-          inserted = true;
+    let superseded = false;
+    await continuation.holdRefills(async () => {
+      try {
+        if (listLength <= MAX_QUEUE_LENGTH) {
+          if (adds.length > 0) {
+            // Before the shuffle, so MusicKit shuffles the whole list at once.
+            await insert.insertTracks("playLater", adds, { quiet: true });
+            inserted = true;
+          }
+          superseded = session.playIntent !== intent;
+          await setShuffleModeNow("songs");
+        } else {
+          await setShuffleModeNow("songs");
+          setRest(shuffledCopy(adds), anchor);
+          bigList = true;
         }
-        if (session.playIntent !== intent) return setShuffleModeNow("songs");
-        await setShuffleModeNow("songs");
-      } else {
-        await setShuffleModeNow("songs");
-        setRest(shuffledCopy(adds), anchor);
-        bigList = true;
+      } catch (error) {
+        if (!inserted && !superseded) setRest(rest, anchor);
+        breakCollection();
+        throw error;
       }
-    } catch (error) {
-      if (!inserted) setRest(rest, anchor);
-      breakCollection();
-      throw error;
-    } finally {
-      session.refilling = false;
-    }
+    });
+    if (superseded) return;
     session.startHistory = [];
     session.historyAnchor = undefined;
     if (!syncMusicKitQueue(instance)) breakCollection();
@@ -536,7 +584,17 @@ export function createPlayback(context: ControllerContext) {
     // not the true membership, and the recorded occurrence is the true one.
     const playingBefore = session.occurrences[before.queueIndex] ?? -1;
     const playingTrack = before.queue[before.queueIndex];
-    const queuedBefore = before.queue.filter((track) => !track.autoplay);
+    // Songs before a resumed Play's start are in Arlet's history, not in
+    // MusicKit's queue, and are still part of the run.
+    const history =
+      before.queue[0] !== undefined &&
+      isSameTrack(before.queue[0], session.historyAnchor)
+        ? session.startHistory
+        : [];
+    const queuedBefore = [
+      ...history,
+      ...before.queue.filter((track) => !track.autoplay),
+    ];
     const restBefore = [...session.queueRest];
     if (playingBefore < 0) {
       breakCollection();
@@ -586,64 +644,101 @@ export function createPlayback(context: ControllerContext) {
     // Set by the plan, which runs against the provider queue as it reads
     // after the shuffle went off.
     const result: { order?: RestoreOrder } = {};
-    // Set only now: a refill that was in flight clears the flag as it lands.
-    session.refilling = true;
-    try {
-      setRest([]);
-      await editQueueLogged(
-        "Queue restore failed",
-        instance,
-        (queue, current) => {
-          const restored = planRestoreOrder({
-            collection,
-            playing,
-            queued,
-            rest,
-            autoplay,
-            provider: queue,
-            providerIndex: current,
-          });
-          result.order = restored?.order;
-          return restored?.plan;
-        },
-      );
-      if (session.playIntent !== intent) return;
-      const applied = result.order;
-      if (!applied) {
+    await continuation.holdRefills(async () => {
+      try {
+        setRest([]);
+        await editQueueLogged(
+          "Queue restore failed",
+          instance,
+          (queue, current) => {
+            const restored = planRestoreOrder({
+              collection,
+              playing,
+              queued,
+              rest,
+              autoplay,
+              provider: queue,
+              providerIndex: current,
+            });
+            result.order = restored?.order;
+            return restored?.plan;
+          },
+        );
+        if (session.playIntent !== intent) return;
+        const applied = result.order;
+        if (!applied) {
+          breakCollection();
+          return;
+        }
+        const now = getState().playback;
+        session.startHistory = applied.startHistory;
+        session.historyAnchor = now.queue[0];
+        session.repeatPass = undefined;
+        session.occurrences = labelOccurrences(
+          collection,
+          now.queue,
+          now.queueIndex,
+          applied.occurrences,
+          playing,
+        );
+        setRest(applied.rest, lastUserSong(now.queue));
+      } catch (error) {
+        if (session.playIntent === intent) setRest(rest, anchor);
         breakCollection();
-        return;
+        throw error;
       }
-      const now = getState().playback;
-      session.startHistory = applied.startHistory;
-      session.historyAnchor = now.queue[0];
-      session.repeatPass = undefined;
-      session.occurrences = labelOccurrences(
-        collection,
-        now.queue,
-        now.queueIndex,
-        applied.occurrences,
-        playing,
-      );
-      setRest(applied.rest, lastUserSong(now.queue));
-    } catch (error) {
-      if (session.playIntent === intent) setRest(rest, anchor);
-      breakCollection();
-      throw error;
-    } finally {
-      session.refilling = false;
-    }
+    });
     maybeRefillQueue();
+  };
+
+  /**
+   * A parked queue resumes in its saved order, so a shuffle toggle reorders it:
+   * on, the playing song leads the others; off, a handed-off queue goes back to
+   * its collection's order.
+   */
+  const shuffleParkedQueue = async (mode: "off" | "songs"): Promise<void> => {
+    const { queue, queueIndex, pendingRestore } = getState().playback;
+    const labels = session.occurrences;
+    await setShuffleModeNow(mode);
+    const current = queue[queueIndex];
+    if (!current) return;
+    if (mode === "songs") {
+      const others = queue
+        .map((track, position) => ({ track, label: labels[position] ?? -1 }))
+        .filter(
+          (entry, position) => position !== queueIndex && !entry.track.autoplay,
+        );
+      const next = [
+        { track: current, label: labels[queueIndex] ?? -1 },
+        ...shuffledCopy(others),
+      ];
+      session.occurrences = next.map((entry) => entry.label);
+      setQueueSnapshot(
+        next.map((entry) => entry.track),
+        0,
+        false,
+      );
+      return;
+    }
+    const playing = labels[queueIndex] ?? -1;
+    if (!pendingRestore?.released || !session.collectionIntact || playing < 0) {
+      return;
+    }
+    // The collection also holds the pages that arrived while parked.
+    clearContinuation({ keepPages: true });
+    session.occurrences = session.collection.map((_, position) => position);
+    setQueueSnapshot([...session.collection], playing, false);
   };
 
   /** One shuffle toggle, with the collection kept when it can be. */
   const toggleShuffle = async (mode: "off" | "songs"): Promise<void> => {
     const instance = requireMusic();
-    if (
-      !collectionUsable() ||
-      readPlaybackModes(instance).shuffleMode === mode
-    ) {
-      return setShuffleModeNow(mode);
+    const unchanged = readPlaybackModes(instance).shuffleMode === mode;
+    const { pendingRestore } = getState().playback;
+    if (!unchanged && pendingRestore && !pendingRestore.station) {
+      return shuffleParkedQueue(mode);
     }
+    if (!collectionUsable() || unchanged) return setShuffleModeNow(mode);
     if (mode === "songs") return shuffleOnCollection(instance);
     return shuffleOffCollection(instance);
   };
@@ -767,8 +862,12 @@ export function createPlayback(context: ControllerContext) {
     const providerClear = (async (): Promise<void> => {
       try {
         await instance?.stop();
-        if (!isCurrent()) return;
-        await instance?.setQueue({ songs: [] });
+        if (!isCurrent() || !instance) return;
+        await setProviderQueue(instance, { songs: [] }, () => {
+          if (!isCurrent()) {
+            throw new Error("Queue request is no longer current.");
+          }
+        });
       } catch (error) {
         if (isCurrent()) {
           log(`Clearing a Clean-filtered queue failed: ${errorMessage(error)}`);
@@ -803,7 +902,7 @@ export function createPlayback(context: ControllerContext) {
 
   const enforceCleanQueue = (): Promise<void> => {
     if (cleanQueueWork) return cleanQueueWork;
-    const work = (async (): Promise<void> => {
+    const enforce = async (): Promise<void> => {
       if (getState().settings.explicitContent !== "clean") return;
       const instance = getMusic();
       if (session.station !== undefined) {
@@ -825,7 +924,7 @@ export function createPlayback(context: ControllerContext) {
       ) {
         if (await clearForNoCleanTrack(instance)) {
           reportNotice(
-            "Clean stopped playback because MusicKit autoplay could not be disabled.",
+            "Clean stopped playback because Autoplay could not be turned off.",
           );
         }
         return;
@@ -891,9 +990,8 @@ export function createPlayback(context: ControllerContext) {
         );
       if (alreadyVerified) return;
 
+      const currentSurvived = result.originalIndices[startIndex] === full.index;
       if (before.pendingRestore) {
-        const currentSurvived =
-          result.originalIndices[startIndex] === full.index;
         setQueueSnapshot(result.tracks, startIndex, false);
         session.queueRest = [];
         session.restAnchor = undefined;
@@ -920,6 +1018,10 @@ export function createPlayback(context: ControllerContext) {
         await playTracks(result.tracks, startIndex, undefined, {
           keepOrder: true,
           startPaused: !resumePlayback,
+          sameList: true,
+          resumeSeconds: currentSurvived
+            ? getState().playback.positionSeconds
+            : 0,
         });
         cleanResumeIntent = undefined;
         return;
@@ -959,7 +1061,12 @@ export function createPlayback(context: ControllerContext) {
         }
       }
       cleanResumeIntent = undefined;
-    })();
+    };
+    // Pages that arrive meanwhile would be lost with the queue being replaced.
+    const work =
+      getState().settings.explicitContent === "clean"
+        ? continuation.holdPages(enforce)
+        : enforce();
     cleanQueueWork = work;
     const retryIfNeeded = (): void => {
       if (cleanQueueWork === work) cleanQueueWork = undefined;
@@ -1019,6 +1126,11 @@ export function createPlayback(context: ControllerContext) {
       const id = station.id.trim();
       if (!url && !id) throw new Error("This station cannot be played.");
       const instance = requireMusic();
+      // Read before the station replaces the songs queue that holds it.
+      const userShuffle =
+        stationShuffle.get(instance) ??
+        readPlaybackModes(instance).shuffleMode === "songs";
+      const before = rememberBeforePlay(session);
       const request = beginPlayRequest(instance);
       if (!request.shuffleReady) {
         const error = new Error(
@@ -1027,25 +1139,41 @@ export function createPlayback(context: ControllerContext) {
         reportPlayFailure("Station play failed", error);
         throw error;
       }
+      stationShuffle.set(instance, userShuffle);
       clearContinuation();
       breakCollection();
       session.station = station;
       clearPlaybackError();
       setPlaybackStatus("loading");
       const releaseQueueSetup = beginQueueSetup(session);
+      let taken = false;
       try {
         if (session.cleanClear) {
           if (!(await waitForCleanClear(session, request.current))) return;
         }
-        await instance.setQueue(url ? { url } : { station: id });
+        await setProviderQueue(
+          instance,
+          url ? { url } : { station: id },
+          () => {
+            if (!request.current()) {
+              throw new Error("Play request is no longer current.");
+            }
+          },
+        );
+        taken = true;
         await startAudio(instance, request);
+        if (request.current()) session.beforePlay = undefined;
       } catch (error) {
         // A superseded or signed-out station play reports nothing.
         if (!request.current()) return;
-        // The provider never took the station. A later handoff must park the
-        // untouched queue, not label it as a station.
-        session.station = undefined;
+        const status = restoreBeforePlay(session, instance, before, taken);
         reportPlayFailure("Station play failed", error);
+        session.beforePlay = undefined;
+        syncPlaybackModes(instance);
+        if (status) {
+          setPlaybackStatus(status);
+          maybeRefillQueue();
+        }
         throw error;
       } finally {
         releaseQueueSetup();
@@ -1066,9 +1194,20 @@ export function createPlayback(context: ControllerContext) {
       await insertTracks("playLater", tracks);
     },
 
-    async playQueueItem(index: number): Promise<void> {
+    async playQueueItem(row: number): Promise<void> {
       if (pauseIfUpdateRequired()) return;
       const instance = requireMusic();
+      let index = row;
+      if (session.queueSetup) {
+        const clicked = getState().playback.queue[row];
+        if (!(await afterPlaySetup()) || pauseIfUpdateRequired()) return;
+        // The new queue can order its songs differently, as with shuffle.
+        const { queue } = getState().playback;
+        if (clicked && !isSameTrack(queue[row], clicked)) {
+          index = queue.findIndex((track) => isSameTrack(track, clicked));
+          if (index < 0) return;
+        }
+      }
       if (getState().settings.explicitContent === "clean") {
         const before = getState().playback;
         await enforceCleanQueue();
@@ -1116,7 +1255,11 @@ export function createPlayback(context: ControllerContext) {
         if (!request.current()) return;
         if (selected) {
           await startAudio(instance, request);
-          if (request.current()) setQueueSnapshot(snapshot.queue, index);
+          // A refill may have added songs meanwhile, so MusicKit's queue is
+          // read again. A hidden queue keeps the app's latest copy.
+          if (request.current() && !syncMusicKitQueue(instance)) {
+            setQueueSnapshot(getState().playback.queue, index);
+          }
           return;
         }
         // The rebuild drops the songs before the selected one, and replaces
@@ -1129,11 +1272,14 @@ export function createPlayback(context: ControllerContext) {
         const { entries, skipped } = await withResolvableTracks(
           snapshot.queue.slice(index),
           async (attempt) => {
-            if (!request.current()) {
-              throw new Error("Queue request is no longer current.");
-            }
-            await instance.setQueue(
+            await setProviderQueue(
+              instance,
               queueOptionsForTracks(attempt.map((entry) => entry.track)),
+              () => {
+                if (!request.current()) {
+                  throw new Error("Queue request is no longer current.");
+                }
+              },
             );
           },
           request.current,
@@ -1177,6 +1323,7 @@ export function createPlayback(context: ControllerContext) {
       index: number,
       trackId?: string,
     ): Promise<QueueEditTier> {
+      if (session.queueSetup && !(await afterPlaySetup())) return "noop";
       breakCollection();
       return editQueueLogged(
         "Queue remove failed",
@@ -1201,6 +1348,7 @@ export function createPlayback(context: ControllerContext) {
       to: number,
       trackId?: string,
     ): Promise<QueueEditTier> {
+      if (session.queueSetup && !(await afterPlaySetup())) return "noop";
       breakCollection();
       return editQueueLogged(
         "Queue move failed",
@@ -1223,6 +1371,7 @@ export function createPlayback(context: ControllerContext) {
     },
 
     async clearUpNext(): Promise<QueueEditTier> {
+      if (session.queueSetup && !(await afterPlaySetup())) return "noop";
       // A station has no MusicKit queue to edit, so a clear would only fail.
       if (session.station !== undefined) throw new Error(STATION_CLEAR_MESSAGE);
       const instance = requireMusic();
@@ -1230,10 +1379,9 @@ export function createPlayback(context: ControllerContext) {
       // A clear takes ownership from older inserts and queue rebuilds.
       cancelPendingPlayback();
       const clearIntent = session.playIntent;
-      const tier = await editQueueLogged(
-        "Queue clear failed",
-        instance,
-        (queue, current) => planClear(queue, current),
+      // No refill may add songs while the upcoming ones are being removed.
+      const tier = await continuation.holdRefills(() =>
+        editQueueLogged("Queue clear failed", instance, planClear),
       );
       // Clearing Up Next also drops the rest of a capped playlist and any
       // Repeat All pass; a failed clear keeps them. A newer Play owns its
@@ -1328,7 +1476,9 @@ export function createPlayback(context: ControllerContext) {
         throw new Error(STATION_SHUFFLE_MESSAGE);
       if (autoplayPlaying()) throw new Error(AUTOPLAY_MODE_MESSAGE);
       // Toggles run one at a time, so each reads the collection the last left.
-      const toggle = session.shuffleChain.then(() => toggleShuffle(mode));
+      const toggle = session.shuffleChain.then(() =>
+        continuation.holdPages(() => toggleShuffle(mode)),
+      );
       session.shuffleChain = toggle.then(
         () => undefined,
         () => undefined,
@@ -1337,11 +1487,13 @@ export function createPlayback(context: ControllerContext) {
     },
 
     /**
-     * Shuffle for a play about to start. It runs while a station may still be
-     * playing, but the play replaces the station, so the write is allowed.
+     * Shuffle for a play about to start. A playing station ignores the write,
+     * so the play that replaces it applies the mode.
      */
     setShuffleModeForPlay(mode: "off" | "songs"): Promise<void> {
-      return setShuffleModeNow(mode);
+      if (session.station === undefined) return setShuffleModeNow(mode);
+      stationShuffle.set(requireMusic(), mode === "songs");
+      return Promise.resolve();
     },
 
     async cycleRepeatMode(): Promise<void> {
@@ -1366,6 +1518,8 @@ export function createPlayback(context: ControllerContext) {
     async previous(): Promise<void> {
       if (pauseIfUpdateRequired()) return;
       try {
+        if (session.queueSetup && !(await afterPlaySetup())) return;
+        if (pauseIfUpdateRequired()) return;
         const before = getState().playback;
         if (getState().settings.explicitContent === "clean") {
           await enforceCleanQueue();
@@ -1429,6 +1583,7 @@ export function createPlayback(context: ControllerContext) {
           isSameTrack(queue[0], session.historyAnchor);
         if (onStartSong && session.startHistory.length > 0) {
           const history = session.startHistory;
+          // The same list, rebuilt from an earlier song: no new shuffle.
           await playTracks(
             [
               ...history,
@@ -1436,6 +1591,8 @@ export function createPlayback(context: ControllerContext) {
               ...currentRest(queue),
             ],
             history.length - 1,
+            undefined,
+            { keepOrder: true, sameList: true, keepCollection: true },
           );
           return;
         }
@@ -1454,6 +1611,7 @@ export function createPlayback(context: ControllerContext) {
     async next(): Promise<void> {
       if (pauseIfUpdateRequired()) return;
       try {
+        if (session.queueSetup && !(await afterPlaySetup())) return;
         const before = getState().playback;
         if (getState().settings.explicitContent === "clean") {
           await enforceCleanQueue();
@@ -1495,7 +1653,7 @@ export function createPlayback(context: ControllerContext) {
           }
           // The last loaded song: songs still waiting in the rest come in
           // first, so Next moves on as it would mid-list.
-          if (session.queueRest.length > 0 || session.refilling) {
+          if (session.queueRest.length > 0 || continuation.isRefilling()) {
             maybeRefillQueue(true);
             await continuation.settleRefills();
             if (pauseIfUpdateRequired()) return;

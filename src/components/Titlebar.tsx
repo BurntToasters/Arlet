@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   ArrowLeft,
   ArrowRight,
   Bug,
   ChevronDown,
   Check,
+  CircleAlert,
   Database,
+  LoaderCircle,
   LogIn,
   LogOut,
   Menu,
@@ -23,17 +25,21 @@ import {
   useAppSelector,
   useAppSlices,
 } from "../app/context.tsx";
-import { setUiState, type RuntimeAppState } from "../state.ts";
+import { useOnline } from "../app/use-online.ts";
+import { getState, setUiState, type RuntimeAppState } from "../state.ts";
 import {
   closeWindow,
   isWindowMaximized,
   listenWindowResize,
   minimizeWindow,
-  startWindowDrag,
+  beginWindowDragOnMove,
   toggleMaximize,
   bindSnapLayout,
 } from "../platform/window.ts";
 import { IconButton } from "./IconButton.tsx";
+import { storefrontName } from "./Sidebar.tsx";
+import { reportActionError } from "./action-errors.ts";
+import { closeNowPlayingLeavingFullscreen } from "./window-fullscreen.ts";
 
 function readLastRefresh(
   state: Pick<RuntimeAppState, "account" | "library">,
@@ -76,6 +82,8 @@ export function Titlebar(): JSX.Element {
   const [statusOpen, setStatusOpen] = useState(false);
   const showDiagnostics = import.meta.env.DEV;
   const account = state.account;
+  const country = storefrontName(account.storefront);
+  const online = useOnline();
   const lastRefresh = readLastRefresh(state);
 
   useEffect(() => {
@@ -102,7 +110,9 @@ export function Titlebar(): JSX.Element {
     };
   }, []);
 
-  useEffect(() => {
+  // The menu's keys and focus are set up in the commit that opens it: a late
+  // passive effect would take focus back after an item was already chosen.
+  useLayoutEffect(() => {
     if (!statusOpen) return undefined;
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target;
@@ -147,7 +157,7 @@ export function Titlebar(): JSX.Element {
     };
   }, [statusOpen]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!statusOpen) return;
     statusMenu.current
       ?.querySelector<HTMLButtonElement>(
@@ -176,7 +186,7 @@ export function Titlebar(): JSX.Element {
     const target = event.target;
     if (!(target instanceof Element)) return;
     if (target.closest("[data-window-control], [data-no-drag]")) return;
-    runWindowAction(startWindowDrag);
+    beginWindowDragOnMove(event);
   };
 
   const onTitlebarDoubleClick = (
@@ -198,15 +208,22 @@ export function Titlebar(): JSX.Element {
     });
   };
 
+  // The menu item that had focus is gone, so focus returns to the button.
+  const closeStatusMenu = (): void => {
+    setStatusOpen(false);
+    statusButton.current?.focus();
+  };
+
   const runStatusAction = (
     action: (() => Promise<unknown>) | undefined,
   ): void => {
     if (!action) return;
-    setStatusOpen(false);
+    closeStatusMenu();
     void action().catch((error: unknown) => {
       controller.log(
         `Connection menu action failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+      reportActionError(error);
     });
   };
 
@@ -217,7 +234,7 @@ export function Titlebar(): JSX.Element {
   const sessionExpired =
     state.auth.status === "authorized" && state.auth.sessionExpired === true;
   const cancelSignIn = (): void => {
-    setStatusOpen(false);
+    closeStatusMenu();
     controller.cancelSignIn();
   };
   const statusLabel =
@@ -228,27 +245,31 @@ export function Titlebar(): JSX.Element {
           : "Connected"
         : "Ready"
       : state.initialization.status === "error"
-        ? "Offline"
+        ? online
+          ? "Can't connect"
+          : "Offline"
         : "Starting";
+  const statusTone = sessionExpired ? "error" : state.initialization.status;
   const signedInLabel = "Apple Music account";
 
   return (
+    // No data-tauri-drag-region: Tauri would start the drag on the press itself.
     <header
       className="titlebar"
-      data-tauri-drag-region
       onMouseDown={onTitlebarPointer}
       onDblClick={onTitlebarDoubleClick}
     >
       <button
         className="mobile-menu-button icon-button"
         type="button"
-        aria-label="Open navigation"
+        aria-label={sidebarOpen ? "Close navigation" : "Open navigation"}
+        aria-expanded={sidebarOpen}
         onClick={() => setUiState({ sidebarOpen: !sidebarOpen })}
         data-no-drag
       >
         <Menu aria-hidden="true" size={18} strokeWidth={1.9} />
       </button>
-      <div className="titlebar-brand" data-tauri-drag-region>
+      <div className="titlebar-brand">
         <img
           className="brand-mark"
           src={appIconUrl}
@@ -279,14 +300,14 @@ export function Titlebar(): JSX.Element {
           ref={statusButton}
           className="titlebar-status"
           type="button"
-          aria-label="Apple Music connection"
+          aria-label={`${statusLabel}, Apple Music connection`}
           aria-haspopup="menu"
           aria-expanded={statusOpen}
           onClick={() => setStatusOpen((open) => !open)}
           data-no-drag
         >
           <span
-            className={`status-dot status-${state.initialization.status}`}
+            className={`status-dot status-${statusTone}`}
             aria-hidden="true"
           />
           <span>{statusLabel}</span>
@@ -308,24 +329,33 @@ export function Titlebar(): JSX.Element {
                 {sessionExpired
                   ? "Sign in again to keep listening"
                   : state.auth.status === "authorized"
-                    ? account.storefront
-                      ? `${account.storefront} storefront`
-                      : "Connected for this session"
+                    ? (country ?? "Connected for this session")
                     : state.initialization.status === "error"
-                      ? "MusicKit is offline"
+                      ? online
+                        ? "Apple Music couldn't start"
+                        : "You're offline"
                       : "Sign in to sync your library"}
               </small>
             </div>
             <div className="connection-popover-meta">
               <span>
-                <Check aria-hidden="true" size={14} strokeWidth={1.9} />
+                {state.initialization.status === "ready" ? (
+                  <Check aria-hidden="true" size={14} strokeWidth={1.9} />
+                ) : state.initialization.status === "error" ? (
+                  <CircleAlert aria-hidden="true" size={14} strokeWidth={1.9} />
+                ) : (
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className="spin"
+                    size={14}
+                    strokeWidth={1.9}
+                  />
+                )}
                 {state.initialization.status === "ready"
-                  ? "MusicKit initialized"
-                  : state.initialization.status === "loading"
-                    ? "Initializing MusicKit…"
-                    : state.initialization.status === "error"
-                      ? "Initialization failed"
-                      : "Waiting to initialize"}
+                  ? "Apple Music is ready"
+                  : state.initialization.status === "error"
+                    ? "Apple Music couldn't start"
+                    : "Starting Apple Music…"}
               </span>
               <span>
                 <Database aria-hidden="true" size={14} strokeWidth={1.8} />
@@ -344,13 +374,17 @@ export function Titlebar(): JSX.Element {
                 disabled={state.auth.status !== "authorized" || sessionExpired}
               >
                 <RefreshCw aria-hidden="true" size={15} strokeWidth={1.8} />
-                Refresh current view
+                Refresh this page
               </button>
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  setStatusOpen(false);
+                  closeStatusMenu();
+                  // Already on Settings, no route change would uncover it.
+                  if (getState().ui.nowPlayingOpen) {
+                    void closeNowPlayingLeavingFullscreen();
+                  }
                   router.navigate({ kind: "settings" });
                 }}
               >
@@ -401,9 +435,7 @@ export function Titlebar(): JSX.Element {
                   onClick={() => runStatusAction(controller.authorize)}
                 >
                   <LogIn aria-hidden="true" size={15} strokeWidth={1.8} />
-                  {state.auth.pending === true
-                    ? "Signing in…"
-                    : "Sign in / Retry"}
+                  {state.auth.pending === true ? "Signing in…" : "Sign in"}
                 </button>
               )}
               {state.auth.status !== "authorized" &&
@@ -423,7 +455,7 @@ export function Titlebar(): JSX.Element {
         ) : null}
       </div>
 
-      <div className="titlebar-spacer" data-tauri-drag-region />
+      <div className="titlebar-spacer" />
 
       {showDiagnostics ? (
         <button
@@ -450,10 +482,9 @@ export function Titlebar(): JSX.Element {
         </button>
         <button
           ref={maximizeButton}
-          className="window-control"
+          className={`window-control${maximized ? " is-active" : ""}`}
           type="button"
           aria-label={maximized ? "Restore window" : "Maximize window"}
-          aria-pressed={maximized}
           onClick={onMaximize}
           data-window-control
         >

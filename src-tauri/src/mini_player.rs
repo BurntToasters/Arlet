@@ -99,10 +99,10 @@ fn apply_normal(window: &WebviewWindow, geometry: WindowState) -> Result<(), Str
 }
 
 /// Restores geometry after a renderer failure. Mini entry always unmaximizes
-/// first, so this path avoids a synchronous window-state query on the UI thread.
+/// first, so there is nothing to unmaximize here.
 fn apply_normal_after_mini(window: &WebviewWindow, geometry: WindowState) -> Result<(), String> {
     window.set_always_on_top(false).map_err(stringify)?;
-    apply_normal_geometry(window, geometry)
+    apply_normal_geometry(window, reachable(window, geometry))
 }
 
 fn apply_normal_geometry(window: &WebviewWindow, geometry: WindowState) -> Result<(), String> {

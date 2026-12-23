@@ -1,4 +1,9 @@
-import { Fragment, type ComponentChildren, type JSX } from "preact";
+import {
+  Fragment,
+  type ComponentChildren,
+  type JSX,
+  type RefObject,
+} from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 
 /** Lists at or below this size render in full. */
@@ -58,6 +63,77 @@ export function frameScheduler(callback: () => void): {
       frame = 0;
     },
   };
+}
+
+export interface FocusedItem {
+  index: number;
+  key: string;
+}
+
+/**
+ * The item holding focus inside `root`, found by its `aria-posinset`, so a
+ * virtual list or grid can keep it mounted while it is scrolled out of view.
+ */
+export function useFocusedItem(
+  root: RefObject<HTMLElement | null>,
+  virtual: boolean,
+  keyAt: (index: number) => string | undefined,
+): FocusedItem | undefined {
+  const [focused, setFocused] = useState<FocusedItem>();
+  const keyAtRef = useRef(keyAt);
+  keyAtRef.current = keyAt;
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (!virtual || !element) return undefined;
+    const onFocusIn = (event: Event): void => {
+      const item = (event.target as Element).closest("[aria-posinset]");
+      if (!item || !element.contains(item)) return;
+      const index = Number(item.getAttribute("aria-posinset")) - 1;
+      const key = keyAtRef.current(index);
+      if (key !== undefined) setFocused({ index, key });
+    };
+    const onFocusOut = (event: Event): void => {
+      const next = (event as FocusEvent).relatedTarget;
+      if (next instanceof Node && element.contains(next)) return;
+      // A window that loses focus keeps its focused element.
+      if (!next && document.activeElement === event.target) return;
+      setFocused(undefined);
+    };
+    element.addEventListener("focusin", onFocusIn);
+    element.addEventListener("focusout", onFocusOut);
+    return () => {
+      element.removeEventListener("focusin", onFocusIn);
+      element.removeEventListener("focusout", onFocusOut);
+    };
+  }, [root, virtual]);
+  return focused;
+}
+
+/** Where the focused item is now, or -1 once it left the list. */
+export function focusedIndex<T>(
+  focused: FocusedItem | undefined,
+  items: readonly T[],
+  getKey: (item: T, index: number) => string,
+): number {
+  if (!focused) return -1;
+  const same = items[focused.index];
+  if (same !== undefined && getKey(same, focused.index) === focused.key) {
+    return focused.index;
+  }
+  return items.findIndex((item, index) => getKey(item, index) === focused.key);
+}
+
+/** Tells assistive tech each mounted item's place in the whole list. */
+export function setPositions(
+  elements: ArrayLike<Element>,
+  indices: readonly number[],
+  total: number,
+): void {
+  for (let at = 0; at < elements.length; at += 1) {
+    const element = elements[at] as Element;
+    element.setAttribute("aria-setsize", String(total));
+    element.setAttribute("aria-posinset", String((indices[at] ?? at) + 1));
+  }
 }
 
 /**
@@ -146,6 +222,22 @@ export function VirtualList<T>({
     };
   }, [virtual, items.length, scrollParentSelector]);
 
+  /** Item index of each mounted row, in DOM order. */
+  const shown: number[] = [];
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    setPositions(
+      list.querySelectorAll(":scope > li:not([aria-hidden])"),
+      shown,
+      items.length,
+    );
+  });
+  const focused = useFocusedItem(listRef, virtual, (index) => {
+    const item = items[index];
+    return item === undefined ? undefined : getKey(item, index);
+  });
+
   // Scrolling fires the range effect's listener, so virtual rows follow it.
   useLayoutEffect(() => {
     if (revealed.current || revealIndex === undefined) return;
@@ -165,32 +257,49 @@ export function VirtualList<T>({
     scroller.scrollTop = listTop + revealIndex * height;
   }, [revealIndex, rowHeight, scrollParentSelector]);
 
-  if (!virtual) {
-    return (
-      <ol ref={listRef} className={className} aria-label={ariaLabel}>
-        {items.map((item, index) => (
-          <Fragment key={getKey(item, index)}>
-            {renderRow(item, index)}
-          </Fragment>
-        ))}
-      </ol>
+  const rows: ComponentChildren[] = [];
+  const addRow = (index: number): void => {
+    const item = items[index] as T;
+    shown.push(index);
+    rows.push(
+      <Fragment key={getKey(item, index)}>{renderRow(item, index)}</Fragment>,
     );
+  };
+  if (!virtual) {
+    for (let index = 0; index < items.length; index += 1) addRow(index);
+  } else {
+    const start = Math.min(range.start, items.length);
+    const end = Math.min(Math.max(range.end, start), items.length);
+    const addSpacer = (name: string, count: number): void => {
+      rows.push(
+        <li
+          key={`spacer:${name}`}
+          aria-hidden="true"
+          style={{ height: `${count * range.height}px` }}
+        />,
+      );
+    };
+    // The focused row stays mounted outside the window, in its own place.
+    const kept = focusedIndex(focused, items, getKey);
+    if (kept >= 0 && kept < start) {
+      addSpacer("top", kept);
+      addRow(kept);
+      addSpacer("above", start - kept - 1);
+    } else {
+      addSpacer("top", start);
+    }
+    for (let index = start; index < end; index += 1) addRow(index);
+    if (kept >= end) {
+      addSpacer("below", kept - end);
+      addRow(kept);
+      addSpacer("bottom", items.length - kept - 1);
+    } else {
+      addSpacer("bottom", items.length - end);
+    }
   }
-  const start = Math.min(range.start, items.length);
-  const end = Math.min(Math.max(range.end, start), items.length);
-  const height = range.height;
   return (
     <ol ref={listRef} className={className} aria-label={ariaLabel}>
-      <li aria-hidden="true" style={{ height: `${start * height}px` }} />
-      {items.slice(start, end).map((item, offset) => (
-        <Fragment key={getKey(item, start + offset)}>
-          {renderRow(item, start + offset)}
-        </Fragment>
-      ))}
-      <li
-        aria-hidden="true"
-        style={{ height: `${(items.length - end) * height}px` }}
-      />
+      {rows}
     </ol>
   );
 }

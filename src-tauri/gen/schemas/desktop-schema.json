@@ -351,12 +351,6 @@
           "markdownDescription": "Enables the reset_settings command without any pre-configured scope."
         },
         {
-          "description": "Enables the restart_app command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-restart-app",
-          "markdownDescription": "Enables the restart_app command without any pre-configured scope."
-        },
-        {
           "description": "Enables the save_pins command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-pins",
@@ -589,12 +583,6 @@
           "type": "string",
           "const": "deny-reset-settings",
           "markdownDescription": "Denies the reset_settings command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the restart_app command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-restart-app",
-          "markdownDescription": "Denies the restart_app command without any pre-configured scope."
         },
         {
           "description": "Denies the save_pins command without any pre-configured scope.",

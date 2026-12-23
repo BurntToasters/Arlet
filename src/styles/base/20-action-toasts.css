@@ -9,6 +9,17 @@
   gap: 8px;
   pointer-events: none;
 }
+/* Notices sit bottom left: share the row, or move up when too narrow. */
+body:has(.notice-stack > *) .action-toasts {
+  width: min(360px, calc(100vw - var(--sidebar-width) - 504px));
+}
+@media (max-width: 860px) {
+  body:has(.notice-stack > *) .action-toasts {
+    top: calc(var(--titlebar-height) + 12px);
+    bottom: auto;
+    width: min(360px, calc(100vw - 32px));
+  }
+}
 .action-toast {
   display: flex;
   align-items: flex-start;
@@ -44,8 +55,8 @@
 .action-toast button {
   display: grid;
   flex: none;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-xs);

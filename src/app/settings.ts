@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import * as z from "zod/mini";
-import type { AppSettings, ThemePreference } from "../state.ts";
+import type { AppSettings } from "../state.ts";
 import { DEFAULT_SETTINGS } from "../state.ts";
 import {
   loadSettingsPayload,
@@ -21,20 +21,6 @@ const updateChannelSchema = z.enum(["auto", "stable", "beta"]);
 const audioQualitySchema = z.enum(["high", "standard", "automatic"]);
 const explicitContentSchema = z.enum(["auto", "clean"]);
 const volumeSchema = z.number().check(z.gte(0), z.lte(1));
-
-function systemMediaQuery(): Pick<MediaQueryList, "matches"> {
-  if (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function"
-  ) {
-    try {
-      return window.matchMedia("(prefers-color-scheme: dark)");
-    } catch {
-      return { matches: false };
-    }
-  }
-  return { matches: false };
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -70,6 +56,7 @@ export function migrateSettings(raw: unknown): AppSettings {
     launchAtStartup: z.boolean().safeParse(parsed.launchAtStartup),
     debugMode: z.boolean().safeParse(parsed.debugMode),
     explicitContent: explicitContentSchema.safeParse(parsed.explicitContent),
+    singleKeyShortcuts: z.boolean().safeParse(parsed.singleKeyShortcuts),
   };
   const explicitContent = candidate.explicitContent.success
     ? candidate.explicitContent.data
@@ -115,6 +102,9 @@ export function migrateSettings(raw: unknown): AppSettings {
       : DEFAULT_SETTINGS.debugMode,
     // Legacy "allow" is not in the schema, so it always migrates to Auto.
     explicitContent,
+    singleKeyShortcuts: candidate.singleKeyShortcuts.success
+      ? candidate.singleKeyShortcuts.data
+      : DEFAULT_SETTINGS.singleKeyShortcuts,
   };
 }
 
@@ -137,14 +127,8 @@ export function serializeSettings(settings: AppSettings): string {
     launchAtStartup: settings.launchAtStartup,
     debugMode: settings.debugMode,
     explicitContent: settings.explicitContent,
+    singleKeyShortcuts: settings.singleKeyShortcuts,
   });
-}
-
-export function darkModeForTheme(
-  theme: ThemePreference,
-  mediaQuery: Pick<MediaQueryList, "matches"> = systemMediaQuery(),
-): boolean {
-  return theme === "dark" || (theme === "system" && mediaQuery.matches);
 }
 
 export function watchSystemTheme(

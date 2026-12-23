@@ -5,8 +5,9 @@
 //
 // Usage: npm run release:verify:draft
 // `--verify-artifacts` additionally downloads referenced installers, checks
-// SHA256SUMS + SHA256SUMS.asc, and verifies Tauri signatures cryptographically.
-// No GitHub state is mutated.
+// SHA256SUMS, every .asc signature, Authenticode, and verifies Tauri signatures
+// cryptographically. `--allow-unsigned-beta` accepts a beta whose installers
+// carry no Authenticode signature. No GitHub state is mutated.
 
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -101,12 +102,21 @@ export function requiredDraftChecksumNames(installers, manifests) {
   return [...installers.flatMap((name) => [name, `${name}.sig`]), ...manifests];
 }
 
+/** Files the release signs one by one, each with a detached `.asc`. */
+function draftSignedAssetNames({ installers, manifests }) {
+  return [
+    ...installers,
+    ...installers.map((name) => `${name}.sig`),
+    ...manifests,
+  ];
+}
+
 export function draftVerificationDownloadNames(shape) {
+  const signed = draftSignedAssetNames(shape);
   return [
     ...new Set([
-      ...shape.installers,
-      ...shape.installers.map((name) => `${name}.sig`),
-      ...shape.manifests,
+      ...signed,
+      ...signed.map((name) => `${name}.asc`),
       "SHA256SUMS",
       "SHA256SUMS.asc",
     ]),
@@ -134,6 +144,22 @@ function normalizeUpdaterSignature(value) {
   return trimmed.includes("untrusted comment:")
     ? Buffer.from(trimmed, "utf8").toString("base64")
     : trimmed;
+}
+
+/**
+ * The version in a signature's trusted comment (tab separated `key:value`
+ * fields, as the updater plugin reads it), or null.
+ */
+function signedUpdaterVersion(signature) {
+  const comment = Buffer.from(signature, "base64")
+    .toString("utf8")
+    .trim()
+    .split(/\r?\n/)[2]
+    ?.replace(/^trusted comment: /, "");
+  const field = comment
+    ?.split("\t")
+    .find((entry) => entry.startsWith("version:"));
+  return field ? field.slice("version:".length) : null;
 }
 
 export function assertManifestAssetReferences(
@@ -220,6 +246,19 @@ export function assertManifestAssetReferences(
           `${manifestName} signature does not match ${sidecarName}.`,
         );
       }
+    }
+    // Without a signed version, an old installer could be offered under a new
+    // version number.
+    const signedVersion = signedUpdaterVersion(String(entry.signature).trim());
+    if (signedVersion === null) {
+      throw new Error(
+        `${manifestName} platform ${target} updater signature carries no version; sign with tauri build, or tauri signer sign --app-version.`,
+      );
+    }
+    if (signedVersion.replace(/^v/, "") !== manifest.version) {
+      throw new Error(
+        `${manifestName} platform ${target} was signed for version ${signedVersion}, not ${manifest.version}.`,
+      );
     }
   }
   return true;
@@ -512,6 +551,7 @@ export function verifyDetachedGpgSignature(
     },
   );
   if (result?.error) throw result.error;
+  const signatureName = path.basename(signaturePath);
   if (result?.status !== 0) {
     const detail = [result?.stderr, result?.stdout]
       .filter(Boolean)
@@ -519,7 +559,7 @@ export function verifyDetachedGpgSignature(
       .join("\n")
       .trim();
     throw new Error(
-      `SHA256SUMS.asc GPG signature verification failed${detail ? `: ${detail}` : "."}`,
+      `${signatureName} GPG signature verification failed${detail ? `: ${detail}` : "."}`,
     );
   }
   // A good signature from another key in the local keyring is not enough.
@@ -527,10 +567,86 @@ export function verifyDetachedGpgSignature(
   const signedBy = validSignatureFingerprints(result?.stdout);
   if (!signedBy.some((fingerprint) => fingerprint.endsWith(expected))) {
     throw new Error(
-      `SHA256SUMS.asc is not signed by the release key ${expected}${signedBy.length ? ` (signed by ${signedBy.join(", ")})` : ""}.`,
+      `${signatureName} is not signed by the release key ${expected}${signedBy.length ? ` (signed by ${signedBy.join(", ")})` : ""}.`,
     );
   }
   return true;
+}
+
+/**
+ * @param {string} directory
+ * @param {{ installers: string[], manifests: string[] }} shape
+ * @param {{ runner?: typeof spawnSync, signer?: string }} [options]
+ */
+export function verifyDraftAssetSignatures(directory, shape, options = {}) {
+  for (const name of draftSignedAssetNames(shape)) {
+    verifyDetachedGpgSignature(
+      path.join(directory, `${name}.asc`),
+      path.join(directory, name),
+      options,
+    );
+  }
+}
+
+/**
+ * Authenticode check of the installers as downloaded from the draft.
+ *
+ * @param {string} directory
+ * @param {{
+ *   version?: string,
+ *   allowUnsignedBeta?: boolean,
+ *   runner?: (...args: any[]) => any,
+ *   env?: Record<string, string | undefined>,
+ * }} [options]
+ */
+export function verifyInstallerAuthenticode(
+  directory,
+  {
+    version = VERSION,
+    allowUnsignedBeta = false,
+    runner = spawnSync,
+    env = process.env,
+  } = {},
+) {
+  assertUnsignedOnlyForBeta(allowUnsignedBeta, version);
+  // A build-time skip switch left in .env must not skip the release gate.
+  const childEnv = Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) => name.toUpperCase() !== "SKIP_WIN_CODESIGN",
+    ),
+  );
+  const result = runner(
+    "powershell",
+    [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      path.join(scriptDir, "verify-windows-authenticode.ps1"),
+      "-TargetReleaseDir",
+      directory,
+      ...(allowUnsignedBeta ? ["-AllowUnsigned"] : []),
+    ],
+    { cwd: root, env: childEnv, stdio: "inherit", windowsHide: true },
+  );
+  if (result?.error) throw result.error;
+  if (result?.status !== 0) {
+    throw new Error(
+      `Authenticode verification of the downloaded installers failed.${
+        isPrereleaseVersion(version) && !allowUnsignedBeta
+          ? " An intentionally unsigned beta needs --allow-unsigned-beta."
+          : ""
+      }`,
+    );
+  }
+}
+
+function assertUnsignedOnlyForBeta(allowUnsignedBeta, version) {
+  if (allowUnsignedBeta && !isPrereleaseVersion(version)) {
+    throw new Error(
+      `--allow-unsigned-beta is only valid for a beta version, not ${version}.`,
+    );
+  }
 }
 
 /** The draft body must be the full BCLS CHANGELOG.md set by release:draft. */
@@ -550,8 +666,12 @@ export function assertDraftNotesMatchChangelog(
   }
 }
 
-async function verifyDraft({ verifyArtifacts = false } = {}) {
+async function verifyDraft({
+  verifyArtifacts = false,
+  allowUnsignedBeta = false,
+} = {}) {
   assertStableReleaseOverridesAllowed(process.env, VERSION);
+  assertUnsignedOnlyForBeta(allowUnsignedBeta, VERSION);
   assertGitHubCliAuthenticated();
   const release = getDraftRelease();
   assertDraftNotesMatchChangelog(release);
@@ -659,6 +779,7 @@ async function verifyDraft({ verifyArtifacts = false } = {}) {
           path.join(temporaryDirectory, `${name}.sig`),
         ]),
       );
+      verifyDraftAssetSignatures(temporaryDirectory, shape);
       verifyUpdaterSignatures({
         root,
         releaseDir: temporaryDirectory,
@@ -671,6 +792,7 @@ async function verifyDraft({ verifyArtifacts = false } = {}) {
           throw new Error(`Downloaded installer ${installer} is empty.`);
         }
       }
+      verifyInstallerAuthenticode(temporaryDirectory, { allowUnsignedBeta });
     }
     console.log(
       `[verify-release-draft] OK: ${TAG_NAME} (${shape.installers.length} installers, ${shape.manifests.length} updater manifests).`,
@@ -690,6 +812,7 @@ function isDirectExecution() {
 if (isDirectExecution()) {
   verifyDraft({
     verifyArtifacts: process.argv.includes("--verify-artifacts"),
+    allowUnsignedBeta: process.argv.includes("--allow-unsigned-beta"),
   }).catch((error) => {
     console.error(
       `[verify-release-draft] FAILED: ${error instanceof Error ? error.message : String(error)}`,

@@ -1,12 +1,20 @@
 /* Failure modes live in docs/TESTING.md ("Search, playlist dialogs, and
  * support report"): search results that cannot be played, playlist dialogs
- * that drop the song or the name, and a support report that leaks tokens. */
+ * that drop the song or the name, and a support report that leaks tokens.
+ * The title bar's connection menu, how it can fail: an expired sign-in keeps a
+ * green dot, the banner does not warn that signing in again clears data, a
+ * failed Sign in again says nothing, or focus drops to the page. */
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { restoreClipboard } from "./e2e-clipboard.js";
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import { borrowClipboard, restoreClipboard } from "./e2e-clipboard.js";
+import {
+  fixtureCall,
+  leaveNoParkedQueue,
+  sleep,
+  waitFor,
+} from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -266,53 +274,6 @@ async function grantBrowserClipboardPermission(page, permissionState) {
   }
 }
 
-/** Native clipboard read first; browser fallback stays in this isolated E2E context. */
-async function readClipboardText(page, permissionState, timeoutMs = 1000) {
-  const native = await readClipboardProvider(page, "tauri", timeoutMs);
-  const outcomes = [
-    {
-      provider: "tauri",
-      status:
-        native.ok && typeof native.text === "string" ? "read" : "read-error",
-      errorKind: clipboardErrorKind(native.error),
-    },
-  ];
-  if (native.ok && typeof native.text === "string") {
-    return { ok: true, text: native.text, provider: "tauri", outcomes };
-  }
-
-  if (await grantBrowserClipboardPermission(page, permissionState)) {
-    const browser = await readClipboardProvider(page, "browser", timeoutMs);
-    outcomes.push({
-      provider: "browser",
-      status:
-        browser.ok && typeof browser.text === "string" ? "read" : "read-error",
-      errorKind: clipboardErrorKind(browser.error),
-    });
-    if (browser.ok && typeof browser.text === "string") {
-      return { ok: true, text: browser.text, provider: "browser", outcomes };
-    }
-    return {
-      ok: false,
-      error: browser.error ?? native.error,
-      provider: null,
-      outcomes,
-    };
-  }
-
-  outcomes.push({
-    provider: "browser-permission",
-    status: "permission-error",
-    errorKind: permissionState.errorKind,
-  });
-  return {
-    ok: false,
-    error: native.error,
-    provider: null,
-    outcomes,
-  };
-}
-
 /** Reads both real providers until the copied report is observed or the deadline expires. */
 async function readClipboardReport(page, permissionState, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
@@ -481,20 +442,25 @@ async function supportReport({ page, check }) {
     everGranted: false,
     errorKind: null,
   };
-  const previousClipboard = await readClipboardText(
-    page,
-    permissionState,
-    1000,
-  );
+  // Failure modes: the report is written over an image or a file list, or over
+  // text that cannot be read back and restored.
+  const clipboard = await borrowClipboard(page);
+  if (!clipboard.writable) {
+    check("the support report copy is skipped to keep the clipboard", true, {
+      skipped: clipboard.reason,
+      kind: clipboard.kind,
+    });
+    return;
+  }
   let shown = false;
   let copyInputAttempted = false;
   let copyInputDispatched = false;
   let copied = false;
   let report = {
     ok: false,
-    status: "preservation-read-failed",
+    status: "not-copied",
     attempts: 0,
-    outcomes: previousClipboard.outcomes,
+    outcomes: [],
   };
   let clipboardRestore = "not-written";
   let interactionErrorKind = null;
@@ -509,12 +475,7 @@ async function supportReport({ page, check }) {
       "[...document.querySelectorAll('button')].some((node) => node.textContent.includes('Copy diagnostics report'))",
     );
 
-    // Refuse to overwrite user clipboard data if its text cannot be captured.
-    if (
-      shown &&
-      previousClipboard.ok &&
-      typeof previousClipboard.text === "string"
-    ) {
+    if (shown) {
       const input = await clickDiagnosticsCopyButton(page);
       copyInputAttempted = input.attempted;
       copyInputDispatched = input.dispatched;
@@ -542,10 +503,7 @@ async function supportReport({ page, check }) {
         report.text.includes("Arlet " + VERSION)
           ? report.text
           : undefined;
-      clipboardRestore = restoreClipboard(
-        previousClipboard.text,
-        expectedReport,
-      );
+      clipboardRestore = restoreClipboard(clipboard.previous, expectedReport);
     }
     const permissionReset = await resetBrowserClipboardPermission(
       page,
@@ -577,7 +535,6 @@ async function supportReport({ page, check }) {
   check(
     "the support report names the version and carries no tokens",
     shown &&
-      previousClipboard.ok &&
       copyInputDispatched &&
       copied &&
       reportStartsWithPrefix &&
@@ -590,10 +547,7 @@ async function supportReport({ page, check }) {
       copyInputAttempted,
       copyInputDispatched,
       copied,
-      clipboardBefore: {
-        provider: previousClipboard.provider,
-        outcomes: previousClipboard.outcomes,
-      },
+      clipboardBefore: { kind: clipboard.kind },
       clipboardRead: {
         status: report.status,
         attempts: report.attempts,
@@ -736,6 +690,99 @@ async function errorRecovery({ page, check }) {
   );
 }
 
+const STATUS = `document.querySelector(".titlebar-status")`;
+const EXPIRED = `document.querySelector(".session-expired-notice")`;
+const ERROR_TOAST = `document.querySelector(".action-toast:not(.action-toast-success)")`;
+
+/** Opens the connection menu and picks the item with this text. */
+async function chooseConnectionAction(page, label) {
+  await page.evaluate(`${STATUS}?.click(); return true;`);
+  const item = `[...document.querySelectorAll(".connection-popover [role=menuitem]")].find((node) => node.textContent.trim() === ${JSON.stringify(label)} && !node.disabled)`;
+  if (!(await waitFor(page, item))) return false;
+  await page.evaluate(`${item}.click(); return true;`);
+  return true;
+}
+
+const clickNoticeSignIn = (page) =>
+  page.evaluate(`
+    [...document.querySelectorAll(".session-expired-notice button")]
+      .find((node) => node.textContent.trim() === "Sign in again")?.click();
+    return true;`);
+
+const statusFocused = (page) =>
+  page.evaluate(`return document.activeElement === ${STATUS};`);
+
+async function connectionMenu({ page, check }) {
+  await fixtureCall(page, "reset");
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await waitFor(page, `${STATUS}?.textContent.includes("Connected")`);
+  try {
+    // A dropped token expires the session without waiting for a probe.
+    await fixtureCall(page, "configure", [{ rejectMeStatus: 403 }]);
+    await page.evaluate(
+      `window.MusicKit.getInstance().isAuthorized = false; return true;`,
+    );
+    const refreshed = await chooseConnectionAction(page, "Refresh this page");
+    const focusAfterRefresh = await statusFocused(page);
+    const expired = await waitFor(page, EXPIRED, 10_000);
+    const shown = await page.evaluate(`
+      const dot = document.querySelector(".titlebar-status .status-dot");
+      return {
+        status: ${STATUS}?.textContent.trim() ?? null,
+        green: dot?.classList.contains("status-ready") ?? null,
+        notice: ${EXPIRED}?.textContent ?? "",
+      };`);
+    check(
+      "an expired sign-in shows no green dot and warns what signing in clears",
+      expired &&
+        shown.status === "Sign in needed" &&
+        shown.green === false &&
+        shown.notice.includes("clears saved library data, pins, and queue"),
+      { expired, ...shown },
+    );
+
+    await fixtureCall(page, "configure", [{ rejectAuthorize: true }]);
+    await page.evaluate(`
+      for (const button of document.querySelectorAll('.action-toast button[aria-label="Dismiss"]')) button.click();
+      return true;`);
+    await waitFor(page, `!${ERROR_TOAST}`);
+    const chosen = await chooseConnectionAction(page, "Sign in again");
+    const focusAfterSignIn = await statusFocused(page);
+    const toast = await waitFor(page, ERROR_TOAST, 10_000);
+    check(
+      "a failed Sign in again from the connection menu shows an error toast",
+      chosen && toast,
+      { chosen, toast },
+    );
+    check(
+      "focus returns to the connection button after a menu action",
+      refreshed && focusAfterRefresh && chosen && focusAfterSignIn,
+      { refreshed, focusAfterRefresh, chosen, focusAfterSignIn },
+    );
+  } finally {
+    await fixtureCall(page, "configure", [
+      { rejectMeStatus: 0, rejectAuthorize: false },
+    ]);
+    if (await page.evaluate(`return Boolean(${EXPIRED});`)) {
+      await waitFor(
+        page,
+        `[...document.querySelectorAll(".session-expired-notice button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
+      );
+      await clickNoticeSignIn(page);
+    }
+    const restored = await waitFor(
+      page,
+      `!${EXPIRED} && ${STATUS}?.textContent.includes("Connected")`,
+      15_000,
+    );
+    check("the connection menu checks leave Arlet signed in", restored, {
+      restored,
+    });
+    // Signing in again parks or clears the queue.
+    await leaveNoParkedQueue(page);
+  }
+}
+
 /** Search, playlist dialogs, and the support report, through the real UI. */
 export async function runFlows({ page, check }) {
   for (const scenario of [
@@ -744,6 +791,7 @@ export async function runFlows({ page, check }) {
     createPlaylist,
     supportReport,
     errorRecovery,
+    connectionMenu,
   ]) {
     try {
       await page.evaluate(

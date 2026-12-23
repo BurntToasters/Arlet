@@ -1,9 +1,5 @@
 import { LIBRARY_CACHE_SCOPE } from "../library/cache.ts";
-import {
-  setLibraryDetailState,
-  type LibraryEntity,
-  type LibrarySection,
-} from "../state.ts";
+import { setLibraryDetailState, type LibraryEntity } from "../state.ts";
 import {
   detailFromResponse,
   flattenFolderChildren,
@@ -21,7 +17,6 @@ export interface PlaylistFolderDeps extends LibraryLoaderDeps {
   detailRequests: DetailRequests;
   loadOfflineDetail: DetailLoader["loadOfflineDetail"];
   refreshLibrarySection: SectionLoader["refreshLibrarySection"];
-  refreshedSections: Set<LibrarySection>;
 }
 
 export function createPlaylistFolderLoader(deps: PlaylistFolderDeps) {
@@ -33,7 +28,6 @@ export function createPlaylistFolderLoader(deps: PlaylistFolderDeps) {
     detailRequests,
     loadOfflineDetail,
     refreshLibrarySection,
-    refreshedSections,
   } = deps;
   const { now, log } = context;
   const {
@@ -42,6 +36,24 @@ export function createPlaylistFolderLoader(deps: PlaylistFolderDeps) {
     enqueueCacheMutation,
     ensureLibraryCache,
   } = cache;
+
+  /** True when a saved tree lists every folder's children. */
+  const hasCompleteCachedTree = async (section: string): Promise<boolean> => {
+    try {
+      const cached = await libraryCache.readSection<LibraryEntity>(
+        LIBRARY_CACHE_SCOPE,
+        section,
+      );
+      return Boolean(
+        cached?.items.length &&
+        !cached.items.some((item) => item.childrenFailed),
+      );
+    } catch (error) {
+      log(`Playlist folder cache read failed: ${safeErrorMessage(error)}`);
+      // Unknown, so keep whatever is saved.
+      return true;
+    }
+  };
 
   const loadPlaylistFolder = async (id?: string): Promise<void> => {
     const section = `playlist-folder:${id ?? "root"}`;
@@ -76,19 +88,25 @@ export function createPlaylistFolderLoader(deps: PlaylistFolderDeps) {
       const updatedAt = now();
       await ensureLibraryCache(generation);
       if (!isCurrent()) return;
-      try {
-        await enqueueCacheMutation(isCurrent, () =>
-          libraryCache.replaceSection(LIBRARY_CACHE_SCOPE, section, [
-            {
-              items: detail.item ? [detail.item, ...items] : items,
-              updatedAt,
-            },
-          ]),
-        );
-      } catch (cacheError) {
-        log(
-          `Playlist folder cache write failed: ${safeErrorMessage(cacheError)}`,
-        );
+      const partial = items.some((item) => item.childrenFailed);
+      // A partial tree never replaces a complete saved one.
+      const keepSaved = partial && (await hasCompleteCachedTree(section));
+      if (!isCurrent()) return;
+      if (!keepSaved) {
+        try {
+          await enqueueCacheMutation(isCurrent, () =>
+            libraryCache.replaceSection(LIBRARY_CACHE_SCOPE, section, [
+              {
+                items: detail.item ? [detail.item, ...items] : items,
+                updatedAt,
+              },
+            ]),
+          );
+        } catch (cacheError) {
+          log(
+            `Playlist folder cache write failed: ${safeErrorMessage(cacheError)}`,
+          );
+        }
       }
       if (!isCurrent()) return;
       setLibraryDetailState("playlistFolder", {
@@ -99,6 +117,7 @@ export function createPlaylistFolderLoader(deps: PlaylistFolderDeps) {
         next: detail.next,
         lastUpdatedAt: updatedAt,
         stale: false,
+        error: partial ? "Some folders could not be loaded." : undefined,
       });
     } catch (error) {
       if (!isCurrent()) return;
@@ -144,13 +163,10 @@ export function createPlaylistFolderLoader(deps: PlaylistFolderDeps) {
     failureLabel: string,
   ): Promise<void> => {
     const generation = cache.currentGeneration();
-    refreshedSections.delete("playlists");
     try {
       await refreshLibrarySection("playlists", generation);
       if (!isAccountGenerationCurrent(generation)) return;
       await loadPlaylistFolder();
-      if (!isAccountGenerationCurrent(generation)) return;
-      refreshedSections.add("playlists");
     } catch (error) {
       log(`${failureLabel}: ${safeErrorMessage(error)}`);
     }

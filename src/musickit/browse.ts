@@ -4,7 +4,13 @@ import {
   resolveStorefront,
   stationsFromResponse,
 } from "./catalog.ts";
-import { asRecord, dataArray, resultsOf, safeNextPath } from "./response.ts";
+import {
+  asRecord,
+  dataArray,
+  responseBody,
+  resultsOf,
+  safeNextPath,
+} from "./response.ts";
 import {
   normalizeAlbumResource,
   normalizePlaylistResource,
@@ -226,26 +232,51 @@ function genresFrom(raw: unknown): BrowseGenre[] {
   return genres;
 }
 
+/** Most pages read of one genre or station list. */
+const MAX_LIST_PAGES = 10;
+
+/**
+ * Every entry of a paged catalog list, following Apple's `next` inside this
+ * storefront. A repeated cursor or the page cap ends it, and a failed later
+ * page keeps the entries already read.
+ */
+async function readCatalogList(
+  instance: MusicKit.MusicKitInstance,
+  segments: string,
+): Promise<unknown[]> {
+  const storefront = await resolveStorefront(instance);
+  const prefix = `/v1/catalog/${encodeURIComponent(storefront)}/`;
+  const request = resolveMusicKitMusicRequest(instance);
+  const entries: unknown[] = [];
+  const seen = new Set<string>();
+  let next: string | undefined = `${prefix}${segments}`;
+  while (next && !seen.has(next) && seen.size < MAX_LIST_PAGES) {
+    seen.add(next);
+    let raw: unknown;
+    try {
+      raw = await request(next);
+    } catch (error) {
+      if (seen.size === 1) throw error;
+      break;
+    }
+    entries.push(...dataArray(raw));
+    next = safeNextPath(responseBody(raw)?.next, [prefix]);
+  }
+  return entries;
+}
+
 /** Music genres for the Browse picker, in Apple's order. */
 export async function loadBrowseGenres(
   instance: MusicKit.MusicKitInstance,
 ): Promise<BrowseGenre[]> {
-  const storefront = await resolveStorefront(instance);
-  const raw = await resolveMusicKitMusicRequest(instance)(
-    `/v1/catalog/${encodeURIComponent(storefront)}/genres`,
-  );
-  return genresFrom(raw);
+  return genresFrom(await readCatalogList(instance, "genres"));
 }
 
 /** Station genres for the Radio shelf, in Apple's order. */
 export async function loadStationGenres(
   instance: MusicKit.MusicKitInstance,
 ): Promise<BrowseGenre[]> {
-  const storefront = await resolveStorefront(instance);
-  const raw = await resolveMusicKitMusicRequest(instance)(
-    `/v1/catalog/${encodeURIComponent(storefront)}/station-genres`,
-  );
-  return genresFrom(raw);
+  return genresFrom(await readCatalogList(instance, "station-genres"));
 }
 
 /** Stations of one station genre; they play through the usual station path. */
@@ -253,9 +284,10 @@ export async function loadStationGenreStations(
   instance: MusicKit.MusicKitInstance,
   genreId: string,
 ): Promise<Station[]> {
-  const storefront = await resolveStorefront(instance);
-  const raw = await resolveMusicKitMusicRequest(instance)(
-    `/v1/catalog/${encodeURIComponent(storefront)}/station-genres/${encodeURIComponent(genreId)}/stations`,
+  return stationsFromResponse(
+    await readCatalogList(
+      instance,
+      `station-genres/${encodeURIComponent(genreId)}/stations`,
+    ),
   );
-  return stationsFromResponse(raw);
 }

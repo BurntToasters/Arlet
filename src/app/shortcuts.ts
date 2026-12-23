@@ -34,7 +34,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { keys: "Esc", action: "Close Now Playing", group: "Navigation" },
   { keys: "F11", action: "Toggle full screen", group: "Window" },
   { keys: "Ctrl+K", action: "Search Apple Music", group: "Navigation" },
-  { keys: "Ctrl+R", action: "Refresh current data", group: "Window" },
+  { keys: "Ctrl+R", action: "Refresh this page", group: "Window" },
   { keys: "Alt+←", action: "Back", group: "Navigation" },
   { keys: "Alt+→", action: "Forward", group: "Navigation" },
   { keys: "Ctrl+/", action: "Show keyboard shortcuts", group: "Window" },
@@ -44,7 +44,11 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
     action: "Select songs",
     group: "Navigation",
   },
-  { keys: "Ctrl+A", action: "Select all songs in list", group: "Navigation" },
+  {
+    keys: "Ctrl+A",
+    action: "Select all loaded songs in list",
+    group: "Navigation",
+  },
   { keys: "Esc", action: "Clear selection", group: "Navigation" },
 ];
 
@@ -84,18 +88,41 @@ export function hasOpenDialog(): boolean {
   return document.querySelector(DIALOG_SELECTOR) != null;
 }
 
-/** Ctrl+/ or `?` (Shift+/ on US layouts) opens the shortcut overlay. */
-export function isShortcutOverlayKey(event: KeyboardEvent): boolean {
+/**
+ * Keys the WebView would act on itself: reload (`refresh`), print and find in
+ * page (`ignore`). App.tsx keeps all of them from the browser.
+ */
+export function browserKey(
+  event: KeyboardEvent,
+): "refresh" | "ignore" | undefined {
+  if (event.key === "F5") return "refresh";
+  if (!event.ctrlKey || event.altKey || event.metaKey) return undefined;
+  const key = event.key.toLowerCase();
+  if (key === "r") return "refresh";
+  return key === "p" || key === "f" ? "ignore" : undefined;
+}
+
+/**
+ * Ctrl+/ or `?` (Shift+/ on US layouts) opens the shortcut overlay; `?` only
+ * while single-key shortcuts are on.
+ */
+export function isShortcutOverlayKey(
+  event: KeyboardEvent,
+  singleKeys = true,
+): boolean {
   if (event.altKey || event.metaKey) return false;
   if (event.ctrlKey) return event.key === "/" && !event.shiftKey;
-  return event.key === "?";
+  return singleKeys && event.key === "?";
 }
 
 /**
  * Maps a keydown to a transport action. Returns undefined when the key belongs
  * to the focused control, an open dialog, or Alt-based history navigation.
  */
-export function shortcutFor(event: KeyboardEvent): ShortcutAction | undefined {
+export function shortcutFor(
+  event: KeyboardEvent,
+  singleKeys = true,
+): ShortcutAction | undefined {
   if (event.altKey) return undefined;
   // Fullscreen is a window action, so it works while typing or in any dialog.
   if (event.key === "F11" && !event.ctrlKey && !event.metaKey) {
@@ -115,7 +142,7 @@ export function shortcutFor(event: KeyboardEvent): ShortcutAction | undefined {
     }
     return { type: "togglePlayback" };
   }
-  if ((key === "m" || key === "M") && !ctrlKey && !metaKey) {
+  if (singleKeys && (key === "m" || key === "M") && !ctrlKey && !metaKey) {
     if (!shiftKey || key === "M") return { type: "toggleMute" };
     return undefined;
   }

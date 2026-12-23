@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { WindowEffectPreference } from "../state.ts";
+import type { ThemePreference, WindowEffectPreference } from "../state.ts";
 import { createSerialQueue } from "./serial.ts";
 
 const saveQueue = createSerialQueue();
@@ -41,47 +41,26 @@ function normalizeEffectResult(
 }
 
 /**
- * Bridge native effect versions during the frontend/native migration. New
- * native builds accept `{ preference, dark }`; the Phase 0 command accepted
- * `{ enabled, dark }`, so the latter remains a safe fallback.
+ * Applies the theme and the window material. The native side follows Windows
+ * for "system" and reports which material won.
  */
 export async function applyWindowEffect(
   preference: WindowEffectPreference,
-  dark: boolean,
+  theme: ThemePreference,
   invokeFn: InvokeFunction = invoke as InvokeFunction,
 ): Promise<WindowEffectResult> {
   try {
-    const raw = await invokeFn<unknown>("set_window_fx", { preference, dark });
+    const raw = await invokeFn<unknown>("set_window_fx", {
+      preference,
+      theme,
+    });
     return normalizeEffectResult(preference, raw);
-  } catch (firstError) {
-    try {
-      const raw = await invokeFn<unknown>("set_window_fx", {
-        enabled: preference !== "solid",
-        dark,
-      });
-      const result = normalizeEffectResult(preference, raw);
-      return {
-        ...result,
-        ...(result.applied === preference
-          ? {}
-          : {
-              fallbackReason:
-                result.fallbackReason ??
-                (firstError instanceof Error
-                  ? firstError.message
-                  : String(firstError)),
-            }),
-      };
-    } catch (secondError) {
-      return {
-        requested: preference,
-        applied: "solid",
-        fallbackReason:
-          secondError instanceof Error
-            ? secondError.message
-            : String(secondError),
-      };
-    }
+  } catch (error) {
+    return {
+      requested: preference,
+      applied: "solid",
+      fallbackReason: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 

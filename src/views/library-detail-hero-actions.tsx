@@ -19,18 +19,16 @@ function ratingTargetFor(kind: "album" | "playlist", id: string): RatingTarget {
   return { type: kind === "album" ? "albums" : "playlists", id };
 }
 
-/** Favorite, Add to Library, Pin and "…" for an album or playlist header. */
+/** Favorite, Add to library and Pin for an album or playlist header. */
 export function DetailHeroActions({
   kind,
   id,
-  title,
   resource,
   controller,
   online,
 }: {
   kind: "album" | "playlist";
   id: string;
-  title: string;
   resource: ResourceLike;
   controller: AppController;
   /** Writes to Apple Music need an authorized session that is not offline. */
@@ -84,7 +82,7 @@ export function DetailHeroActions({
           disabled={!online}
           onClick={() => run(() => controller.addToLibrary(ratingTarget))}
         >
-          <LibraryBig aria-hidden="true" size={16} /> Add to Library
+          <LibraryBig aria-hidden="true" size={16} /> Add to library
         </button>
       ) : null}
       {kind === "playlist" ? (
@@ -97,21 +95,27 @@ export function DetailHeroActions({
           {pinned ? "Unpin" : "Pin"}
         </button>
       ) : null}
-      <button
-        className="icon-button"
-        type="button"
-        aria-label={`More actions for ${title}`}
-        title="More actions"
-        aria-haspopup="menu"
-        onClick={(event) => {
-          const target = event.currentTarget.closest<HTMLElement>(
-            "[data-context-kind]",
-          );
-          if (target) requestContextMenu(target, event.currentTarget);
-        }}
-      >
-        <MoreHorizontal aria-hidden="true" size={16} />
-      </button>
     </>
+  );
+}
+
+/** The header's "…" button; it sits beside Refresh. */
+export function DetailMoreActions({ title }: { title: string }): JSX.Element {
+  return (
+    <button
+      className="icon-button"
+      type="button"
+      aria-label={`More actions for ${title}`}
+      title="More actions"
+      aria-haspopup="menu"
+      onClick={(event) => {
+        const target = event.currentTarget.closest<HTMLElement>(
+          "[data-context-kind]",
+        );
+        if (target) requestContextMenu(target, event.currentTarget);
+      }}
+    >
+      <MoreHorizontal aria-hidden="true" size={16} />
+    </button>
   );
 }

@@ -3,7 +3,13 @@
  * client: the views and extend requests that come with a detail read, and the
  * paged track, album and playlist lists that follow it.
  */
-import { asRecord, findResourceArray, safeNextPath } from "./response.ts";
+import {
+  asRecord,
+  findResourceArray,
+  responseBody,
+  safeNextPath,
+} from "./response.ts";
+import { httpStatusOf } from "./errors.ts";
 import {
   APPLE_PAGE_PREFIXES,
   createPageReaders,
@@ -38,6 +44,9 @@ import type {
 
 /** Most ids Apple takes in one catalog multi-get request. */
 const MAX_CATALOG_BATCH_IDS = 25;
+
+/** `failedIds` holds the ids whose request failed: unknown, not missing. */
+export type PlaylistLookup = Playlist[] & { failedIds?: string[] };
 
 /** A record plus its first track page, when the response carried a full one. */
 export interface DetailWithTracks<T> {
@@ -155,6 +164,22 @@ function albumShelvesOf(
     : undefined;
 }
 
+/**
+ * A playlist with Apple's change marker, when Apple sends one, so a saved full
+ * track list can be told from a changed one.
+ */
+function normalizeDetailPlaylist(
+  resource: AppleMusicResource,
+): (Playlist & { lastModifiedDate?: string }) | undefined {
+  const playlist = normalizePlaylistResource(resource);
+  const changed = nonEmptyString(
+    asRecord(resource.attributes)?.lastModifiedDate,
+  );
+  return playlist && changed
+    ? { ...playlist, lastModifiedDate: changed }
+    : playlist;
+}
+
 /** The album's record label ID, and its name when Apple included the label. */
 function recordLabelFieldsOf(
   resource: AppleMusicResource,
@@ -210,7 +235,7 @@ export function createDetailMethods(
     }
     if (typeof declared === "number" && data.length < declared) return { item };
     const includedByKey = new Map<string, unknown>();
-    const included = asRecord(raw)?.included;
+    const included = responseBody(raw)?.included;
     for (const value of Array.isArray(included) ? included : []) {
       const key = resourceKey(value);
       if (key) includedByKey.set(key, value);
@@ -250,7 +275,10 @@ export function createDetailMethods(
     };
     try {
       return await request(path, withViews);
-    } catch {
+    } catch (error) {
+      // Only a refusal of the extras themselves is worth asking again.
+      const status = httpStatusOf(error);
+      if (status !== 400 && status !== 404) throw error;
       return query === undefined ? request(path) : request(path, query);
     }
   }
@@ -445,7 +473,7 @@ export function createDetailMethods(
       id: string,
       source: MusicSource = "library",
     ): Promise<Playlist | undefined> {
-      return getOne(await playlistPath(id, source), normalizePlaylistResource);
+      return getOne(await playlistPath(id, source), normalizeDetailPlaylist);
     },
     async getPlaylistDetail(
       id: string,
@@ -453,13 +481,13 @@ export function createDetailMethods(
     ): Promise<DetailWithTracks<Playlist>> {
       return getWithFirstTracks(
         await playlistPath(id, source),
-        normalizePlaylistResource,
+        normalizeDetailPlaylist,
       );
     },
     async getPlaylistsByIds(
       ids: readonly string[],
       source: MusicSource = "library",
-    ): Promise<Playlist[]> {
+    ): Promise<PlaylistLookup> {
       const list = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
       // Apple documents a per-type multi-fetch for each root, with its own cap.
       const path =
@@ -472,18 +500,30 @@ export function createDetailMethods(
       for (let start = 0; start < list.length; start += maxIds) {
         chunks.push(list.slice(start, start + maxIds));
       }
-      const responses = await Promise.all(
+      const responses = await Promise.allSettled(
         chunks.map((chunk) => request(path, { ids: chunk.join(",") })),
       );
-      const playlists: Playlist[] = [];
-      for (const raw of responses) {
-        for (const value of findResourceArray(raw) ?? []) {
+      const playlists: PlaylistLookup = [];
+      const failedIds: string[] = [];
+      let failure: unknown;
+      for (const [index, response] of responses.entries()) {
+        if (response.status === "rejected") {
+          failure ??= response.reason;
+          failedIds.push(...(chunks[index] ?? []));
+          continue;
+        }
+        for (const value of findResourceArray(response.value) ?? []) {
           const resource = asRecord(value) as AppleMusicResource | undefined;
           const item = resource
             ? normalizePlaylistResource(resource)
             : undefined;
           if (item) playlists.push(item);
         }
+      }
+      if (failedIds.length > 0) {
+        // An empty answer would read as "none of these exist".
+        if (playlists.length === 0) throw failure;
+        playlists.failedIds = failedIds;
       }
       return playlists;
     },

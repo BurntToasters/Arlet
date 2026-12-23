@@ -44,7 +44,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--accent-strong);
+  color: var(--accent-text);
   font: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -52,11 +52,11 @@
 }
 
 .curator-link:hover {
-  color: var(--accent);
+  color: color-mix(in srgb, var(--accent-text) 75%, var(--text));
 }
 
 .curator-link:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   border-radius: var(--radius-xs);
 }

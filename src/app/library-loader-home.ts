@@ -8,6 +8,7 @@ import {
 } from "./controller-support.ts";
 import {
   OFFLINE_MESSAGE,
+  STALE_AFTER_MS,
   type LibraryLoaderDeps,
 } from "./library-loader-helpers.ts";
 
@@ -16,6 +17,8 @@ export function createHomeLoader(deps: LibraryLoaderDeps) {
   const { requireMusic, now, log } = context;
   const { isAccountGenerationCurrent } = cache;
   let homeRequestId = 0;
+  /** When Home last loaded anything from Apple this session. */
+  let loadedAt = 0;
 
   const loadHome = async (
     options: { refresh?: boolean } = {},
@@ -24,19 +27,26 @@ export function createHomeLoader(deps: LibraryLoaderDeps) {
     if (isOffline()) throw new Error(OFFLINE_MESSAGE);
     requireLibrary();
     const current = getState().home;
-    if (!options.refresh && current.status === "success") return;
+    const loaded = current.status === "success";
+    if (!options.refresh && loaded && Date.now() - loadedAt < STALE_AFTER_MS) {
+      return;
+    }
+    // Reopening an old Home refreshes it under the shelves already shown.
+    const quiet = !options.refresh && loaded;
     const requestId = ++homeRequestId;
     const isCurrent = (): boolean =>
       isAccountGenerationCurrent(generation) && homeRequestId === requestId;
-    setHomeState({
-      status:
-        current.recentPlaylists.length ||
-        current.heavyRotation.length ||
-        current.recommendations.length
-          ? "refreshing"
-          : "loading",
-      errors: {},
-    });
+    if (!quiet) {
+      setHomeState({
+        status:
+          current.recentPlaylists.length ||
+          current.heavyRotation.length ||
+          current.recommendations.length
+            ? "refreshing"
+            : "loading",
+        errors: {},
+      });
+    }
     const client = requireLibrary();
     const results = await Promise.allSettled([
       Promise.resolve().then(() =>
@@ -98,8 +108,9 @@ export function createHomeLoader(deps: LibraryLoaderDeps) {
       heavyRotation.length > 0 ||
       recommendations.length > 0;
     const updatedAt = now();
+    if (successful > 0) loadedAt = Date.now();
     setHomeState({
-      status: successful > 0 ? "success" : "error",
+      status: successful > 0 || quiet ? "success" : "error",
       recentPlaylists,
       heavyRotation,
       recommendations,
@@ -108,7 +119,7 @@ export function createHomeLoader(deps: LibraryLoaderDeps) {
       stale: hasData && successful < 3,
       replay: replay ?? null,
     });
-    if (successful === 0) {
+    if (successful === 0 && !quiet) {
       throw new Error(
         Object.values(errors).filter(Boolean).join("; ") ||
           "Apple Music Home is unavailable.",

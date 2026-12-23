@@ -215,7 +215,14 @@ function lintSource(filePath, source, options) {
 async function main() {
   const options = parseArguments(process.argv.slice(2));
   const files = new Set();
-  for (const inputPath of options.paths) await collectFiles(inputPath, files);
+  for (const inputPath of options.paths) {
+    // A mistyped path would otherwise pass with zero files checked.
+    await stat(resolve(inputPath)).catch((error) => {
+      if (error?.code !== "ENOENT") throw error;
+      throw new Error(`Path does not exist: ${inputPath}`);
+    });
+    await collectFiles(inputPath, files);
+  }
 
   let findingCount = 0;
   for (const filePath of [...files].sort()) {

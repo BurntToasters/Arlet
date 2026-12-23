@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   useAppController,
   useAppSelector,
@@ -59,13 +59,14 @@ function escapeClosesQueue(drawer: HTMLElement | null): boolean {
 }
 
 /**
- * A keyboard Move up/down that must keep focus on the moved row. The row's key
+ * A keyboard Move or Remove that must keep focus in the list. A row's key
  * changes with its index, so the row remounts and its button would be lost.
  */
 interface PendingMoveFocus {
   trackId: string;
+  /** Where the row lands; for Remove, the position it left. */
   index: number;
-  action: "up" | "down";
+  action: "up" | "down" | "remove";
   /** Set once the move has finished, win or lose. */
   settled: boolean;
 }
@@ -102,6 +103,7 @@ function trackContextAttributes(track: Track): Record<string, string> {
     ...(track.explicit !== undefined
       ? { "data-context-explicit": String(track.explicit) }
       : {}),
+    ...(track.playable === false ? { "data-context-playable": "false" } : {}),
     ...(track.catalogUrl
       ? { "data-context-catalog-url": track.catalogUrl }
       : {}),
@@ -148,9 +150,28 @@ export function QueueDrawer(): JSX.Element | null {
   // Bumped when a move settles, so the focus effect runs after the queue renders.
   const [, setMoveSettledTick] = useState(0);
 
-  useEffect(() => {
+  // Focus and Escape use layout effects: a passive one can run late enough to
+  // take focus back from wherever it has moved since.
+  useLayoutEffect(() => {
     const pending = moveFocus.current;
     if (!pending) return;
+    if (pending.action === "remove") {
+      if (!pending.settled) return;
+      moveFocus.current = undefined;
+      const active = document.activeElement;
+      if (active && active !== document.body) return;
+      const removeAt = (index: number): HTMLButtonElement | null | undefined =>
+        drawerRef.current?.querySelector<HTMLButtonElement>(
+          `.queue-row-shell[data-context-queue-index="${index}"] [data-queue-action="remove"]`,
+        );
+      // The next row has moved up into the removed one's position.
+      (
+        removeAt(pending.index) ??
+        removeAt(pending.index - 1) ??
+        headingRef.current
+      )?.focus();
+      return;
+    }
     const shell = Array.from(
       drawerRef.current?.querySelectorAll<HTMLElement>(
         `.queue-row-shell[data-context-queue-index="${pending.index}"]`,
@@ -172,7 +193,7 @@ export function QueueDrawer(): JSX.Element | null {
     if (target && !target.disabled) target.focus();
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (queueOpen === wasOpen.current) return;
     wasOpen.current = queueOpen;
     if (queueOpen) {
@@ -205,7 +226,7 @@ export function QueueDrawer(): JSX.Element | null {
     return () => window.clearTimeout(timer);
   }, [phase]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!queueOpen) return undefined;
     // Capture phase, so this runs before Now Playing's own Escape shortcut
     // could close Now Playing and leave the drawer looking topmost.
@@ -277,16 +298,21 @@ export function QueueDrawer(): JSX.Element | null {
             settled: false,
           }
         : undefined;
+    trackEdit(controller.moveQueueItem(from, to, trackId), pending);
+  };
+
+  const trackEdit = (
+    edit: ReturnType<typeof controller.moveQueueItem>,
+    pending: PendingMoveFocus | undefined,
+  ): void => {
     moveFocus.current = pending;
-    const edit = controller.moveQueueItem(from, to, trackId);
     reportQueueEdit(edit);
-    if (pending) {
-      const settle = (): void => {
-        pending.settled = true;
-        setMoveSettledTick((tick) => tick + 1);
-      };
-      void edit.then(settle, settle);
-    }
+    if (!pending) return;
+    const settle = (): void => {
+      pending.settled = true;
+      setMoveSettledTick((tick) => tick + 1);
+    };
+    void edit.then(settle, settle);
   };
 
   const renderRow = ({ track, index }: QueueEntry): JSX.Element => {
@@ -350,7 +376,10 @@ export function QueueDrawer(): JSX.Element | null {
                   data-queue-action="up"
                   aria-label={`Move ${track.title} up`}
                   title="Move up"
-                  disabled={index === current + 1}
+                  // Autoplay songs sit in their own section, past the user's.
+                  disabled={
+                    index === current + 1 || queue[index - 1]?.autoplay === true
+                  }
                   onClick={(event) =>
                     moveTo(
                       index,
@@ -369,7 +398,10 @@ export function QueueDrawer(): JSX.Element | null {
                   data-queue-action="down"
                   aria-label={`Move ${track.title} down`}
                   title="Move down"
-                  disabled={index === queue.length - 1}
+                  disabled={
+                    index === queue.length - 1 ||
+                    queue[index + 1]?.autoplay === true
+                  }
                   onClick={(event) =>
                     moveTo(
                       index,
@@ -388,8 +420,18 @@ export function QueueDrawer(): JSX.Element | null {
                   data-queue-action="remove"
                   aria-label={`Remove ${track.title} from queue`}
                   title="Remove from queue"
-                  onClick={() =>
-                    reportQueueEdit(controller.removeQueueItem(index, track.id))
+                  onClick={(event) =>
+                    trackEdit(
+                      controller.removeQueueItem(index, track.id),
+                      event.currentTarget === document.activeElement
+                        ? {
+                            trackId: track.id,
+                            index,
+                            action: "remove",
+                            settled: false,
+                          }
+                        : undefined,
+                    )
                   }
                 >
                   <X aria-hidden="true" size={15} />
@@ -437,7 +479,6 @@ export function QueueDrawer(): JSX.Element | null {
     >
       <div className="queue-header">
         <div>
-          <span className="eyebrow">Up next</span>
           <h2 ref={headingRef} tabIndex={-1}>
             Playing Next
           </h2>
@@ -453,7 +494,7 @@ export function QueueDrawer(): JSX.Element | null {
           <span className="empty-icon">
             <ListMusic aria-hidden="true" size={22} strokeWidth={1.8} />
           </span>
-          <strong>Your queue is empty</strong>
+          <strong>Playing Next is empty</strong>
           <p>
             Play anything — a song, playlist, or album — and the rest of the
             queue will appear here.
@@ -479,7 +520,7 @@ export function QueueDrawer(): JSX.Element | null {
             {stationPlaying ? null : (
               <button
                 type="button"
-                aria-label="Clear up next"
+                aria-label="Clear Playing Next"
                 disabled={upcomingCount === 0}
                 onClick={() => reportQueueEdit(controller.clearUpNext())}
               >

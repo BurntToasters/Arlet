@@ -38,7 +38,7 @@ export function SelectionBar({
           onClick={() => act(() => controller.playNextTracks(tracks))}
         >
           <SkipForward aria-hidden="true" size={15} strokeWidth={1.9} />
-          Play Next
+          Play next
         </button>
         <button
           className="secondary-button"
@@ -47,7 +47,7 @@ export function SelectionBar({
           onClick={() => act(() => controller.playLaterTracks(tracks))}
         >
           <Forward aria-hidden="true" size={15} strokeWidth={1.9} />
-          Play Later
+          Play later
         </button>
         <button
           className="secondary-button"
@@ -58,7 +58,7 @@ export function SelectionBar({
           }
         >
           <ListPlus aria-hidden="true" size={15} strokeWidth={1.9} />
-          Add to Playlist…
+          Add to playlist…
         </button>
         <button
           className="secondary-button"
@@ -66,10 +66,9 @@ export function SelectionBar({
           data-selection-action="favorite"
           onClick={() =>
             act(() =>
-              Promise.all(
-                tracks.map((track) =>
-                  controller.rate(trackRatingTarget(track), 1),
-                ),
+              controller.rateMany(
+                tracks.map((track) => trackRatingTarget(track)),
+                1,
               ),
             )
           }

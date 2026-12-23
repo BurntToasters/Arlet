@@ -1,5 +1,6 @@
 import { reportActionError } from "../components/action-errors.ts";
 import type { LibrarySection } from "../routing/router.ts";
+import { getState, subscribe } from "../state.ts";
 import type { ResourceLike } from "./library-view-convert.ts";
 
 export const SECTION_COPY: Record<
@@ -88,3 +89,25 @@ export function run(action: () => Promise<unknown> | undefined): void {
 export function act(action: () => Promise<unknown> | undefined): void {
   void Promise.resolve(action()).catch(reportActionError);
 }
+
+/**
+ * Filter text and folder state, kept in memory so they survive Back and the
+ * mini player.
+ */
+export const remembered = {
+  text: {} as Partial<Record<LibrarySection, string>>,
+  openFolders: {} as Record<string, boolean>,
+};
+
+let listsLoaded = false;
+subscribe(() => {
+  // Only clearing the account returns every list to idle.
+  const loaded = Object.values(getState().library.collections).some(
+    (collection) => collection.status !== "idle",
+  );
+  if (listsLoaded && !loaded) {
+    remembered.text = {};
+    remembered.openFolders = {};
+  }
+  listsLoaded = loaded;
+});

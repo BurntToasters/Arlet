@@ -1,6 +1,6 @@
 import { Disc3 } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect } from "preact/hooks";
+import { useLayoutEffect, useState } from "preact/hooks";
 import { useAppController, useAppSlices } from "../app/context.tsx";
 import { reportActionError } from "../components/action-errors.ts";
 import { Artwork } from "../components/Artwork.tsx";
@@ -39,7 +39,7 @@ function LabelShelf({
       data-label-shelf={id}
     >
       <h2 id={`${id}-heading`}>{title}</h2>
-      <AlbumCardGrid albums={cards} label={title} fallbackSource="catalog" />
+      <AlbumCardGrid albums={cards} fallbackSource="catalog" />
     </section>
   );
 }
@@ -56,10 +56,13 @@ export function RecordLabelView({ id }: { id: string }): JSX.Element {
     state.auth.status === "authorized" &&
     state.initialization.status === "ready";
 
-  useEffect(() => {
+  const [, redraw] = useState(0);
+  useLayoutEffect(() => {
     if (!authorized) return;
     // A failed read is kept in state and shown with a retry, not rethrown here.
     void controller.loadRecordLabel(id).catch(() => undefined);
+    // A kept page is in the store at once; draw it before the first paint.
+    redraw((count) => count + 1);
   }, [authorized, controller, id]);
 
   const retry = (): void => {

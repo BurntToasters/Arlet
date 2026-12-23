@@ -56,6 +56,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   launchAtStartup: false,
   debugMode: false,
   explicitContent: "auto",
+  singleKeyShortcuts: true,
 };
 
 const initialPlaybackState: PlaybackState = {
@@ -262,7 +263,6 @@ const initialState: RuntimeAppState = {
   updates: {
     status: "idle",
     channel: DEFAULT_SETTINGS.updateChannel,
-    resolvedChannel: "stable",
     promptOpen: false,
   },
   pins: [],
@@ -804,6 +804,10 @@ export function setPins(pins: readonly PinnedPlaylist[]): void {
   update({ ...state, pins: [...pins] });
 }
 
+export function bumpCuratorRevision(): void {
+  update({ ...state, curatorRevision: (state.curatorRevision ?? 0) + 1 });
+}
+
 export function setUiState(patch: Partial<UiState>): void {
   update({ ...state, ui: { ...state.ui, ...patch } });
 }
@@ -996,15 +1000,19 @@ export function setRating(key: string, value: RatingValue): void {
   update({ ...state, ratings: { ...state.ratings, [key]: value } });
 }
 
-/** Writes many ratings in one update, and skips the update when none change. */
+/**
+ * Writes many ratings in one update, and skips the update when none change.
+ * An undefined value removes the key: the rating is unknown again.
+ */
 export function setRatings(
-  entries: ReadonlyArray<[string, RatingValue]>,
+  entries: ReadonlyArray<[string, RatingValue | undefined]>,
 ): void {
   let ratings: Record<string, RatingValue> | undefined;
   for (const [key, value] of entries) {
     if ((ratings ?? state.ratings)[key] === value) continue;
     ratings ??= { ...state.ratings };
-    ratings[key] = value;
+    if (value === undefined) delete ratings[key];
+    else ratings[key] = value;
   }
   if (ratings) update({ ...state, ratings });
 }

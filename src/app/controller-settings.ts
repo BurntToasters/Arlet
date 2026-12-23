@@ -18,7 +18,6 @@ import {
 } from "../state.ts";
 import {
   applyWindowEffect,
-  darkModeForTheme,
   readSettings as readPersistedSettings,
   resetSettings as resetPersistedSettings,
   saveSettings as savePersistedSettings,
@@ -58,13 +57,14 @@ export function createControllerSettings(
    * instead of writing these defaults over it. Cleared once that merge is saved.
    */
   let unreadableDefaults: AppSettings | undefined;
+  /** What the settings file holds, as far as the app knows. */
+  let persisted: AppSettings = getState().settings;
 
   const applyCurrentEffect = async (): Promise<void> => {
     const settings = getState().settings;
-    const dark = darkModeForTheme(settings.theme);
     const result = await applyWindowEffect(
       settings.windowEffect,
-      dark,
+      settings.theme,
       invokeFn,
     );
     setWindowEffectState(result);
@@ -82,7 +82,9 @@ export function createControllerSettings(
   const writeCurrentSettings = async (): Promise<void> => {
     const defaults = unreadableDefaults;
     if (defaults === undefined) {
-      await savePersistedSettings(getState().settings, invokeFn);
+      const settings = getState().settings;
+      await savePersistedSettings(settings, invokeFn);
+      persisted = settings;
       return;
     }
     const read = await readPersistedSettings(invokeFn);
@@ -99,17 +101,25 @@ export function createControllerSettings(
       ),
     );
     const merged: AppSettings = { ...read.settings, ...changed };
+    persisted = read.settings;
     await applyLoadedSettings(merged);
     unreadableDefaults = undefined;
     await savePersistedSettings(merged, invokeFn);
+    persisted = merged;
   };
 
   /**
    * Every settings save goes through one queue and reads the settings when it
-   * runs, so an older snapshot can never land after a newer one.
+   * runs, so an older snapshot can never land after a newer one. `refused`
+   * runs before the next save reads them.
    */
-  const queueSettingsSave = (): Promise<void> => {
-    const save = volumeSaveQueue.then(() => writeCurrentSettings());
+  const queueSettingsSave = (refused?: () => Promise<void>): Promise<void> => {
+    const save = volumeSaveQueue
+      .then(() => writeCurrentSettings())
+      .catch(async (error: unknown) => {
+        await refused?.();
+        throw error;
+      });
     volumeSaveQueue = save.then(
       () => undefined,
       (error: unknown) => {
@@ -123,9 +133,66 @@ export function createControllerSettings(
     return save;
   };
 
-  const persistSettings = async (settings: AppSettings): Promise<void> => {
-    setSettings(settings);
-    await queueSettingsSave();
+  /**
+   * Puts back what a refused save changed, unless something newer changed it
+   * since, so a later save cannot carry the refused value into the file. The
+   * running app follows the restored values.
+   */
+  const rollBack = async (
+    attempted: AppSettings,
+    keys: readonly (keyof AppSettings)[],
+  ): Promise<void> => {
+    const current = getState().settings;
+    const refused = keys.filter((key) => current[key] === attempted[key]);
+    // Published even when nothing differs: a control the user moved redraws.
+    setSettings({
+      ...current,
+      ...Object.fromEntries(refused.map((key) => [key, persisted[key]])),
+    });
+    const changed = (...names: (keyof AppSettings)[]): boolean =>
+      names.some((name) => refused.includes(name));
+    const settings = getState().settings;
+    try {
+      if (changed("debugMode")) setNativeLogDebugMode(settings.debugMode);
+      if (changed("autoCheckUpdates", "updateChannel")) {
+        configureUpdater(settings);
+      }
+      const music = context.getMusic();
+      if (music && changed("autoplay", "explicitContent")) {
+        applyAutoplaySetting(music);
+      }
+      if (music && changed("audioQuality")) applyAudioQuality(music);
+      if (changed("theme", "windowEffect")) await applyCurrentEffect();
+    } catch (error) {
+      // The save error is the one to report.
+      log(`Could not restore a setting: ${errorMessage(error)}`);
+    }
+  };
+
+  /** Shows the new values at once, then saves them. */
+  const persistSettings = async (
+    change: Partial<AppSettings>,
+  ): Promise<void> => {
+    const previous = getState().settings;
+    const attempted = { ...previous, ...change } as AppSettings;
+    const keys = (Object.keys(change) as (keyof AppSettings)[]).filter(
+      (key) => attempted[key] !== previous[key],
+    );
+    setSettings(attempted);
+    await queueSettingsSave(() => rollBack(attempted, keys));
+  };
+
+  /** A control the user moved redraws when its change never starts. */
+  const redrawSettings = (): void => setSettings({ ...getState().settings });
+
+  /** MusicKit, for a setting that cannot change without it. */
+  const musicForSetting = (): MusicKit.MusicKitInstance => {
+    try {
+      return context.requireMusic();
+    } catch (error) {
+      redrawSettings();
+      throw error;
+    }
   };
 
   /** Pushes the saved autoplay preference to MusicKit once it is available. */
@@ -249,6 +316,7 @@ export function createControllerSettings(
 
   const loadSettings = async (): Promise<void> => {
     const read = await readPersistedSettings(invokeFn);
+    persisted = read.settings;
     if (read.readable) {
       unreadableDefaults = undefined;
     } else {
@@ -262,14 +330,9 @@ export function createControllerSettings(
     playbackSession.markSettingsLoaded();
     const pinsPromise = deps.loadPins();
     stopThemeWatcher?.();
-    stopThemeWatcher = watchSystemTheme((dark) => {
-      if (getState().settings.theme === "system") {
-        void applyWindowEffect(
-          getState().settings.windowEffect,
-          dark,
-          invokeFn,
-        ).then(setWindowEffectState);
-      }
+    // The material and title bar tint do not follow Windows by themselves.
+    stopThemeWatcher = watchSystemTheme(() => {
+      if (getState().settings.theme === "system") void applyCurrentEffect();
     });
     await Promise.all([effectPromise, pinsPromise]);
   };
@@ -284,50 +347,45 @@ export function createControllerSettings(
   };
 
   const setTheme = async (theme: ThemePreference): Promise<void> => {
-    await persistSettings({ ...getState().settings, theme });
+    await persistSettings({ theme });
     await applyCurrentEffect();
   };
 
   const setWindowEffect = async (
     preference: WindowEffectPreference,
   ): Promise<void> => {
-    await persistSettings({
-      ...getState().settings,
-      windowEffect: preference,
-    });
+    await persistSettings({ windowEffect: preference });
     await applyCurrentEffect();
   };
 
   const setAutoCheckUpdates = async (enabled: boolean): Promise<void> => {
-    const settings: AppSettings = {
-      ...getState().settings,
-      autoCheckUpdates: enabled,
-    };
-    setSettings(settings);
-    configureUpdater(settings);
-    await persistSettings(settings);
+    const save = persistSettings({ autoCheckUpdates: enabled });
+    configureUpdater(getState().settings);
+    await save;
   };
 
   const setAutoplay = async (enabled: boolean): Promise<void> => {
-    const instance = context.requireMusic();
-    const effective =
-      getState().settings.explicitContent === "clean" ? false : enabled;
-    if (!setAutoplayEnabled(instance, effective)) {
+    if (enabled && getState().settings.explicitContent === "clean") {
+      redrawSettings();
+      throw new Error("Autoplay stays off while Clean is on.");
+    }
+    const instance = musicForSetting();
+    if (!setAutoplayEnabled(instance, enabled)) {
       playback.syncPlaybackModes(instance);
-      throw new Error("Autoplay is not available in this MusicKit runtime.");
+      redrawSettings();
+      throw new Error("Autoplay is not available right now.");
     }
     playback.syncPlaybackModes(instance);
-    await persistSettings({ ...getState().settings, autoplay: enabled });
+    await persistSettings({ autoplay: enabled });
   };
 
   const setAudioQuality = async (quality: AudioQuality): Promise<void> => {
-    const instance = context.requireMusic();
+    const instance = musicForSetting();
     if (!applyAudioQuality(instance, quality)) {
-      throw new Error(
-        "Audio quality is not available in this MusicKit runtime.",
-      );
+      redrawSettings();
+      throw new Error("Audio quality is not available right now.");
     }
-    await persistSettings({ ...getState().settings, audioQuality: quality });
+    await persistSettings({ audioQuality: quality });
   };
 
   /** Saves the local content filter and applies it to the current queue. */
@@ -335,47 +393,42 @@ export function createControllerSettings(
     preference: ExplicitContentPreference,
   ): Promise<void> => {
     if (preference !== "auto" && preference !== "clean") {
+      redrawSettings();
       throw new Error("This explicit-content setting is not available.");
     }
-    const save = persistSettings({
-      ...getState().settings,
-      explicitContent: preference,
-    });
+    const save = persistSettings({ explicitContent: preference });
     const filter =
       preference === "clean" ? playback.enforceCleanQueue() : Promise.resolve();
     await Promise.all([save, filter]);
   };
 
   const setTrayIcon = async (enabled: boolean): Promise<void> => {
-    await persistSettings({ ...getState().settings, trayIcon: enabled });
+    await persistSettings({ trayIcon: enabled });
   };
 
   const setLaunchAtStartup = async (enabled: boolean): Promise<void> => {
-    await persistSettings({ ...getState().settings, launchAtStartup: enabled });
+    await persistSettings({ launchAtStartup: enabled });
   };
 
   const setDebugMode = async (enabled: boolean): Promise<void> => {
-    await persistSettings({ ...getState().settings, debugMode: enabled });
+    await persistSettings({ debugMode: enabled });
     setNativeLogDebugMode(enabled);
     log(enabled ? "Debug Mode turned on." : "Debug Mode turned off.");
   };
 
+  const setSingleKeyShortcuts = async (enabled: boolean): Promise<void> => {
+    await persistSettings({ singleKeyShortcuts: enabled });
+  };
+
   const setRestoreSession = async (enabled: boolean): Promise<void> => {
-    await persistSettings({
-      ...getState().settings,
-      restoreSession: enabled,
-    });
+    await persistSettings({ restoreSession: enabled });
     if (!enabled) await playbackSession.discardSavedSession();
   };
 
   const setUpdateChannel = async (channel: UpdateChannel): Promise<void> => {
-    const settings: AppSettings = {
-      ...getState().settings,
-      updateChannel: channel,
-    };
-    setSettings(settings);
-    configureUpdater(settings);
-    await persistSettings(settings);
+    const save = persistSettings({ updateChannel: channel });
+    configureUpdater(getState().settings);
+    await save;
   };
 
   const resetSettingsAndRestart = async (): Promise<void> => {
@@ -407,6 +460,7 @@ export function createControllerSettings(
     setTrayIcon,
     setLaunchAtStartup,
     setDebugMode,
+    setSingleKeyShortcuts,
     setRestoreSession,
     setUpdateChannel,
     resetSettingsAndRestart,

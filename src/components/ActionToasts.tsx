@@ -1,6 +1,6 @@
 import { Check, CircleAlert, X } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { ACTION_ERROR_EVENT, ACTION_NOTICE_EVENT } from "./action-errors.ts";
 
 export const ACTION_TOAST_LIMIT = 3;
@@ -17,13 +17,32 @@ interface Toast {
 /** Bottom-right stack of failed-action and success messages, newest last. */
 export function ActionToasts(): JSX.Element {
   const [toasts, setToasts] = useState<Toast[]>([]);
+  // A status region announces only changes made after it is on the page.
+  const [notice, setNotice] = useState<Toast>();
   const nextId = useRef(0);
   const timers = useRef(new Map<number, number>());
 
-  const dismiss = (id: number): void => {
+  const dismiss = useCallback((id: number): void => {
     window.clearTimeout(timers.current.get(id));
     timers.current.delete(id);
     setToasts((current) => current.filter((toast) => toast.id !== id));
+    setNotice((current) => (current?.id === id ? undefined : current));
+  }, []);
+
+  const arm = useCallback(
+    (id: number): void => {
+      window.clearTimeout(timers.current.get(id));
+      timers.current.set(
+        id,
+        window.setTimeout(() => dismiss(id), ACTION_TOAST_TIMEOUT_MS),
+      );
+    },
+    [dismiss],
+  );
+
+  // The timeout stops while the pointer or focus is on a toast.
+  const hold = (id: number): void => {
+    window.clearTimeout(timers.current.get(id));
   };
 
   useEffect(() => {
@@ -33,10 +52,8 @@ export function ActionToasts(): JSX.Element {
         const message = (event as CustomEvent<string>).detail;
         if (!message) return;
         const id = ++nextId.current;
-        timers.current.set(
-          id,
-          window.setTimeout(() => dismiss(id), ACTION_TOAST_TIMEOUT_MS),
-        );
+        arm(id);
+        if (kind === "success") setNotice({ id, kind, message });
         setToasts((current) =>
           [
             ...current.filter((toast) => toast.message !== message),
@@ -55,10 +72,13 @@ export function ActionToasts(): JSX.Element {
       for (const timer of pending.values()) window.clearTimeout(timer);
       pending.clear();
     };
-  }, []);
+  }, [arm]);
 
   return (
-    <div className="action-toasts" role="status" aria-live="polite">
+    <div className="action-toasts">
+      <div className="sr-only" role="status">
+        {notice ? <span key={notice.id}>{notice.message}</span> : null}
+      </div>
       {toasts.map((toast) => (
         <div
           className={
@@ -67,13 +87,32 @@ export function ActionToasts(): JSX.Element {
               : "action-toast"
           }
           key={toast.id}
+          // Errors interrupt; notices wait their turn in the region above.
+          role={toast.kind === "error" ? "alert" : undefined}
+          onPointerEnter={() => hold(toast.id)}
+          onPointerLeave={(event) => {
+            if (!event.currentTarget.contains(document.activeElement)) {
+              arm(toast.id);
+            }
+          }}
+          onFocusIn={() => hold(toast.id)}
+          onFocusOut={(event) => {
+            const toastNode = event.currentTarget;
+            const next = event.relatedTarget as Node | null;
+            if (!toastNode.contains(next) && !toastNode.matches(":hover")) {
+              arm(toast.id);
+            }
+          }}
         >
           {toast.kind === "success" ? (
             <Check aria-hidden="true" size={16} strokeWidth={1.9} />
           ) : (
             <CircleAlert aria-hidden="true" size={16} strokeWidth={1.9} />
           )}
-          <span className="action-toast-message">{toast.message}</span>
+          {/* The mini player clamps long messages; the tooltip has the rest. */}
+          <span className="action-toast-message" title={toast.message}>
+            {toast.message}
+          </span>
           <button
             type="button"
             aria-label="Dismiss"

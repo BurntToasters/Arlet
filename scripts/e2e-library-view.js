@@ -34,6 +34,23 @@
 // 12. A cyclic list cursor loops hundreds of times instead of stopping with
 //    the loaded items and a recoverable error, or Refresh cannot recover it.
 //    Checked by "a cyclic list cursor stops requesting" and its Refresh check.
+// 13. One folder that fails hides the whole tree or replaces the saved one, or
+//    Refresh leaves the folders as they were. Checked by the folder checks.
+// 14. The text filter needs ø, ł, ß or a curly apostrophe typed exactly.
+//    Checked by "text filter folds letters and apostrophes".
+
+// 15. The filter named "Clean" also lists unrated items. Checked by the option
+//    label in the songs toolbar check.
+// 16. A rating change re-sorts the list with Favorites off.
+// 17. The result count is announced for every loaded page, or never.
+
+// 18. The filter text or a closed folder is lost after opening an item and
+//    going Back.
+// 19. A folder error is not shown or cannot be retried.
+// 20. A filter over a list with a failed page reads as "No matches", or offers
+//    no retry.
+// 21. Load more drops focus while busy, or leaves it on no card in view.
+// 22. A playlist's Refresh button wraps to a row of its own at 1000 px.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -68,6 +85,7 @@ const COLLATOR = new Intl.Collator(undefined, {
 });
 const FOLDER_ID = "lv-folder-road";
 const FOLDER_MEMBERS = ["lv-pl-01", "lv-pl-06"];
+const FOLDER_CACHE_SECTION = "playlist-folder:root";
 const ALBUM_FAVORITES = [3, 230];
 const ALBUM_DISLIKED = [150];
 const SONG_FAVORITES = [2, 105];
@@ -452,6 +470,344 @@ async function startFixture(page, extra = {}) {
 const readStorage = (page) =>
   page.evaluate(`return localStorage.getItem(${q(STORAGE_KEY)});`);
 
+const clearCachedSection = (page, section) =>
+  page.evaluate(`
+    await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
+      scope: ${q(LIBRARY_CACHE_SCOPE)},
+      section: ${q(section)},
+    });
+    return true;`);
+
+const clearCache = (page) =>
+  page.evaluate(
+    `await window.__TAURI_INTERNALS__.invoke("library_cache_clear", { scope: ${q(LIBRARY_CACHE_SCOPE)} }); return true;`,
+  );
+
+// Rates the first album from its menu and counts the title comparisons that
+// follow. The control: a new sort must compare.
+async function ratingWithoutFavorites(page) {
+  await expectView(page, "albums", { sort: "title-asc" });
+  await page.evaluate(`
+    const original = Object.getOwnPropertyDescriptor(Intl.Collator.prototype, "compare");
+    window.__ARLET_E2E_COMPARES__ = 0;
+    Object.defineProperty(Intl.Collator.prototype, "compare", {
+      configurable: true,
+      get() {
+        const compare = original.get.call(this);
+        return (left, right) => {
+          window.__ARLET_E2E_COMPARES__ += 1;
+          return compare(left, right);
+        };
+      },
+    });
+    window.__ARLET_E2E_UNPATCH__ = () =>
+      Object.defineProperty(Intl.Collator.prototype, "compare", original);
+    return true;`);
+  const favorite = `document.querySelector('.context-menu [data-menu-item="favorite"]:not(:disabled)')`;
+  const openMenu = async () => {
+    await page.evaluate(`
+      document.querySelector('${ROOTS.albums} [data-context-id]')
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 300, clientY: 300 }));
+      return true;`);
+    await waitFor(page, favorite, 8000);
+    return page.evaluate(`return ${favorite}?.textContent.trim() ?? null;`);
+  };
+  const toggle = async () => {
+    await page.evaluate(`${favorite}?.click(); return true;`);
+    await waitFor(page, `!document.querySelector(".context-menu")`, 5000);
+    await sleep(500);
+  };
+  const compares = () => page.evaluate("return window.__ARLET_E2E_COMPARES__;");
+  try {
+    await setControl(page, "select[data-library-sort]", "title-desc");
+    await waitFor(page, "window.__ARLET_E2E_COMPARES__ > 0", 5000);
+    const sorting = await compares();
+    await sleep(300);
+    await page.evaluate("window.__ARLET_E2E_COMPARES__ = 0; return true;");
+    const before = await openMenu();
+    await toggle();
+    const rating = await compares();
+    const after = await openMenu();
+    // Back to unrated.
+    await toggle();
+    return { sorting, rating, before, after };
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_UNPATCH__?.();
+      delete window.__ARLET_E2E_UNPATCH__;
+      delete window.__ARLET_E2E_COMPARES__;
+      return true;`);
+  }
+}
+
+// A filtered, part-folded playlist page, left for a playlist and reached again.
+async function checkRemembered(page, record) {
+  const folder = `document.querySelector('.playlist-folder-heading[data-context-id="${FOLDER_ID}"]')`;
+  await expectView(page, "playlists", { sort: "default", text: "sunday" });
+  await page.evaluate(`${folder}?.click(); return true;`);
+  await page.evaluate(
+    `document.querySelector('.playlist-tree [data-context-id="lv-pl-03"] .library-card')?.click(); return true;`,
+  );
+  const left = await waitFor(
+    page,
+    `location.hash.startsWith("#/playlist/lv-pl-03")`,
+    8000,
+  );
+  await page.evaluate("history.back(); return true;");
+  const restored = await waitFor(
+    page,
+    `document.querySelector('input[data-library-filter]')?.value === "sunday" && ${folder}?.getAttribute("aria-expanded") === "false"`,
+    8000,
+  );
+  record(
+    "filter text and a closed folder survive opening an item and Back",
+    left && restored,
+    { left, restored },
+  );
+  await page.evaluate(`${folder}?.click(); return true;`);
+  await applyControls(page, {});
+
+  const kinds = await page.evaluate(
+    "return [...new Set([...document.querySelectorAll('.playlist-tree .library-card-copy small')].map((node) => node.textContent.trim()))];",
+  );
+  record(
+    "a card with no artist names its kind with a capital",
+    sameList(kinds, ["Playlist"]),
+    { kinds },
+  );
+}
+
+// Loads a list page by page with Load more, watching where focus goes.
+async function checkLoadMoreFocus(page, record) {
+  await clearCachedSection(page, "albums");
+  await reloadApp(page);
+  await startFixture(page, { delayPaths: ["offset="], delayMs: 1500 });
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await page.evaluate(
+    `localStorage.removeItem(${q(STORAGE_KEY)}); return true;`,
+  );
+  await openSection(page, "albums");
+  const button = `document.querySelector(".library-load-more")`;
+  await waitFor(page, button, 15_000);
+  // Scrolling the button into view also loads the next page.
+  const press = `const node = ${button}; node?.scrollIntoView(); node?.focus(); node?.click(); return true;`;
+  await page.evaluate(press);
+  const busy = await waitFor(
+    page,
+    `${button}?.getAttribute("aria-disabled") === "true" && document.activeElement === ${button}`,
+    5000,
+  );
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const idle = await waitFor(
+      page,
+      `!${button} || !${button}.getAttribute("aria-disabled")`,
+      8000,
+    );
+    if (!idle || !(await page.evaluate(`return Boolean(${button});`))) break;
+    await page.evaluate(press);
+  }
+  // Where focus is, and whether that element is in the scrolled view.
+  const where = `(() => {
+    const active = document.activeElement;
+    const view = document.querySelector(".content-scroll").getBoundingClientRect();
+    const box = active.getBoundingClientRect();
+    return {
+      tag: active.tagName,
+      class: active.className,
+      text: active.textContent.trim().slice(0, 40),
+      inView: active !== document.body && box.top < view.bottom && box.bottom > view.top,
+    };
+  })()`;
+  const moved = await waitFor(
+    page,
+    `!${button} && document.activeElement?.classList.contains("library-card") && ${where}.inView`,
+    8000,
+  );
+  await page.evaluate(
+    "window.__ARLET_E2E_FOCUSED__ = document.activeElement; return true;",
+  );
+  // The grid measures its cards a frame after it turns virtual.
+  await sleep(1000);
+  const focus = await page.evaluate(`return ${where};`);
+  const held = await page.evaluate(`
+    const same = document.activeElement === window.__ARLET_E2E_FOCUSED__;
+    delete window.__ARLET_E2E_FOCUSED__;
+    return same;`);
+  const pages = (await snapshot(page)).requests
+    .filter(
+      (request) =>
+        request.path.split("?")[0] === LIST_PATHS.albums && request.response,
+    )
+    .map((request) => request.path.split("?")[1] ?? "first");
+  record(
+    "Load more keeps focus while busy, then hands it to a card",
+    busy && moved && held && focus.inView,
+    { busy, moved, held, focus, pages },
+  );
+  await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+}
+
+// Creates a folder inside the root, a playlist inside that folder, and a
+// playlist whose name needs folding.
+const createFolderFixtures = (page) =>
+  page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const create = async (path, name, parent) => {
+      const body = { attributes: { name } };
+      if (parent) {
+        body.relationships = {
+          parent: { data: [{ id: parent, type: "library-playlist-folders" }] },
+        };
+      }
+      const response = await api.music(path, undefined, {
+        fetchOptions: { method: "POST", body: JSON.stringify(body) },
+      });
+      return response.data.data[0].id;
+    };
+    const folder = await create(
+      "/v1/me/library/playlist-folders", "Keepers", "fixture-playlists-root");
+    const inside = await create("/v1/me/library/playlists", "Inside", folder);
+    const folded = await create(
+      "/v1/me/library/playlists", "R\u00f8yksopp \u0141ona Stra\u00dfe Don\u2019t");
+    return { folder, inside, folded };`);
+
+async function refreshAndSettle(page) {
+  // A click on a busy Refresh is ignored.
+  await waitFor(
+    page,
+    `document.querySelector('button[aria-label="Refresh library"]:not([aria-disabled="true"])')`,
+    15_000,
+  );
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Refresh library"]')?.click(); return true;`,
+  );
+  // Longer than the wait before a failed read is sent again.
+  await sleep(3000);
+}
+
+async function folderView(page) {
+  const view = await readView(page, "playlists");
+  const cached = await page.evaluate(`
+    const cached = await window.__TAURI_INTERNALS__.invoke(
+      "library_cache_read_section",
+      { scope: ${q(LIBRARY_CACHE_SCOPE)}, section: ${q(FOLDER_CACHE_SECTION)} },
+    );
+    return cached?.items?.length ?? 0;`);
+  const inFolder = (id) =>
+    view.items.filter((item) => item.folder === id).map((item) => item.id);
+  return {
+    folders: view.items
+      .filter((item) => item.kind === "folder")
+      .map((item) => item.id),
+    inFolder,
+    cached,
+  };
+}
+
+async function checkFolders(page, record) {
+  const made = await createFolderFixtures(page);
+  // Root, two folders, the two road trip playlists and the new one inside.
+  const whole = 6;
+  await refreshAndSettle(page);
+  const both = [FOLDER_ID, made.folder];
+  const refreshed = await folderView(page);
+  record(
+    "Refresh on Playlists reloads the folders",
+    sameList(refreshed.folders, both) &&
+      sameList(refreshed.inFolder(made.folder), [made.inside]) &&
+      refreshed.cached === whole,
+    { folders: refreshed.folders, cached: refreshed.cached },
+  );
+
+  // Twice: a read answered 500 is sent once more.
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        {
+          path: `/playlist-folders/${FOLDER_ID}/children`,
+          status: 500,
+          times: 2,
+        },
+      ],
+    },
+  ]);
+  await refreshAndSettle(page);
+  const broken = await folderView(page);
+  record(
+    "one failing folder stays empty, the others load, and the saved tree is kept",
+    sameList(broken.folders, both) &&
+      broken.inFolder(FOLDER_ID).length === 0 &&
+      sameList(broken.inFolder(made.folder), [made.inside]) &&
+      broken.cached === whole,
+    {
+      folders: broken.folders,
+      road: broken.inFolder(FOLDER_ID),
+      cached: broken.cached,
+    },
+  );
+
+  const note = `document.querySelector("[data-folder-retry]")?.parentElement.textContent.trim()`;
+  const shown = await page.evaluate(`return ${note} ?? null;`);
+  await page.evaluate(
+    `document.querySelector("[data-folder-retry]")?.click(); return true;`,
+  );
+  const retried = await waitFor(
+    page,
+    `!document.querySelector("[data-folder-retry]") && document.querySelectorAll('.playlist-folder-content [data-context-id]').length === ${FOLDER_MEMBERS.length + 1}`,
+    15_000,
+  );
+  const focused = await page.evaluate(
+    "return document.activeElement?.tagName ?? null;",
+  );
+  record(
+    "a folder error is shown, and Try again reloads it",
+    Boolean(shown?.includes("Some folders could not be loaded.")) &&
+      retried &&
+      focused === "H1",
+    { shown, retried, focused },
+  );
+
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        {
+          path: `/playlist-folders/${made.folder}/children`,
+          status: 404,
+          times: 1,
+        },
+      ],
+    },
+  ]);
+  await refreshAndSettle(page);
+  const empty = await folderView(page);
+  record(
+    "a folder answering 404 is an empty folder, and that tree is saved",
+    sameList(empty.folders, both) &&
+      empty.inFolder(made.folder).length === 0 &&
+      empty.inFolder(FOLDER_ID).length === FOLDER_MEMBERS.length &&
+      empty.cached === whole - 1,
+    { folders: empty.folders, cached: empty.cached },
+  );
+
+  const found = {};
+  for (const text of ["royksopp", "lona strasse", "don't"]) {
+    await applyControls(page, { text });
+    await sleep(300);
+    found[text] = (await readView(page, "playlists")).items.map(
+      (item) => item.id,
+    );
+  }
+  record(
+    "text filter folds letters and apostrophes (royksopp, lona strasse, don't)",
+    Object.values(found).every((list) => sameList(list, [made.folded])),
+    found,
+  );
+  await applyControls(page, {});
+  // Later checks count the seeded playlists only.
+  await clearCachedSection(page, "playlists");
+  await clearCachedSection(page, FOLDER_CACHE_SECTION);
+}
+
 /** Library view: sort, text, favorites and content on the four sections, with auto-load. */
 export async function runLibraryView({ page, check, artifactDir }) {
   const results = [];
@@ -462,6 +818,8 @@ export async function runLibraryView({ page, check, artifactDir }) {
   };
 
   try {
+    // A list saved by an earlier scenario would be reloaded in full.
+    await clearCache(page);
     await reloadApp(page);
     await startFixture(page);
     await page.evaluate(
@@ -528,6 +886,8 @@ export async function runLibraryView({ page, check, artifactDir }) {
       4000,
     );
     const during = await readView(page, "albums");
+    const announce = `document.querySelector("[data-library-announce][role='status']")?.textContent`;
+    const saidDuring = await page.evaluate(`return ${announce} ?? null;`);
     record(
       "albums auto-load: status shows and Load more is hidden while pages load",
       loadingShown && during.loadingAll && !during.loadMore,
@@ -540,6 +900,16 @@ export async function runLibraryView({ page, check, artifactDir }) {
     await fixtureCall(page, "configure", [{ delayPaths: [] }]);
 
     const albumDesc = await expectView(page, "albums", { sort: "title-desc" });
+    const saidAfter = await waitFor(
+      page,
+      `${announce} === "Showing 250 of 250"`,
+      5000,
+    );
+    record(
+      "the result count is announced once the list has loaded, not per page",
+      saidDuring === "" && saidAfter,
+      { saidDuring, saidAfter },
+    );
     record(
       "albums title-desc: auto-loads every page and lists the page-3 album first",
       albumDesc.ok &&
@@ -674,6 +1044,14 @@ export async function runLibraryView({ page, check, artifactDir }) {
     );
     await applyControls(page, {});
 
+    const rated = await ratingWithoutFavorites(page);
+    record(
+      "a rating change does not re-sort the list while Favorites is off",
+      rated.sorting > 0 && rated.rating === 0 && rated.before !== rated.after,
+      rated,
+    );
+    await applyControls(page, {});
+
     // Songs.
     await openSection(page, "songs");
     await waitFor(
@@ -689,10 +1067,13 @@ export async function runLibraryView({ page, check, artifactDir }) {
         content: Boolean(document.querySelector('select[data-library-content]')),
       };`,
     );
+    const unrated = await page.evaluate(
+      `return document.querySelector('select[data-library-content] option[value="clean"]')?.textContent ?? null;`,
+    );
     record(
       "songs toolbar has sort, text, favorites and content controls",
-      Object.values(songControls).every(Boolean),
-      songControls,
+      Object.values(songControls).every(Boolean) && unrated === "Not explicit",
+      { ...songControls, unrated },
     );
 
     const songAsc = await expectView(page, "songs", { sort: "title-asc" });
@@ -825,9 +1206,13 @@ export async function runLibraryView({ page, check, artifactDir }) {
       playlistFolder.summary,
     );
     await applyControls(page, {});
+    await checkRemembered(page, record);
+    await checkFolders(page, record);
 
     // Auto-load after a page error: the request count stays bounded and the
-    // status and Load more settle (reload first, so the list loads afresh).
+    // status and Load more settle (reload with nothing saved, so the list loads
+    // page by page; a saved full list is refreshed out of sight instead).
+    await clearCachedSection(page, "albums");
     await reloadApp(page);
     await startFixture(page, { rejectPaths: ["offset=200"] });
     await page.evaluate(
@@ -867,8 +1252,45 @@ export async function runLibraryView({ page, check, artifactDir }) {
       },
     );
 
+    // The third page holds this album, and it failed.
+    await applyControls(page, {
+      sort: "title-desc",
+      text: "Library Album 250",
+    });
+    const partialNote = `document.querySelector("[data-library-retry]")?.parentElement.textContent.trim()`;
+    await waitFor(page, partialNote, 8000);
+    const partial = await readView(page, "albums");
+    const partialText = await page.evaluate(`return ${partialNote} ?? null;`);
+    await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+    await page.evaluate(
+      `document.querySelector("[data-library-retry]")?.click(); return true;`,
+    );
+    const whole = await waitFor(
+      page,
+      `document.querySelector(".library-result-count")?.textContent.trim() === "1 of 250" && !document.querySelector(".library-stale-note")`,
+      15_000,
+    );
+    const retryFocus = await page.evaluate(
+      "return document.activeElement?.tagName ?? null;",
+    );
+    record(
+      "a filter over a partly loaded list says so and retries, not No matches",
+      Boolean(partialText?.includes("not fully loaded")) &&
+        !partial.noMatches &&
+        whole &&
+        retryFocus === "H1",
+      {
+        partialText,
+        noMatches: partial.noMatches,
+        whole,
+        retryFocus,
+      },
+    );
+    await applyControls(page, {});
+
     // Cyclic list cursor: a returned next that was already requested keeps
     // the items, stops paging, shows an error, and Refresh recovers.
+    await clearCachedSection(page, "albums");
     await reloadApp(page);
     await startFixture(page, { repeatLibraryCursor: true });
     await page.evaluate(
@@ -882,9 +1304,10 @@ export async function runLibraryView({ page, check, artifactDir }) {
           request.query?.ids === undefined,
       ).length;
     await openSection(page, "albums");
+    // A later page failed, so it is not worded as a failed refresh.
     const cycleNoteShown = await waitFor(
       page,
-      `[...document.querySelectorAll(".library-stale-note")].some((node) => node.textContent.includes("Refresh failed"))`,
+      `[...document.querySelectorAll(".library-stale-note")].some((node) => node.textContent.includes("Could not load more") && !node.textContent.includes("Refresh failed"))`,
       15_000,
     );
     const cycleSettled = await waitFor(
@@ -952,6 +1375,8 @@ export async function runLibraryView({ page, check, artifactDir }) {
         rendered: recoveredView.items.length,
       },
     );
+
+    await checkLoadMoreFocus(page, record);
 
     // Persistence: choices survive a reload and stay per section.
     await reloadApp(page);
@@ -1075,6 +1500,34 @@ export async function runLibraryView({ page, check, artifactDir }) {
     );
     const topAfterUpdate = await page.evaluate(`return ${firstRowTop};`);
     await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+
+    let actionRows;
+    try {
+      await page.send("Emulation.setDeviceMetricsOverride", {
+        width: 1000,
+        height: 700,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await waitFor(page, "window.innerWidth === 1000", 3000);
+      await sleep(300);
+      actionRows = await page.evaluate(`
+        const buttons = [...document.querySelectorAll(".library-detail-actions button")];
+        return {
+          count: buttons.length,
+          centers: [...new Set(buttons.map((button) => {
+            const box = button.getBoundingClientRect();
+            return Math.round(box.top + box.height / 2);
+          }))],
+        };`);
+    } finally {
+      await page.send("Emulation.clearDeviceMetricsOverride", {});
+    }
+    record(
+      "a playlist's actions, Refresh included, fit one row at 1000 px",
+      actionRows.count >= 5 && actionRows.centers.length === 1,
+      actionRows,
+    );
     record(
       "detail refresh indicator leaves the track list in place",
       rowsCached &&
@@ -1111,9 +1564,7 @@ export async function runLibraryView({ page, check, artifactDir }) {
     // The 250 albums and 120 songs above would otherwise stay in the native
     // library cache and the in-memory store, and the next scenario (performance)
     // would start from them. Clear the cache, then reload for a fresh store.
-    await page.evaluate(
-      `await window.__TAURI_INTERNALS__.invoke("library_cache_clear", { scope: ${q(LIBRARY_CACHE_SCOPE)} }); return true;`,
-    );
+    await clearCache(page);
     await reloadApp(page);
   }
 }

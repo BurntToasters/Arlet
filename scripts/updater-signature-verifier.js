@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { safeChildEnv } from "./safe-child-env.cjs";
 
 // Shape checks in validate-updater-manifest.js intentionally stay cheap. This
 // release-only gate performs the cryptographic check against the public key
@@ -142,8 +143,10 @@ export function verifyUpdaterSignatures({
       );
       verifierArgs.push(artifactPath, normalizedPath);
     }
+    // Cargo runs dependency build scripts, which must not see release secrets.
     const result = runner("cargo", verifierArgs, {
       cwd: root,
+      env: safeChildEnv(),
       stdio: "inherit",
       timeout: 180_000,
       windowsHide: true,
@@ -227,7 +230,7 @@ export function verifyUpdaterSignaturePayload({
         encoding: "utf8",
         timeout: 180_000,
         windowsHide: true,
-        ...(env ? { env } : {}),
+        env: safeChildEnv(env ?? process.env),
       },
     );
     if (result?.error) {

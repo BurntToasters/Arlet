@@ -29,5 +29,5 @@ export function findRestrictedDrops(
 
 /** The notice shown when MusicKit removed explicit songs under a restriction. */
 export function restrictedSkipNotice(count: number): string {
-  return `Skipped ${count} explicit song${count === 1 ? "" : "s"} because MusicKit restricted explicit content.`;
+  return `Skipped ${count} explicit song${count === 1 ? "" : "s"} because Apple Music restricted explicit content.`;
 }

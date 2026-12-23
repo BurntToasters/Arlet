@@ -7,7 +7,7 @@ import {
   RefreshCw,
   Sparkles,
 } from "lucide-preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import {
   useAppController,
@@ -23,6 +23,7 @@ import {
 } from "../components/Skeleton.tsx";
 import { SongRow } from "../components/SongRow.tsx";
 import { EmptyState } from "./EmptyState.tsx";
+import { OfflineState, useOffline } from "./CatalogPage.tsx";
 import type { Album, Playlist, Track } from "../domain/music.ts";
 import type { BrowseGenre, BrowseShelfKind } from "../musickit/browse.ts";
 import { reportActionError } from "../components/action-errors.ts";
@@ -36,6 +37,14 @@ const SHELF_TITLES: Record<BrowseShelfKind, string> = {
   playlists: "Top Playlists",
   cityCharts: "City Charts",
   dailyCharts: "Daily Top 100",
+};
+
+const SHELF_SINGULAR: Record<BrowseShelfKind, string> = {
+  songs: "top song",
+  albums: "top album",
+  playlists: "top playlist",
+  cityCharts: "city chart",
+  dailyCharts: "daily chart",
 };
 
 function cardTrack(item: Album | Playlist): Track {
@@ -61,6 +70,7 @@ function Card({
   const title = track.title;
   return (
     <CardShell
+      listItem
       contextData={{
         "data-context-kind": kind,
         "data-context-id": item.id,
@@ -112,7 +122,7 @@ function CardGrid({
   kind: "album" | "playlist";
 }): JSX.Element {
   return (
-    <div className="home-discovery-grid">
+    <div className="home-discovery-grid" role="list">
       {items.map((item) => (
         <Card key={item.id} item={item} kind={kind} />
       ))}
@@ -205,7 +215,9 @@ export function BrowseView(): JSX.Element {
     browse.songs.length > 0 ||
     browse.albums.length > 0 ||
     browse.playlists.length > 0;
-  const initialLoad = loading && !hasData;
+  // "idle" is a load that has not started yet, not an empty result.
+  const waiting = loading || browse.status === "idle";
+  const initialLoad = waiting && !hasData;
   // Also reloads once a sign-in finishes, which resets Browse to idle. The
   // in-flight state is read from a ref: as an effect trigger it would retry a
   // failing load forever.
@@ -216,11 +228,36 @@ export function BrowseView(): JSX.Element {
   // The shelf open under "See all", if any.
   const [expanded, setExpanded] = useState<BrowseShelfKind | undefined>();
   const expandedHeading = useRef<HTMLHeadingElement>(null);
+  const pageHeading = useRef<HTMLHeadingElement>(null);
+  const offline = useOffline();
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const seeAllSection = useRef<HTMLElement>(null);
+  const shownCount = useRef(0);
+  // Read during render, while a focused "Load more" is still in the page.
+  const moreLeaving =
+    expanded !== undefined &&
+    !browse.paging[expanded]?.next &&
+    moreButton.current !== null &&
+    document.activeElement === moreButton.current;
+  useLayoutEffect(() => {
+    if (moreLeaving) {
+      // The first item the last page added, else the heading.
+      const items = seeAllSection.current?.querySelectorAll<HTMLButtonElement>(
+        "button.library-track-row, button.home-discovery-card",
+      );
+      const added = Array.from(items ?? [])
+        .slice(shownCount.current)
+        .find((item) => !item.disabled);
+      (added ?? expandedHeading.current)?.focus();
+    }
+    shownCount.current = expanded ? browse[expanded].length : 0;
+  });
   useEffect(() => {
     if (authorized && !pending && !loadingRef.current)
       void Promise.resolve(controller.loadBrowse()).catch(() => undefined);
   }, [authorized, pending, idle, controller]);
-  useEffect(() => {
+  // Layout effect: a late passive one would take focus back from the page heading.
+  useLayoutEffect(() => {
     if (expanded) expandedHeading.current?.focus();
   }, [expanded]);
   useEffect(() => {
@@ -231,8 +268,11 @@ export function BrowseView(): JSX.Element {
   }, [browse, expanded, loading]);
 
   if (!authorized) {
+    if (offline) return <OfflineState />;
+    const ready = state.initialization.status === "ready";
     return (
       <EmptyState
+        headingLevel={1}
         icon={Sparkles}
         title="Sign in to browse Apple Music"
         description="Connect your Apple Music account to explore charts."
@@ -240,41 +280,21 @@ export function BrowseView(): JSX.Element {
           <button
             className="primary-button"
             type="button"
+            disabled={!ready || pending}
             onClick={() => void controller.authorize().catch(reportActionError)}
           >
-            Sign in
+            {pending ? "Signing in…" : "Sign in"}
           </button>
         }
       />
     );
   }
-  if (
-    browse.status === "error" &&
-    !browse.songs.length &&
-    !browse.albums.length &&
-    !browse.playlists.length
-  ) {
-    return (
-      <EmptyState
-        icon={AlertCircle}
-        title="Browse could not be loaded"
-        description={browse.error ?? "Try again in a moment."}
-        action={
-          <button
-            className="secondary-button"
-            type="button"
-            onClick={() =>
-              void Promise.resolve(
-                controller.loadBrowse({ refresh: true }),
-              ).catch(() => undefined)
-            }
-          >
-            Try again
-          </button>
-        }
-      />
+  const failed = browse.status === "error" && !hasData;
+  const refresh = (): void => {
+    void Promise.resolve(controller.loadBrowse({ refresh: true })).catch(
+      () => undefined,
     );
-  }
+  };
 
   const chooseGenre = (genreId: string): void => {
     setExpanded(undefined);
@@ -282,7 +302,7 @@ export function BrowseView(): JSX.Element {
       () => undefined,
     );
   };
-  const scope = browse.genreId ? "this genre" : "this storefront";
+  const scope = browse.genreId ? "this genre" : "your country";
   const seeAll = (kind: BrowseShelfKind) => () => setExpanded(kind);
 
   const songRows = (tracks: readonly Track[]): JSX.Element => (
@@ -320,6 +340,7 @@ export function BrowseView(): JSX.Element {
     const title = SHELF_TITLES[kind];
     const paging = browse.paging[kind];
     const count = browse[kind].length;
+    const busy = loading || paging?.status === "loading";
     let items: JSX.Element;
     switch (kind) {
       case "songs":
@@ -333,6 +354,7 @@ export function BrowseView(): JSX.Element {
     }
     return (
       <section
+        ref={seeAllSection}
         className="browse-see-all-view"
         aria-labelledby="browse-see-all-heading"
       >
@@ -340,7 +362,10 @@ export function BrowseView(): JSX.Element {
           <button
             className="secondary-button"
             type="button"
-            onClick={() => setExpanded(undefined)}
+            onClick={() => {
+              pageHeading.current?.focus();
+              setExpanded(undefined);
+            }}
           >
             <ArrowLeft aria-hidden="true" size={16} /> Back to Browse
           </button>
@@ -360,17 +385,19 @@ export function BrowseView(): JSX.Element {
             {paging.error ?? "Try again in a moment."}
           </p>
         ) : null}
-        {paging?.next && paging.status !== "loading" ? (
+        {paging?.next ? (
           <div className="browse-see-all-more">
             <button
+              ref={moreButton}
               className="secondary-button"
               type="button"
-              disabled={loading}
-              onClick={() =>
+              aria-disabled={busy || undefined}
+              onClick={() => {
+                if (busy) return;
                 void Promise.resolve(
                   controller.loadMoreBrowseShelf(kind),
-                ).catch(() => undefined)
-              }
+                ).catch(() => undefined);
+              }}
             >
               Load more
             </button>
@@ -378,7 +405,9 @@ export function BrowseView(): JSX.Element {
         ) : null}
         {count && !paging?.next && paging?.status !== "loading" ? (
           <p className="browse-see-all-end">
-            All {count} {title.toLowerCase()} are shown.
+            {count === 1
+              ? `The only ${SHELF_SINGULAR[kind]} is shown.`
+              : `All ${count} ${title.toLowerCase()} are shown.`}
           </p>
         ) : null}
       </section>
@@ -390,18 +419,18 @@ export function BrowseView(): JSX.Element {
       <div className="page-heading">
         <div>
           <span className="eyebrow">Apple Music</span>
-          <h1 tabIndex={-1}>Browse</h1>
+          <h1 ref={pageHeading} tabIndex={-1}>
+            Browse
+          </h1>
         </div>
         <button
           className="icon-button"
           type="button"
           aria-label="Refresh Browse"
-          disabled={loading}
-          onClick={() =>
-            void Promise.resolve(
-              controller.loadBrowse({ refresh: true }),
-            ).catch(() => undefined)
-          }
+          aria-disabled={loading || undefined}
+          onClick={() => {
+            if (!loading) refresh();
+          }}
         >
           <RefreshCw size={16} className={loading ? "spin" : ""} />
         </button>
@@ -412,12 +441,31 @@ export function BrowseView(): JSX.Element {
         loading={loading}
         onChange={chooseGenre}
       />
-      {browse.error ? (
+      {browse.error && !failed ? (
+        // The charts are one request, so an error means none was refreshed.
         <p className="library-stale-note" role="status">
-          Some charts could not be refreshed: {browse.error}
+          Refresh failed. Showing saved charts. {browse.error}
         </p>
       ) : null}
-      {expanded ? (
+      {failed ? (
+        <EmptyState
+          icon={AlertCircle}
+          title="Browse could not be loaded"
+          description={browse.error ?? "Try again in a moment."}
+          action={
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={() => {
+                pageHeading.current?.focus();
+                refresh();
+              }}
+            >
+              Try again
+            </button>
+          }
+        />
+      ) : expanded ? (
         seeAllView(expanded)
       ) : (
         <>
@@ -438,7 +486,7 @@ export function BrowseView(): JSX.Element {
               <SkeletonStatus label="Loading Browse…">
                 <SkeletonRows count={6} />
               </SkeletonStatus>
-            ) : loading ? null : (
+            ) : waiting ? null : (
               <EmptyState
                 icon={ListMusic}
                 title="No top songs"
@@ -465,7 +513,7 @@ export function BrowseView(): JSX.Element {
               />
             ) : initialLoad ? (
               <SkeletonCardGrid count={6} />
-            ) : loading ? null : (
+            ) : waiting ? null : (
               <EmptyState
                 icon={Disc3}
                 title="No top albums"
@@ -494,7 +542,7 @@ export function BrowseView(): JSX.Element {
               />
             ) : initialLoad ? (
               <SkeletonCardGrid count={6} />
-            ) : loading ? null : (
+            ) : waiting ? null : (
               <EmptyState
                 icon={ListMusic}
                 title="No top playlists"

@@ -107,71 +107,81 @@ window materials are implemented; the 2026-09-11 notes below are history.
 
 Confirmed, deferred:
 
-- [ ] A reload does not refetch the hosted token outside the 14-day expiry window (needed for key rotation).
-- [ ] `hosted_token::token` awaits the minimum-version policy, then the token, in sequence; fetch both at once.
-- [ ] `library_cache` commands are synchronous bodies under `#[tauri::command(async)]`.
-- [ ] `OnDefaultDeviceChanged` takes a lock and releases a device inside the callback.
-- [ ] Ctrl+K while already on Search navigates to an empty query and clears results.
-- [ ] Playback errors are hidden at narrow window widths.
-- [ ] `src/musickit/errors.ts` maps any message containing "token" and "invalid" to `TOKEN_EXPIRED`.
-- [ ] Copy case drift: "Play Next" in `SelectionBar.tsx`, "Play next" in menus.
+- [x] A reload does not refetch the hosted token outside the 14-day expiry window (needed for key rotation). Done: `get_developer_token` takes `refresh`, used by `src/app/session-health.ts`.
+- [x] `hosted_token::token` awaits the minimum-version policy, then the token, in sequence; fetch both at once. Done in `src-tauri/src/hosted_token.rs`.
+- [x] `library_cache` commands are synchronous bodies under `#[tauri::command(async)]`. Done: they run on blocking threads (`off_runtime`).
+- [x] `OnDefaultDeviceChanged` takes a lock and releases a device inside the callback. Done: the callbacks only forward to a watcher thread (`system_events.rs`).
+- [x] Ctrl+K while already on Search navigates to an empty query and clears results. Done in `src/app/open-search.ts`.
+- [x] Playback errors are hidden at narrow window widths. Done in `src/styles/base/13-responsive.css`.
+- [x] `src/musickit/errors.ts` maps any message containing "token" and "invalid" to `TOKEN_EXPIRED`. Done: `APPLE_TOKEN_PATTERN`.
+- [x] Copy case drift: "Play Next" in `SelectionBar.tsx`, "Play next" in menus. Done: both say "Play next".
 
 Unverified (reported by the audit, not re-read):
 
-- [ ] Offline states on Browse, Radio, Search and Curator.
-- [ ] Two focus traps when an update dialog opens over another dialog.
-- [ ] `LibraryView` re-renders on a rating change.
-- [ ] Refresh buttons lose focus.
-- [ ] One failed id chunk fails a whole catalog lookup.
-- [ ] Cache rows have no schema version.
-- [ ] Stable-forbidden environment switches without a consumer.
-- [ ] `lint-comments.mjs` on a missing path.
-- [ ] Release preflight trims the hosted token before checking it.
+- [x] Offline states on Browse, Radio, Search and Curator. Done: `OfflineState` in `src/views/CatalogPage.tsx`.
+- [x] Two focus traps when an update dialog opens over another dialog. Done: key layers in `src/components/use-modal-dialog.ts`.
+- [x] `LibraryView` re-renders on a rating change. Done: it reads ratings only with the Favorites filter.
+- [x] Refresh buttons lose focus. Done: page Refresh buttons use `aria-disabled`.
+- [x] One failed id chunk fails a whole catalog lookup. Done: `library-detail.ts`, `curators.ts`, and `activities.ts` keep the rest.
+- [x] Cache rows have no schema version. Done: `ROW_FORMAT` in `library_cache.rs`.
+- [x] Stable-forbidden environment switches without a consumer. Done in `scripts/release-policy.cjs`.
+- [x] `lint-comments.mjs` on a missing path. Done: it fails.
+- [x] Release preflight trims the hosted token before checking it. Done: `release-preflight.js` rejects whitespace.
 
 Added in the 2026-12-06 pre-stable audit:
 
 **Rust**
 
-- [ ] Library cache corruption is handled only at open (`library_cache.rs`); later read errors are not recovered.
+- [x] Library cache corruption is handled only at open (`library_cache.rs`); later read errors are not recovered. Done: `recovering`.
 - [x] Each page write rescans its section.
-- [ ] Sign-out leaves rows in free pages of the cache file.
-- [ ] A partial media-session setup leaks handlers (`windows_media.rs`).
+- [x] Sign-out leaves rows in free pages of the cache file. Done: `secure_delete` and a WAL truncate.
+- [x] A partial media-session setup leaks handlers (`windows_media.rs`). Done: `Session` removes them on drop.
 
 **Security**
 
-- [ ] `paste_clipboard_text` has no Rust-side gate.
-- [ ] The Phase 0 diagnostic command and `allow-set-size` ship in the release capability.
-- [ ] The logging list in `docs/SECURITY.md` is out of date.
+- [x] `paste_clipboard_text` has no Rust-side gate. Done: foreground check in `clipboard_paste.rs`.
+- [x] The Phase 0 diagnostic command and `allow-set-size` ship in the release capability. Done: added at runtime in `main.rs` for development and E2E builds only.
+- [x] The logging list in `docs/SECURITY.md` is out of date. Done there.
 
 **Playback**
 
-- [ ] A queue-row click writes back a stale queue snapshot (`playback.ts`).
-- [ ] A failed queue refill still consumes its chunk.
-- [ ] `session.refilling` has four writers.
-- [ ] The restricted-content Play error carries no `reason`.
-- [ ] Songs dropped by a content restriction stay in `session.collection` and `startHistory`.
+- [x] A queue-row click writes back a stale queue snapshot (`playback.ts`). Done: `playQueueItem` reads MusicKit's queue again.
+- [x] A failed queue refill still consumes its chunk. Done: `queue-continuation.ts` retries first.
+- [x] `session.refilling` has four writers. Done: replaced by `holds` in `queue-continuation.ts`.
+- [x] The restricted-content Play error carries no `reason`. Done: `CONTENT_RESTRICTED` in `playback-play.ts`.
+- [x] Songs dropped by a content restriction stay in `session.collection` and `startHistory`. Done in `playback-play.ts`.
 
 **UI**
 
-- [ ] Lists load once per session and do not refresh.
-- [ ] "Update channel in use" shows Stable before the first update check.
-- [ ] The update-ready prompt is hidden in the mini player.
-- [ ] The reset dialog copy understates what a reset clears.
-- [ ] The support report copy overstates how much is redacted.
+- [ ] Browse and Radio load once per session and do not refresh by themselves. Library and Home reload after 15 minutes.
+- [x] "Update channel in use" shows Stable before the first update check. Done: it shows "Not checked yet".
+- [x] The update-ready prompt is hidden in the mini player. Done: `MiniPlayer.tsx` shows a hint; the dialog waits for the full window.
+- [x] The reset dialog copy understates what a reset clears. Done in `ResetSettingsDialog.tsx`.
+- [x] The support report copy overstates how much is redacted. Done in `SettingsView.tsx`.
 
 **Tooling**
 
-- [ ] `session-restore` is not enforced as the last scenario in custom E2E scenario lists.
-- [ ] `release-policy.cjs` has five dead override names.
-- [ ] `docs/RELEASE.md` and `docs/TESTING.md` have drifted from the scripts.
-- [ ] Per-file `.asc` signatures are checked for presence only, not verified.
-- [ ] Nothing checks the live updater feed on a schedule.
-- [ ] `sync-version` leaves the CHANGELOG downloads table mis-padded; `prettier` must re-pad it.
+- [x] `session-restore` is not enforced as the last scenario in custom E2E scenario lists. Done: `e2e-app.js` runs them in registry order.
+- [x] `release-policy.cjs` has five dead override names. Done.
+- [x] `docs/RELEASE.md` and `docs/TESTING.md` have drifted from the scripts. Done.
+- [x] Per-file `.asc` signatures are checked for presence only, not verified. Done in `verify-release-draft.js`.
+- [x] Nothing checks the live updater feed on a schedule. Done: `.github/workflows/weekly-checks.yml`.
+- [x] `sync-version` leaves the CHANGELOG downloads table mis-padded; `prettier` must re-pad it. Done: `padTable` in `sync-version-helpers.js`.
 
 **Other**
 
-- [ ] Pins have the same failed-read overwrite as settings had (`src/app/pins.ts`: a failed read becomes an empty list that is then saved).
-- [ ] Defer app reloads while an update is downloading.
+- [x] Pins have the same failed-read overwrite as settings had (`src/app/pins.ts`: a failed read becomes an empty list that is then saved). Done: `controller-pins.ts` refuses to save after a failed read.
+- [x] Defer app reloads while an update is downloading. Done: `reloadAfterDownload`.
+
+Hand checks, on a signed build:
+
+- [ ] Taskbar thumbnail buttons after a tray hide and show, and after an Explorer restart.
+- [ ] A maximized window moved to a second monitor.
+- [ ] A closed lid on a docked laptop.
+- [ ] Unplugging headphones.
+- [ ] Arlet's and WebView2's media entries in the Windows media flyout.
+- [ ] Title bar drag after a quick click.
+- [ ] Whether a favorited song shows up in Apple's Favorite Songs playlist.
 
 ## ✅ Phase 0 Scaffolding (Completed)
 

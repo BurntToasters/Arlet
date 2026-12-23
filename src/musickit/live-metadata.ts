@@ -86,7 +86,7 @@ export function isLiveMediaItem(item: MusicKit.MediaItem): boolean {
   return attributes.isLive === true || /station/iu.test(String(type ?? ""));
 }
 
-/** Preact hook: re-renders when the live text changes. Not rendered yet. */
+/** Preact hook: re-renders when the live text changes. */
 export function useLiveMetadata(): LiveMetadata | undefined {
   const [metadata, setMetadata] = useState<LiveMetadata | undefined>(
     getLiveMetadata,

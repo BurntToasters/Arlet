@@ -368,14 +368,16 @@ test("verifier rejects a cryptographic failure and removes its temporary files",
 
 // Failure modes for the live read and `min-version:check`, written before
 // fetchLiveMinimumVersionPolicy and checkLiveMinimumVersionPolicy:
-// - 403 or 404 is reported as "not published", never as a valid policy or a generic error;
+// - 404 is reported as "not published", never as a valid policy or a generic error;
+// - 403 (an edge refusal) is taken for "not published" and lets a publish skip its checks;
 // - an unreachable host or a 500 fails the check;
 // - a 200 body that is not JSON, has extra keys, or has a non-canonical floor fails;
 // - a far-future issuedAt on the live file fails;
 // - a 200 body whose signature does not verify fails, and temp files are removed;
 // - the check needs no secrets: only cargo runs (no signer, no doctl, no upload), the
 //   child env carries no signing key, and every request is a GET with no-store;
-// - the CLI `check-live` resolves on a verified policy and rejects on a 403.
+// - the CLI `check-live` resolves on a verified policy and rejects on a 403;
+// - verification hands cargo any release secret, not only the signing key.
 
 function liveWorld({
   status = 200,
@@ -413,25 +415,47 @@ function checkOptions(world, directory, overrides = {}) {
   };
 }
 
-test("live check reports 403 and 404 as not published, never as a valid policy", async () => {
-  for (const status of [403, 404]) {
-    const world = liveWorld({ status });
-    const directory = tempDirectory();
-    try {
-      assert.deepEqual(
-        await fetchLiveMinimumVersionPolicy(checkOptions(world, directory)),
-        { published: false, httpStatus: status },
-      );
-      await assert.rejects(
-        checkLiveMinimumVersionPolicy(checkOptions(world, directory)),
-        new RegExp(
-          `min-version\\.json is not published \\(HTTP ${status}\\)`,
-          "u",
-        ),
-      );
-    } finally {
-      fs.rmSync(directory, { recursive: true, force: true });
-    }
+test("live check reports only 404 as not published and 403 as an error", async () => {
+  const directory = tempDirectory();
+  try {
+    const missing = liveWorld({ status: 404 });
+    assert.deepEqual(
+      await fetchLiveMinimumVersionPolicy(checkOptions(missing, directory)),
+      { published: false, httpStatus: 404 },
+    );
+    await assert.rejects(
+      checkLiveMinimumVersionPolicy(checkOptions(missing, directory)),
+      /min-version\.json is not published \(HTTP 404\)/,
+    );
+    await assert.rejects(
+      fetchLiveMinimumVersionPolicy(
+        checkOptions(liveWorld({ status: 403 }), directory),
+      ),
+      /min-version\.json answered HTTP 403/,
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("verification gives cargo no release secret", async () => {
+  const directory = tempDirectory();
+  const world = liveWorld({ body: JSON.stringify(validPolicy()) });
+  try {
+    await checkLiveMinimumVersionPolicy(
+      checkOptions(world, directory, {
+        env: {
+          PATH: "bin",
+          TAURI_SIGNING_PRIVATE_KEY: "secret",
+          GPG_PASSPHRASE: "secret",
+          AZURE_CLIENT_SECRET: "secret",
+          ARLET_TOKEN_SPACES_SECRET: "secret",
+        },
+      }),
+    );
+    assert.deepEqual(world.calls.runs[0].env, { PATH: "bin" });
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
@@ -567,7 +591,7 @@ test("check-live command resolves on a verified policy and rejects on a 403", as
         tempRoot: directory,
         log: () => {},
       }),
-      /min-version\.json is not published \(HTTP 403\)/,
+      /min-version\.json answered HTTP 403/,
     );
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });

@@ -6,6 +6,7 @@ import {
   type ShortcutGroup,
   type ShortcutHelp,
 } from "../app/shortcuts.ts";
+import { getState } from "../state.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
 
 const GROUPS: readonly ShortcutGroup[] = ["Playback", "Navigation", "Window"];
@@ -76,6 +77,11 @@ export function ShortcutOverlay({
         <p className="shortcut-overlay-note">
           Playback keys are off while you type in a field or dialog.
         </p>
+        {getState().settings.singleKeyShortcuts === false ? (
+          <p className="shortcut-overlay-note">
+            M and ? are turned off in Settings. Ctrl+/ still opens this list.
+          </p>
+        ) : null}
         {GROUPS.map((group) => {
           const entries = SHORTCUT_HELP.filter(
             (entry) => groupOf(entry) === group,

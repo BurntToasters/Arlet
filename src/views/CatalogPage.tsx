@@ -1,6 +1,9 @@
-import { AlertCircle, ChevronDown, UserRound } from "lucide-preact";
+import { AlertCircle, ChevronDown, UserRound, WifiOff } from "lucide-preact";
 import type { JSX } from "preact";
-import { useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useAppSelector } from "../app/context.tsx";
+import { reloadAfterDownload } from "../app/controller-support.ts";
+import { useOnline } from "../app/use-online.ts";
 import { SkeletonCardGrid, SkeletonStatus } from "../components/Skeleton.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 
@@ -30,8 +33,50 @@ export interface CatalogPageProps<T> {
   renderPage: (page: T) => JSX.Element;
 }
 
+/** True while Apple Music is out of reach, so "Sign in" would be wrong. */
+export function useOffline(): boolean {
+  const cached = useAppSelector((state) => state.library.offline);
+  const online = useOnline();
+  return cached || !online;
+}
+
+/** Shown in place of a signed-out state while offline. */
+export function OfflineState({
+  headingLevel = 1,
+  reconnect = true,
+}: {
+  headingLevel?: 1 | 2;
+  /** False where the offline banner already offers Reconnect. */
+  reconnect?: boolean;
+}): JSX.Element {
+  const online = useOnline();
+  return (
+    <EmptyState
+      icon={WifiOff}
+      headingLevel={headingLevel}
+      title={
+        online
+          ? "Arlet can't connect to Apple Music right now"
+          : "You're offline"
+      }
+      description="Reconnect to load the latest from Apple Music."
+      action={
+        reconnect ? (
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={reloadAfterDownload}
+          >
+            Reconnect
+          </button>
+        ) : undefined
+      }
+    />
+  );
+}
+
 /**
- * Signed-out, error, and loading states for an Apple Music catalog page. Once
+ * Offline, signed-out, error, and loading states for an Apple Music catalog page. Once
  * the page is ready, it renders the page itself through renderPage.
  */
 export function CatalogPage<T>({
@@ -44,55 +89,85 @@ export function CatalogPage<T>({
   onRetry,
   renderPage,
 }: CatalogPageProps<T>): JSX.Element {
-  if (!authorized) {
-    return (
-      <EmptyState
-        icon={UserRound}
-        title={texts.signInTitle}
-        description={texts.signInDescription}
-        action={
-          <button
-            className="primary-button"
-            type="button"
-            disabled={signInDisabled}
-            onClick={onSignIn}
-          >
-            {signInPending ? "Signing in…" : "Sign in"}
-          </button>
-        }
-      />
-    );
-  }
+  const offline = useOffline();
+  const root = useRef<HTMLDivElement>(null);
+  const shown = authorized
+    ? (load?.status ?? "loading")
+    : offline
+      ? "offline"
+      : "signed-out";
+  const previous = useRef(shown);
+  // Read during render, while the old heading or button is still in the page.
+  const heldFocus =
+    previous.current !== shown &&
+    Boolean(root.current?.contains(document.activeElement));
+  useLayoutEffect(() => {
+    previous.current = shown;
+    if (heldFocus && !root.current?.contains(document.activeElement)) {
+      root.current?.querySelector("h1")?.focus({ preventScroll: true });
+    }
+  });
 
-  if (!load) {
-    return (
-      <>
-        <h1 className="sr-only" tabIndex={-1}>
-          {texts.heading}
-        </h1>
-        <SkeletonStatus label={texts.loadingLabel}>
-          <SkeletonCardGrid count={6} />
-        </SkeletonStatus>
-      </>
-    );
-  }
+  const body = (): JSX.Element => {
+    if (!authorized) {
+      if (offline) return <OfflineState />;
+      return (
+        <EmptyState
+          headingLevel={1}
+          icon={UserRound}
+          title={texts.signInTitle}
+          description={texts.signInDescription}
+          action={
+            <button
+              className="primary-button"
+              type="button"
+              disabled={signInDisabled}
+              onClick={onSignIn}
+            >
+              {signInPending ? "Signing in…" : "Sign in"}
+            </button>
+          }
+        />
+      );
+    }
 
-  if (load.status === "error") {
-    return (
-      <EmptyState
-        icon={AlertCircle}
-        title={texts.errorTitle}
-        description={load.message}
-        action={
-          <button className="secondary-button" type="button" onClick={onRetry}>
-            Try again
-          </button>
-        }
-      />
-    );
-  }
+    if (!load) {
+      return (
+        <>
+          <h1 className="sr-only" tabIndex={-1}>
+            {texts.heading}
+          </h1>
+          <SkeletonStatus label={texts.loadingLabel}>
+            <SkeletonCardGrid count={6} />
+          </SkeletonStatus>
+        </>
+      );
+    }
 
-  return renderPage(load.page);
+    if (load.status === "error") {
+      return (
+        <EmptyState
+          headingLevel={1}
+          icon={AlertCircle}
+          title={texts.errorTitle}
+          description={load.message}
+          action={
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={onRetry}
+            >
+              Try again
+            </button>
+          }
+        />
+      );
+    }
+
+    return renderPage(load.page);
+  };
+
+  return <div ref={root}>{body()}</div>;
 }
 
 /** Collapsed plain-text notes under a catalog header, like an album's "More". */

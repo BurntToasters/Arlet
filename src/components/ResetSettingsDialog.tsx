@@ -55,11 +55,20 @@ export function ResetSettingsDialog({
         </div>
         <p className="eyebrow">Settings</p>
         <h2 id="reset-settings-title">Reset settings and restart?</h2>
-        <p id="reset-settings-description">
-          Theme, window material, volume, and update preferences go back to
-          their defaults, then Arlet restarts. You stay signed in, and your
-          pinned playlists and library are kept.
-        </p>
+        <div id="reset-settings-description" className="reset-settings-details">
+          <p>These go back to their defaults, then Arlet restarts.</p>
+          <ul className="reset-settings-list">
+            <li>Theme and window material</li>
+            <li>Volume and audio quality</li>
+            <li>Autoplay and Resume where I left off</li>
+            <li>Explicit content (Clean is turned off)</li>
+            <li>Tray icon and launch at startup</li>
+            <li>Single-key shortcuts and Debug mode</li>
+            <li>Update settings</li>
+            <li>Window size and position</li>
+          </ul>
+          <p>Your account, library and pins are kept.</p>
+        </div>
         {error ? (
           <p className="update-modal-error" role="alert">
             {error}

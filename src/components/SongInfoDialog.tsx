@@ -12,7 +12,7 @@ interface SongInfoRequestDetail {
   restoreFocus?: HTMLElement;
 }
 
-/** Opens Get Info for a song. The dialog mounts once in App.tsx. */
+/** Opens Get info for a song. The dialog mounts once in App.tsx. */
 export function requestSongInfo(
   track: Track,
   restoreFocus?: HTMLElement,
@@ -40,6 +40,24 @@ function formatDuration(durationMs: number | undefined): string | undefined {
     : `${minutes}:${seconds}`;
 }
 
+/** Apple's YYYY, YYYY-MM or YYYY-MM-DD, written out for the user's locale. */
+function formatReleaseDate(value: string | undefined): string | undefined {
+  const match = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/u.exec(value ?? "");
+  if (!match) return value;
+  const [, year, month, day] = match;
+  const date = new Date(
+    Date.UTC(Number(year), Number(month) - 1, Number(day ?? 1)),
+  );
+  if (date.getUTCMonth() !== Number(month) - 1) return value;
+  return new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "long",
+    ...(day ? { day: "numeric" } : {}),
+    // The date has no time, so no zone may move it to another day.
+    timeZone: "UTC",
+  }).format(date);
+}
+
 function discAndTrack(info: SongInfo): string | undefined {
   const parts: string[] = [];
   if (info.discNumber) parts.push(`Disc ${info.discNumber}`);
@@ -58,12 +76,12 @@ function fieldsOf(info: SongInfo): InfoField[] {
   const candidates: [string, string | undefined][] = [
     ["Composer", info.composerName],
     ["Genre", info.genreNames.join(", ") || undefined],
-    ["Release date", info.releaseDate],
+    ["Release date", formatReleaseDate(info.releaseDate)],
     ["Disc and track", discAndTrack(info)],
     ["Duration", formatDuration(info.durationMs)],
     ["Content rating", ratingLabel(info.contentRating)],
     ["ISRC", info.isrc],
-    ["Label", info.recordLabel],
+    ["Record label", info.recordLabel],
     ["Copyright", info.copyright],
   ];
   return candidates
@@ -82,18 +100,14 @@ export function SongInfoDialog(): JSX.Element | null {
     const onRequest = (event: Event): void => {
       const detail = (event as CustomEvent<SongInfoRequestDetail>).detail;
       if (!detail?.track) return;
+      // Each open asks again, before the first render, so the last answer is
+      // never shown. A failure is kept in the slice for the dialog to show.
+      void controller.loadSongInfo(detail.track).catch(() => undefined);
       setRequest(detail);
     };
     window.addEventListener(SONG_INFO_REQUEST, onRequest);
     return () => window.removeEventListener(SONG_INFO_REQUEST, onRequest);
-  }, []);
-
-  // Each open asks for the song again. Failures are kept in the slice, so the
-  // dialog shows them and the rejection is not raised here.
-  useEffect(() => {
-    if (!request) return;
-    void controller.loadSongInfo(request.track).catch(() => undefined);
-  }, [controller, request]);
+  }, [controller]);
 
   const open = request !== null;
 
@@ -142,7 +156,7 @@ export function SongInfoDialog(): JSX.Element | null {
       >
         <header className="playlist-dialog-header">
           <div className="song-info-heading">
-            <span className="eyebrow">Get Info</span>
+            <span className="eyebrow">Get info</span>
             <h2>{track.title}</h2>
             {track.artistName ? <p>{track.artistName}</p> : null}
           </div>

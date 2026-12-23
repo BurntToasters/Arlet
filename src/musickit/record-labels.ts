@@ -41,7 +41,7 @@ export async function loadRecordLabel(
   const name =
     typeof attributes.name === "string" && attributes.name.trim()
       ? attributes.name.trim()
-      : "Record Label";
+      : "Record label";
   const description = editorialText(attributes.description);
   const artwork = artworkFromUnknown(attributes.artwork, 300);
   return {

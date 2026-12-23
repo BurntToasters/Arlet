@@ -32,6 +32,7 @@ import {
 } from "lucide-preact";
 import type { LucideIcon } from "lucide-preact";
 import { useAppRouter } from "../app/context.tsx";
+import { openSearch } from "../app/open-search.ts";
 import { isEditableTarget } from "../app/shortcuts.ts";
 import type { AppController } from "../app/controller.ts";
 import {
@@ -39,7 +40,7 @@ import {
   ratingResourceType,
   trackRatingTarget,
 } from "../app/ratings.ts";
-import type { Track } from "../domain/music.ts";
+import { idSource, type Track } from "../domain/music.ts";
 import { catalogSongIdOf } from "../musickit/song-info.ts";
 import type { TrackNavigation } from "../musickit/song-navigation.ts";
 import type { Route } from "../routing/router.ts";
@@ -144,6 +145,7 @@ export function buildItems({
   navigation,
   editable,
   selected,
+  modal,
   selectionTracks,
   close,
   restoreFocus,
@@ -156,6 +158,8 @@ export function buildItems({
   navigation?: TrackNavigation;
   editable: boolean;
   selected: boolean;
+  /** A dialog is open: nothing that leaves or covers it is offered. */
+  modal: boolean;
   /** The songs of a 2+ selection that the row belongs to, in list order. */
   selectionTracks?: readonly Track[];
   close: () => void;
@@ -165,8 +169,10 @@ export function buildItems({
   const run =
     (action: () => void): (() => void) =>
     () => {
-      action();
       close();
+      // Focus goes back first; a dialog or page the action opens takes it on.
+      restoreFocus();
+      action();
     };
   const navigationItems: MenuItem[] = [
     {
@@ -185,7 +191,7 @@ export function buildItems({
     },
     {
       id: "refresh",
-      label: "Refresh current data",
+      label: "Refresh this page",
       shortcut: "Ctrl+R",
       icon: RefreshCw,
       action: run(() => {
@@ -203,10 +209,7 @@ export function buildItems({
         shortcut: "Ctrl+X",
         icon: Scissors,
         disabled: !editable,
-        action: run(() => {
-          restoreFocus();
-          executeCommand("cut");
-        }),
+        action: run(() => executeCommand("cut")),
       },
       {
         id: "copy",
@@ -214,7 +217,6 @@ export function buildItems({
         shortcut: "Ctrl+C",
         icon: Copy,
         action: run(() => {
-          restoreFocus();
           const text = window.getSelection()?.toString();
           if (text)
             void controller.copyText(text).catch(() => executeCommand("copy"));
@@ -255,10 +257,7 @@ export function buildItems({
         shortcut: "Ctrl+A",
         icon: SquareStack,
         disabled: !editable,
-        action: run(() => {
-          restoreFocus();
-          executeCommand("selectAll");
-        }),
+        action: run(() => executeCommand("selectAll")),
       },
     );
   }
@@ -269,7 +268,7 @@ export function buildItems({
       label: "Search Apple Music",
       shortcut: "Ctrl+K",
       icon: Search,
-      action: run(() => router.navigate({ kind: "search", query: "" })),
+      action: run(openSearch),
     },
     {
       id: "settings",
@@ -279,6 +278,9 @@ export function buildItems({
     },
   ];
 
+  const pageItems = modal ? [] : navigationItems;
+  const shellItems = modal ? [] : appItems;
+
   // A row in a 2+ selection gets the bulk actions only. Single-song items
   // (navigation to its album or artist, station, queue removal) are left out.
   if (selectionTracks && selectionTracks.length > 1) {
@@ -287,7 +289,7 @@ export function buildItems({
     const bulkPlayback: MenuItem[] = [
       {
         id: "play-next",
-        label: `Play ${count} Songs Next`,
+        label: `Play ${count} songs next`,
         icon: SkipForward,
         action: run(() => {
           void controller.playNextTracks(tracks).catch(reportActionError);
@@ -295,7 +297,7 @@ export function buildItems({
       },
       {
         id: "play-later",
-        label: `Play ${count} Songs Later`,
+        label: `Play ${count} songs later`,
         icon: Forward,
         action: run(() => {
           void controller.playLaterTracks(tracks).catch(reportActionError);
@@ -303,7 +305,7 @@ export function buildItems({
       },
       {
         id: "add-to-playlist",
-        label: `Add ${count} Songs to Playlist…`,
+        label: `Add ${count} songs to playlist…`,
         icon: ListPlus,
         action: run(() => {
           requestPlaylistDialog("picker", tracks, restoreTarget);
@@ -313,21 +315,20 @@ export function buildItems({
     const bulkLibrary: MenuItem[] = [
       {
         id: "favorite",
-        label: `Favorite ${count} Songs`,
+        label: `Favorite ${count} songs`,
         icon: Star,
         action: run(() => {
-          void Promise.all(
-            tracks.map((item) => controller.rate(trackRatingTarget(item), 1)),
-          ).catch(reportActionError);
+          const targets = tracks.map((item) => trackRatingTarget(item));
+          void controller.rateMany(targets, 1).catch(reportActionError);
         }),
       },
     ];
     return joinGroups([
-      navigationItems,
+      pageItems,
       editItems,
       bulkPlayback,
       bulkLibrary,
-      appItems,
+      shellItems,
     ]);
   }
 
@@ -338,11 +339,11 @@ export function buildItems({
   const infoItems: MenuItem[] = [];
 
   if (track) {
-    // Library-only songs have no catalog entry to read, so Get Info is hidden.
+    // Library-only songs have no catalog entry to read, so Get info is hidden.
     if (catalogSongIdOf(track)) {
       infoItems.push({
         id: "get-info",
-        label: "Get Info",
+        label: "Get info",
         icon: Info,
         action: run(() => requestSongInfo(track, restoreTarget)),
       });
@@ -369,7 +370,8 @@ export function buildItems({
       }
       void statefulPlay(controller, track).catch(reportActionError);
     };
-    playbackItems.push(
+    const playable = target.playable !== false;
+    const queueActions: MenuItem[] = [
       {
         id: "play-now",
         label: "Play now",
@@ -392,9 +394,13 @@ export function buildItems({
           void controller.playLaterTracks([track]).catch(reportActionError);
         }),
       },
-      {
+    ];
+    if (playable) playbackItems.push(...queueActions);
+    // A station comes from a catalog song; a library-only song has none.
+    if (catalogSongIdOf(track) || idSource(track.id) !== "library") {
+      playbackItems.push({
         id: "start-station",
-        label: "Start Station",
+        label: "Start station",
         icon: Radio,
         action: run(() => {
           void controller
@@ -405,16 +411,18 @@ export function buildItems({
             })
             .catch(reportActionError);
         }),
-      },
-      {
+      });
+    }
+    if (playable) {
+      playbackItems.push({
         id: "add-to-playlist",
         label: "Add to playlist…",
         icon: ListPlus,
         action: run(() => {
           requestPlaylistDialog("picker", [track], restoreTarget);
         }),
-      },
-    );
+      });
+    }
     const queueIndex = target.queueIndex;
     if (queueIndex !== undefined) {
       playbackItems.push({
@@ -494,7 +502,7 @@ export function buildItems({
     libraryItems.push(
       {
         id: "favorite",
-        label: liked === 1 ? "Undo Favorite" : "Favorite",
+        label: liked === 1 ? "Undo favorite" : "Favorite",
         icon: Star,
         action: toggle(1),
       },
@@ -508,7 +516,7 @@ export function buildItems({
     if (!isLibraryTarget(ratingTarget) && target.source !== "library") {
       libraryItems.push({
         id: "add-to-library",
-        label: "Add to Library",
+        label: "Add to library",
         icon: LibraryBig,
         action: run(() => {
           void controller.addToLibrary(ratingTarget);
@@ -644,7 +652,7 @@ export function buildItems({
     const artistId = target.id;
     playbackItems.push({
       id: "start-station",
-      label: "Start Station",
+      label: "Start station",
       icon: Radio,
       action: run(() => {
         void controller
@@ -683,14 +691,15 @@ export function buildItems({
   }
 
   return joinGroups([
-    navigationItems,
+    pageItems,
     editItems,
     playbackItems,
     libraryItems,
     goToItems,
     infoItems,
-    createItems,
-    appItems,
+    // A second playlist dialog would replace the one being filled in.
+    modal ? [] : createItems,
+    shellItems,
   ]);
 }
 

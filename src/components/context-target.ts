@@ -14,6 +14,8 @@ export interface ContextTarget {
   resourceType?: string;
   catalogId?: string;
   explicit?: boolean;
+  /** Set on a row whose song cannot play. */
+  playable?: false;
   /** Validated Apple Music web link; see catalogLinkOf. */
   catalogUrl?: string;
   source?: "library" | "catalog";
@@ -34,7 +36,8 @@ const APPLE_MUSIC_HOST = "music.apple.com";
 export function closestContextTarget(
   node: EventTarget | null,
 ): HTMLElement | null {
-  return node instanceof HTMLElement
+  // Element, not HTMLElement: a right-click often lands on an icon's SVG.
+  return node instanceof Element
     ? node.closest<HTMLElement>("[data-context-kind], [data-context-track-id]")
     : null;
 }
@@ -185,6 +188,9 @@ export function parseTarget(node: HTMLElement | null): ContextTarget {
       : node.dataset.contextExplicit === "false"
         ? { explicit: false as const }
         : {}),
+    ...(node.dataset.contextPlayable === "false"
+      ? { playable: false as const }
+      : {}),
     catalogUrl: catalogLinkOf(node.dataset.contextCatalogUrl),
     source,
     route,

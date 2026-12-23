@@ -35,6 +35,7 @@ import {
   normalizeUpdaterSignature,
   verifyUpdaterSignaturePayload,
 } from "./updater-signature-verifier.js";
+import { safeChildEnv, updaterSignerEnv } from "./safe-child-env.cjs";
 
 export const PUBLISH_RENEW_AT_DAYS = 60;
 export const CDN_POLL_ATTEMPTS = 12;
@@ -77,12 +78,6 @@ const defaultSleep = (ms) =>
   new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
-
-function withoutKeys(env, keys) {
-  const copy = { ...env };
-  for (const key of keys) delete copy[key];
-  return copy;
-}
 
 /**
  * Replaces every known secret value, PEM block, and JWT in text. Child output
@@ -243,7 +238,7 @@ export function signMusicKitTokenPayload({
       [TAURI_CLI, "signer", "sign", file],
       {
         cwd: repoRoot,
-        env: withoutKeys(env, [...SPACES_SECRET_ENV, TOKEN_ENV]),
+        env: updaterSignerEnv(env),
         stdio: ["ignore", "pipe", "pipe"],
         encoding: "utf8",
         timeout: SIGNER_TIMEOUT_MS,
@@ -370,7 +365,7 @@ const doctlError = (error) =>
 function runDoctl(runner, args, env) {
   return runner("doctl", args, {
     cwd: repoRoot,
-    env: withoutKeys(env, SECRET_ENV_KEYS),
+    env: safeChildEnv(env),
     stdio: ["ignore", "pipe", "pipe"],
     encoding: "utf8",
     timeout: DOCTL_TIMEOUT_MS,
@@ -491,7 +486,7 @@ export async function publishMusicKitToken(options = {}) {
       signature,
       runner,
       tempRoot,
-      env: withoutKeys(env, SECRET_ENV_KEYS),
+      env: safeChildEnv(env),
     });
 
   if (options.ifExpiring) {
@@ -591,7 +586,7 @@ export function buildCheckLiveOptions(
         signature,
         runner,
         tempRoot,
-        env: withoutKeys(env, SECRET_ENV_KEYS),
+        env: safeChildEnv(env),
       }),
   };
 }

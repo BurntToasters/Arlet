@@ -28,9 +28,15 @@ export function createControllerPins(
   const { log } = context;
   const { invokeFn } = deps;
 
+  /** True after a failed read: the file may hold pins that are not shown. */
+  let unread = false;
+  const UNREAD_MESSAGE =
+    "Pinned playlists could not be read, so this change was not saved.";
+
   const persistPins = async (
     pins: readonly PinnedPlaylist[],
   ): Promise<void> => {
+    if (unread) throw new Error(UNREAD_MESSAGE);
     try {
       await savePersistedPins(pins, invokeFn);
     } catch (error) {
@@ -60,8 +66,22 @@ export function createControllerPins(
   };
 
   const reload = async (): Promise<void> => {
-    setPins(await loadPersistedPins(invokeFn));
+    try {
+      setPins(await loadPersistedPins(invokeFn));
+      unread = false;
+    } catch (error) {
+      unread = true;
+      log(`Pinned playlists could not be read: ${safeErrorMessage(error)}`);
+      return;
+    }
     void resolveDetails();
+  };
+
+  /** Reads again after a failed read, so an edit starts from the saved pins. */
+  const requireRead = async (): Promise<void> => {
+    if (!unread) return;
+    await reload();
+    if (unread) throw new Error(UNREAD_MESSAGE);
   };
 
   let resolvingPins = false;
@@ -193,8 +213,12 @@ export function createControllerPins(
   ): Promise<void> => {
     const trimmed = id.trim();
     if (!trimmed) return;
+    // What the user saw decides the direction, even if a late read changes it.
+    const unpinning = getState().pins.some((pin) => pin.id === trimmed);
+    await requireRead();
     const current = getState().pins;
     const pinned = current.some((pin) => pin.id === trimmed);
+    if (pinned !== unpinning) return;
     // Trimming to the limit would silently drop the new pin.
     if (!pinned && current.length >= MAX_PINS) {
       throw new Error(`You can pin up to ${MAX_PINS} playlists.`);
@@ -207,6 +231,7 @@ export function createControllerPins(
   };
 
   const unpin = async (id: string): Promise<void> => {
+    await requireRead();
     const current = getState().pins;
     if (!current.some((pin) => pin.id === id)) return;
     const next = current.filter((pin) => pin.id !== id);
@@ -221,6 +246,7 @@ export function createControllerPins(
   const clearStored = async (): Promise<void> => {
     setPins([]);
     await deletePersistedPins(invokeFn);
+    unread = false;
   };
 
   /**

@@ -81,14 +81,17 @@ export function Artwork({
   const image =
     imageUrl && !imageFailed && cssSize !== undefined ? imageUrl : undefined;
   // The img carries the name when shown; the labelled role="img" is only for
-  // the initials placeholder.
+  // the initials placeholder. An empty alt means the art is decorative.
+  const decorative = alt === "";
+  const labelled = !image && !decorative;
   const placeholderLabel = alt ?? `${track?.title ?? "No artwork"} artwork`;
   return (
     <div
       ref={ref}
       className={`artwork artwork-${size} ${className}`.trim()}
-      aria-label={image ? undefined : placeholderLabel}
-      role={image ? undefined : "img"}
+      aria-label={labelled ? placeholderLabel : undefined}
+      aria-hidden={!image && decorative ? "true" : undefined}
+      role={labelled ? "img" : undefined}
     >
       {image ? (
         <img

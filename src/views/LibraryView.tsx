@@ -1,5 +1,11 @@
 import { Music2, RefreshCw, SearchX } from "lucide-preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "preact/hooks";
 import type { JSX } from "preact";
 import {
   useAppController,
@@ -16,6 +22,7 @@ import { useTrackSelection } from "../components/track-selection.ts";
 import { VirtualGrid } from "../components/VirtualGrid.tsx";
 import { VirtualList } from "../components/VirtualList.tsx";
 import type { Track } from "../domain/music.ts";
+import type { RuntimeAppState } from "../state.ts";
 import {
   isActive,
   libraryViewCapabilities,
@@ -40,14 +47,17 @@ import {
   NO_ITEMS,
   readCollection,
   readPlaylistFolderItems,
+  readPlaylistFolderStatus,
 } from "./library-view-read.ts";
 import { PlaylistTree } from "./library-view-playlists.tsx";
 import {
   act,
   formatUpdated,
+  remembered,
   run,
   SECTION_COPY,
 } from "./library-view-shared.ts";
+import { OfflineState, useOffline } from "./CatalogPage.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 
 export type { CollectionLike, ResourceLike } from "./library-view-convert.ts";
@@ -55,13 +65,21 @@ export { toResource, toTrack } from "./library-view-convert.ts";
 export { readCollection, readDetail } from "./library-view-read.ts";
 export { LibraryTrackRow } from "./library-view-cards.tsx";
 
-interface LibraryViewState {
-  options: LibraryViewOptions;
-  text: string;
-}
+const NO_RATINGS: RuntimeAppState["ratings"] = {};
 
-function initialViewState(section: LibrarySection): LibraryViewState {
-  return { options: loadViewOptions(section), text: "" };
+/** Focuses the last card or song row on screen, preferring a whole one. */
+function focusLastInView(scroller: Element): void {
+  const view = scroller.getBoundingClientRect();
+  const shown = Array.from(
+    scroller.querySelectorAll<HTMLElement>(
+      ".library-card, .library-track-row:not(:disabled)",
+    ),
+    (item) => ({ item, box: item.getBoundingClientRect() }),
+  ).filter(({ box }) => box.bottom > view.top && box.top < view.bottom);
+  const whole = shown.filter(
+    ({ box }) => box.top >= view.top && box.bottom <= view.bottom,
+  );
+  (whole.at(-1) ?? shown.at(-1))?.item.focus({ preventScroll: true });
 }
 
 export function LibraryView({
@@ -73,28 +91,36 @@ export function LibraryView({
   const controller = useAppController();
   const router = useAppRouter();
   const loadMoreTrigger = useRef<HTMLButtonElement>(null);
-  // Toolbar state per section, for this session. Sections that have no
-  // toolbar read the defaults.
-  const [viewStates, setViewStates] = useState<
-    Partial<Record<LibrarySection, LibraryViewState>>
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const loadMoreFocused = useRef(false);
+  // Toolbar choices per section. Sections that have no toolbar read the
+  // defaults.
+  const [chosen, setChosen] = useState<
+    Partial<Record<LibrarySection, LibraryViewOptions>>
   >({});
+  const [, setTextRevision] = useState(0);
   // Keys whose last favorites lookup failed; they stop the filter waiting.
   const [ratingFailures, setRatingFailures] = useState<
     Partial<Record<LibrarySection, ReadonlySet<string>>>
   >({});
-  const ratings = useAppSelector((store) => store.ratings);
   const copy = SECTION_COPY[section];
   const capabilities = libraryViewCapabilities(section);
-  const view = useMemo(
-    () => viewStates[section] ?? initialViewState(section),
-    [viewStates, section],
+  const options = useMemo(
+    () => chosen[section] ?? loadViewOptions(section),
+    [chosen, section],
   );
-  const { options, text } = view;
+  const text = remembered.text[section] ?? "";
+  // Ratings only matter to the Favorites filter, so a change re-sorts nothing
+  // without it.
+  const ratings = useAppSelector((store) =>
+    options.favorites ? store.ratings : NO_RATINGS,
+  );
   const collection = readCollection(state, section);
   const authorized =
     state.auth.status === "authorized" &&
     state.initialization.status === "ready";
   const offline = state.library.offline;
+  const outOfReach = useOffline();
   const canView = authorized || offline;
   const canAutoLoad = authorized && !offline;
   const folderItems =
@@ -148,7 +174,31 @@ export function LibraryView({
     canAutoLoad &&
     Boolean(collection.next) &&
     collection.status === "loading";
+  const refreshing = collection.status === "refreshing";
+  const busy = refreshing || collection.status === "loading";
+  const cached =
+    collection.source === "cache" ||
+    collection.stale === true ||
+    collection.isStale === true;
+  // A stale list with an error is a failed refresh; without it, a later page
+  // failed and the list may stop short.
+  const failure = collection.stale ? "Refresh failed." : "Could not load more.";
+  const partial =
+    controlsActive &&
+    Boolean(collection.error) &&
+    collection.items.length > 0 &&
+    (Boolean(collection.next) || !collection.stale);
+  const folderStatus =
+    section === "playlists" ? readPlaylistFolderStatus(state) : undefined;
+  const folderError = folderStatus?.error
+    ? folderStatus.stale
+      ? `Refresh failed. Showing saved folders. ${folderStatus.error}`
+      : folderStatus.failed
+        ? `Folders could not be loaded. ${folderStatus.error}`
+        : folderStatus.error
+    : undefined;
   const noMatches =
+    !partial &&
     controlsActive &&
     totalCount > 0 &&
     visibleCount === 0 &&
@@ -257,31 +307,31 @@ export function LibraryView({
     };
   }, [favoritesOn, canAutoLoad, resources, section]);
 
-  const patchView = (patch: Partial<LibraryViewState>): void => {
-    setViewStates((current) => ({
-      ...current,
-      [section]: {
-        ...(current[section] ?? initialViewState(section)),
-        ...patch,
-      },
-    }));
-  };
   // Options are saved here; text is session-only.
   const changeOptions = (next: LibraryViewOptions): void => {
     saveViewOptions(section, next);
-    patchView({ options: next });
+    setChosen((current) => ({ ...current, [section]: next }));
+  };
+  const changeText = (next: string): void => {
+    remembered.text[section] = next;
+    setTextRevision((revision) => revision + 1);
   };
   // Clears text, favorites and content. The sort stays.
   const clearFilters = (): void => {
     changeOptions({ ...options, favorites: false, content: "all" });
-    patchView({ text: "" });
+    changeText("");
   };
 
   const retry = (): void => {
     run(() => controller.refreshLibrarySection(section));
   };
+  // A Try again button goes away while its retry runs, so focus moves first.
+  const retryFrom = (action: () => Promise<unknown>): void => {
+    headingRef.current?.focus();
+    run(action);
+  };
   const loadMore = (): void => {
-    if (collection.next) {
+    if (collection.next && collection.status !== "loading") {
       run(() =>
         controller.loadMoreLibrarySection(
           section,
@@ -328,6 +378,21 @@ export function LibraryView({
     collection.error,
     section,
   ]);
+  // The last page takes the Load more button away; its focus goes to the last
+  // item in view.
+  const loadMoreShown = Boolean(collection.next) && !controlsActive;
+  useLayoutEffect(() => {
+    if (loadMoreShown || !loadMoreFocused.current) return;
+    loadMoreFocused.current = false;
+    // The last page can turn the list virtual, and a virtual list renders its
+    // window after this commit, in a microtask queued ahead of this one.
+    queueMicrotask(() => {
+      const scroller = headingRef.current?.closest(".content-scroll");
+      if (scroller && document.activeElement === document.body) {
+        focusLastInView(scroller);
+      }
+    });
+  }, [loadMoreShown]);
   // Like Apple Music: the clicked song plays first and the rest of the list
   // follows (the songs loaded so far; long queues continue as they play).
   const playTrack = (track: Track, index: number): void => {
@@ -347,15 +412,15 @@ export function LibraryView({
       <div className="page-heading library-heading">
         <div>
           <span className="eyebrow">{copy.eyebrow}</span>
-          <h1 tabIndex={-1}>{copy.title}</h1>
+          <h1 ref={headingRef} tabIndex={-1}>
+            {copy.title}
+          </h1>
           <p className="library-description">{copy.description}</p>
         </div>
         <div className="library-heading-actions">
-          {collection.source === "cache" ||
-          collection.stale ||
-          collection.isStale ? (
+          {refreshing || cached ? (
             <span className="library-source-badge">
-              {offline ? "Cached" : "Cached · updating"}
+              {refreshing ? "Updating…" : "Cached"}
             </span>
           ) : null}
           {updatedLabel ? (
@@ -365,13 +430,16 @@ export function LibraryView({
             className="icon-button"
             type="button"
             aria-label="Refresh library"
-            onClick={retry}
-            disabled={!authorized || collection.status === "loading"}
+            onClick={() => {
+              if (!busy) retry();
+            }}
+            disabled={!authorized}
+            aria-disabled={busy || undefined}
           >
             <RefreshCw
               aria-hidden="true"
               size={16}
-              className={collection.status === "loading" ? "spin" : ""}
+              className={busy ? "spin" : ""}
             />
           </button>
         </div>
@@ -390,13 +458,21 @@ export function LibraryView({
           count={
             controlsActive ? `${visibleCount} of ${totalCount}` : undefined
           }
+          busy={
+            favoritesPending ||
+            collection.status === "idle" ||
+            (busy && collection.items.length === 0) ||
+            (canAutoLoad && Boolean(collection.next) && !collection.error)
+          }
           onOptionsChange={changeOptions}
-          onTextChange={(next) => patchView({ text: next })}
+          onTextChange={changeText}
         />
       ) : null}
 
       {offline ? <OfflineBanner /> : null}
-      {!canView ? (
+      {!canView && outOfReach ? (
+        <OfflineState headingLevel={2} />
+      ) : !canView ? (
         <EmptyState
           icon={Music2}
           title="Sign in to view your library"
@@ -420,8 +496,52 @@ export function LibraryView({
           <CollectionFeedback
             collection={collection}
             section={section}
-            onRetry={retry}
+            offline={offline}
+            onRetry={() =>
+              retryFrom(() => controller.refreshLibrarySection(section))
+            }
           />
+          {partial ? (
+            <div className="library-stale-note library-retry-note">
+              <p role="status">
+                {failure} The library is not fully loaded, so results may be
+                missing. {collection.error}
+              </p>
+              {canAutoLoad ? (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  data-library-retry
+                  onClick={() =>
+                    retryFrom(() =>
+                      collection.next
+                        ? controller.loadAllLibrarySection(section)
+                        : controller.refreshLibrarySection(section),
+                    )
+                  }
+                >
+                  Try again
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {folderError ? (
+            <div className="library-stale-note library-retry-note">
+              <p role="status">{folderError}</p>
+              {canAutoLoad ? (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  data-folder-retry
+                  onClick={() =>
+                    retryFrom(() => controller.loadPlaylistFolder())
+                  }
+                >
+                  Try again
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           {noMatches ? (
             <EmptyState
               icon={SearchX}
@@ -462,7 +582,7 @@ export function LibraryView({
                         act(() => controller.playNextTracks([track]))
                       }
                       disabled={!authorized}
-                      selected={selection.isSelected(resource.id)}
+                      selected={selection.isSelected(index)}
                       onSelect={selection.handleClick}
                     />
                   )}
@@ -475,25 +595,27 @@ export function LibraryView({
             </>
           ) : null}
           {recentCards.length ? (
-            <section
-              className="library-card-grid"
-              aria-label="Recently added collections"
-            >
-              {recentCards.map((resource) => {
-                const kind = resource.type?.includes("artist")
-                  ? "artist"
-                  : resource.type?.includes("playlist")
-                    ? "playlist"
-                    : "album";
-                return (
-                  <ResourceCard
-                    key={resource.id}
-                    resource={resource}
-                    kind={kind}
-                    onOpen={() => router.navigate({ kind, id: resource.id })}
-                  />
-                );
-              })}
+            <section aria-label="Recently added collections">
+              <VirtualGrid
+                className="library-card-grid"
+                items={recentCards}
+                getKey={(resource) => resource.id}
+                renderItem={(resource) => {
+                  const kind = resource.type?.includes("artist")
+                    ? "artist"
+                    : resource.type?.includes("playlist")
+                      ? "playlist"
+                      : "album";
+                  return (
+                    <ResourceCard
+                      resource={resource}
+                      kind={kind}
+                      listItem
+                      onOpen={() => router.navigate({ kind, id: resource.id })}
+                    />
+                  );
+                }}
+              />
             </section>
           ) : null}
           {visibleResources.length && section === "albums" ? (
@@ -506,6 +628,7 @@ export function LibraryView({
                   <ResourceCard
                     resource={resource}
                     kind="album"
+                    listItem
                     onOpen={() =>
                       router.navigate({ kind: "album", id: resource.id })
                     }
@@ -524,6 +647,7 @@ export function LibraryView({
                   <ResourceCard
                     resource={resource}
                     kind="artist"
+                    listItem
                     onOpen={() =>
                       router.navigate({ kind: "artist", id: resource.id })
                     }
@@ -540,18 +664,28 @@ export function LibraryView({
               filtered={favoritesOn || text.trim().length > 0}
             />
           ) : null}
-          {collection.error && collection.items.length ? (
+          {collection.error && collection.items.length && !partial ? (
             <p className="library-stale-note" role="status">
-              Showing saved data. Refresh failed: {collection.error}
+              {collection.stale
+                ? "Refresh failed. Showing saved data."
+                : failure}{" "}
+              {collection.error}
             </p>
           ) : null}
-          {collection.next && !controlsActive ? (
+          {loadMoreShown ? (
             <button
               ref={loadMoreTrigger}
               className="secondary-button library-load-more"
               type="button"
-              disabled={collection.status === "loading"}
+              aria-disabled={collection.status === "loading" || undefined}
               onClick={loadMore}
+              onFocus={() => {
+                loadMoreFocused.current = true;
+              }}
+              onBlur={(event) => {
+                // Removing the button blurs it with nowhere to go.
+                if (event.relatedTarget) loadMoreFocused.current = false;
+              }}
             >
               {collection.status === "loading" ? "Loading…" : "Load more"}
             </button>

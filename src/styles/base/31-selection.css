@@ -56,7 +56,7 @@
 
 .sidebar-link.is-drop-target {
   background: var(--surface-active);
-  outline: 2px dashed var(--accent);
+  outline: 2px dashed var(--focus-ring);
   outline-offset: -2px;
 }
 

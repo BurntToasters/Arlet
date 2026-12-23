@@ -4,7 +4,8 @@ use serde_json::Value;
 
 static PINS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-const MAX_PINS_BYTES: usize = 64 * 1024;
+/// Room for 100 pins with long names and cover URLs.
+const MAX_PINS_BYTES: usize = 256 * 1024;
 const MAX_PINS: usize = 100;
 #[allow(dead_code)] // Written by the frontend; asserted by tests.
 pub const PINS_SCHEMA_VERSION: u64 = 1;
@@ -86,7 +87,10 @@ fn read_pins_text(path: &std::path::Path) -> Result<String, String> {
         },
         Ok(None) => read_valid_pins(&backup_path(path))
             .ok_or_else(|| format!("Pins payload too large (exceeds max {MAX_PINS_BYTES} bytes)")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("[]".to_string()),
+        // A failed swap can leave only the backup behind.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(read_valid_pins(&backup_path(path)).unwrap_or_else(|| "[]".to_string()))
+        }
         Err(e) => read_valid_pins(&backup_path(path)).ok_or_else(|| e.to_string()),
     }
 }
@@ -102,8 +106,10 @@ fn write_pins_text(path: &std::path::Path, json: &str) -> Result<(), String> {
 
 fn remove_pins_files(path: &std::path::Path) -> Result<(), String> {
     let backup = backup_path(path);
+    // An interrupted save leaves its temp file, which holds account data too.
+    let temporary = path.with_extension("json.tmp");
     let mut failures = Vec::new();
-    for file in [path, backup.as_path()] {
+    for file in [path, backup.as_path(), temporary.as_path()] {
         if let Err(error) = std::fs::remove_file(file) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 failures.push(error.to_string());

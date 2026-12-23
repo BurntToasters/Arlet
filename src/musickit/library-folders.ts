@@ -19,6 +19,7 @@ import {
   type MusicRequest,
 } from "./library-pages.ts";
 import { normalizedRefs } from "./library-mutations.ts";
+import { httpStatusOf } from "./errors.ts";
 import {
   normalizeLibraryItemResource,
   normalizePlaylistFolderResource,
@@ -181,14 +182,24 @@ export function createFolderMethods(request: MusicRequest) {
     folder: PlaylistFolder,
     parentId: string | undefined,
     visited: Set<string>,
-  ): Promise<PlaylistFolder> {
+  ): Promise<PlaylistFolder & { childrenFailed?: boolean }> {
     const hydrated: PlaylistFolder = {
       ...folder,
       ...(parentId ? { parentId } : {}),
     };
     if (visited.has(folder.id)) return { ...hydrated, children: [] };
     visited.add(folder.id);
-    hydrated.children = await folderChildren(folder.id, visited);
+    try {
+      hydrated.children = await folderChildren(folder.id, visited);
+    } catch (error) {
+      // Apple answers 404 for a folder with nothing in it.
+      const empty = httpStatusOf(error) === 404;
+      // The folder asked for has no tree without its children; one below it
+      // stays, marked so the loader keeps a complete saved tree.
+      if (!empty && parentId === undefined) throw error;
+      hydrated.children = [];
+      if (!empty) return { ...hydrated, childrenFailed: true };
+    }
     return hydrated;
   }
 

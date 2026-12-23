@@ -34,6 +34,41 @@ export async function startWindowDrag(window = currentWindow()): Promise<void> {
   await window?.startDragging();
 }
 
+const DRAG_THRESHOLD_PX = 4;
+
+/**
+ * Starts the native window drag once the pointer moves with the left button
+ * held. A drag that ends without movement blocks every later one
+ * (https://github.com/tauri-apps/tao/issues/1470).
+ */
+export function beginWindowDragOnMove(event: MouseEvent): void {
+  if (event.button !== 0) return;
+  // No text selection or focus change from a press on window chrome.
+  event.preventDefault();
+  const { clientX, clientY } = event;
+  const stop = (): void => {
+    window.removeEventListener("mousemove", onMove);
+    window.removeEventListener("mouseup", stop);
+    window.removeEventListener("blur", stop);
+  };
+  const onMove = (move: MouseEvent): void => {
+    // The release can be lost, for example to a native dialog.
+    if ((move.buttons & 1) === 0) {
+      stop();
+      return;
+    }
+    const distance = Math.hypot(move.clientX - clientX, move.clientY - clientY);
+    if (distance < DRAG_THRESHOLD_PX) return;
+    stop();
+    void startWindowDrag().catch((error: unknown) => {
+      console.error("Window drag failed", error);
+    });
+  };
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", stop);
+  window.addEventListener("blur", stop);
+}
+
 export async function isWindowMaximized(
   window = currentWindow(),
 ): Promise<boolean | undefined> {
@@ -92,23 +127,29 @@ export function bindSnapLayout(
   const windowHandle = options.window ?? currentWindow();
   const invokeFn = options.invokeFn ?? (invoke as InvokeFunction);
   let disposed = false;
-  let scale = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  let scaleQuery: MediaQueryList | undefined;
   let observer: ResizeObserver | undefined;
   let unlistenResize: (() => void) | undefined;
   let unlistenHover: (() => void) | undefined;
 
+  // Read on every report: the scale changes with the monitor.
   const report = async (): Promise<void> => {
     if (disposed) return;
-    if (windowHandle) {
-      try {
-        scale = (await windowHandle.scaleFactor()) || scale;
-      } catch {
-        // Browser preview and older Tauri hosts use devicePixelRatio.
-      }
-    }
-    // Disposed during the await: the zero bounds dispose() sent must win.
-    if (disposed) return;
+    const scale = window.devicePixelRatio || 1;
     await setSnapOverlayBounds(physicalRect(button, scale), invokeFn);
+  };
+
+  // A resolution query matches one scale only, so it is re-armed each change.
+  const onScaleChange = (): void => {
+    watchScale();
+    void report();
+  };
+  const watchScale = (): void => {
+    scaleQuery?.removeEventListener("change", onScaleChange);
+    scaleQuery = window.matchMedia(
+      `(resolution: ${window.devicePixelRatio || 1}dppx)`,
+    );
+    scaleQuery.addEventListener("change", onScaleChange);
   };
 
   if (options.resizeObserver ?? globalThis.ResizeObserver) {
@@ -117,6 +158,7 @@ export function bindSnapLayout(
     observer = new ResizeObserverCtor(() => void report());
     observer.observe(button);
   }
+  watchScale();
   void report();
 
   if (windowHandle) {
@@ -143,6 +185,7 @@ export function bindSnapLayout(
     dispose() {
       disposed = true;
       observer?.disconnect();
+      scaleQuery?.removeEventListener("change", onScaleChange);
       unlistenResize?.();
       unlistenHover?.();
       button.removeAttribute("data-snap-hover");

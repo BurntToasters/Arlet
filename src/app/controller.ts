@@ -26,6 +26,7 @@ import {
 } from "../components/action-errors.ts";
 import { createIdleGuard } from "./idle-guard.ts";
 import {
+  bumpCuratorRevision,
   DEFAULT_SETTINGS,
   getState,
   setSettings,
@@ -75,6 +76,7 @@ import {
   createLibraryLoader,
   type DetailLoadOptions,
 } from "./library-loader.ts";
+import { notReadyMessage } from "./library-loader-helpers.ts";
 import {
   createCollectionPlayback,
   loadAllTracks,
@@ -114,6 +116,8 @@ export type { DetailLoadOptions } from "./library-loader.ts";
 
 /** Longest wait for the queue save before an update installs (as tray.rs). */
 const QUIT_SAVE_TIMEOUT_MS = 1_500;
+/** How long an update install waits for a playlist save in progress. */
+const PLAYLIST_SAVE_WAIT_MS = 30_000;
 
 export interface ControllerDependencies {
   initializeMusicKit?: typeof initializeMusicKit;
@@ -210,6 +214,8 @@ export interface AppController {
   ): Promise<void>;
   /** Optimistic; a failed request rolls back and reports a toast. */
   rate(target: RatingTarget, value: RatingValue): Promise<void>;
+  /** Rates many items with a few requests at a time and one message. */
+  rateMany(targets: readonly RatingTarget[], value: RatingValue): Promise<void>;
   loadRating(target: RatingTarget): Promise<void>;
   addToLibrary(target: RatingTarget): Promise<void>;
   playNextTracks(tracks: readonly Track[] | readonly string[]): Promise<void>;
@@ -312,6 +318,8 @@ export interface AppController {
   setLaunchAtStartup(enabled: boolean): Promise<void>;
   /** Saving it switches the native log file on or off at once. */
   setDebugMode(enabled: boolean): Promise<void>;
+  /** Turns the M and ? keys on or off. */
+  setSingleKeyShortcuts(enabled: boolean): Promise<void>;
   /** Turning this off deletes the saved queue. */
   setRestoreSession(enabled: boolean): Promise<void>;
   setUpdateChannel(channel: UpdateChannel): Promise<void>;
@@ -359,7 +367,7 @@ export function createAppController(
   const { log } = diagnostics;
 
   const requireMusic = (): MusicKit.MusicKitInstance => {
-    if (!music) throw new Error("MusicKit is still initializing.");
+    if (!music) throw new Error(notReadyMessage());
     return music;
   };
 
@@ -538,6 +546,7 @@ export function createAppController(
    * changes. Created after the domain modules it resets.
    */
   const accounts = createControllerAccount(context, {
+    invokeFn,
     createLibraryClient,
     library,
     pinning,
@@ -553,7 +562,10 @@ export function createAppController(
       // Library artist mappings belong to the previous account.
       stationResolver = undefined;
     },
-    refreshCurrentData: () => controller.refreshCurrentData(),
+    refreshCurrentData: async () => {
+      // Quiet: signing in again from Settings is not a refresh request.
+      await refreshView();
+    },
   });
 
   const musicKit = createMusicKitStartup(context, {
@@ -578,6 +590,62 @@ export function createAppController(
     requireMusic,
     accountGeneration: () => accounts.generation(),
   });
+
+  /** Reloads the page on screen. False when it has nothing to reload. */
+  const refreshView = async (): Promise<boolean> => {
+    const route = getState().navigation;
+    switch (route.kind) {
+      case "home":
+        await library.loadHome({ refresh: true });
+        break;
+      case "browse":
+        await discovery.loadBrowse({ refresh: true });
+        break;
+      case "radio":
+        await discovery.loadRadio({ refresh: true });
+        break;
+      case "library":
+        await library.refreshLibrarySection(route.section as LibrarySection);
+        break;
+      case "album":
+      case "artist":
+        await library.loadDetail(
+          route.kind,
+          route.id,
+          route.source ?? "library",
+          { refresh: true },
+        );
+        break;
+      case "playlist":
+        await library.loadPlaylist(route.id, route.source ?? "library", {
+          refresh: true,
+        });
+        break;
+      case "curator":
+        // The view holds its own copy, so it is told to take the new one.
+        await catalog.loadCurator(route.id, route.curatorKind, {
+          refresh: true,
+        });
+        bumpCuratorRevision();
+        break;
+      case "label":
+        await catalog.loadRecordLabel(route.id, { refresh: true });
+        break;
+      case "activity":
+        await catalog.loadActivity(route.id, { refresh: true });
+        break;
+      case "search": {
+        // The box may hold a typed term that the address does not have yet.
+        const { query } = getState().search;
+        if (!query) return false;
+        await discovery.search(query);
+        break;
+      }
+      default:
+        return false;
+    }
+    return true;
+  };
 
   const controller: AppController = {
     initialize: async (): Promise<void> => {
@@ -686,6 +754,13 @@ export function createAppController(
       return ratings.rate(target, value);
     },
 
+    rateMany(
+      targets: readonly RatingTarget[],
+      value: RatingValue,
+    ): Promise<void> {
+      return ratings.rateMany(targets, value);
+    },
+
     loadRating(target: RatingTarget): Promise<void> {
       return ratings.loadRating(target);
     },
@@ -739,39 +814,8 @@ export function createAppController(
     },
 
     async refreshCurrentData(): Promise<void> {
-      const route = getState().navigation;
-      switch (route.kind) {
-        case "home":
-          await library.loadHome({ refresh: true });
-          return;
-        case "browse":
-          await discovery.loadBrowse({ refresh: true });
-          return;
-        case "radio":
-          await discovery.loadRadio({ refresh: true });
-          return;
-        case "library":
-          await library.refreshLibrarySection(route.section as LibrarySection);
-          return;
-        case "album":
-        case "artist":
-          await library.loadDetail(
-            route.kind,
-            route.id,
-            route.source ?? "library",
-            { refresh: true },
-          );
-          return;
-        case "playlist":
-          await library.loadPlaylist(route.id, route.source ?? "library", {
-            refresh: true,
-          });
-          return;
-        case "search":
-          await discovery.search(route.query);
-          return;
-        default:
-          return;
+      if (!(await refreshView())) {
+        reportNotice("There's nothing to refresh on this page.");
       }
     },
 
@@ -946,12 +990,14 @@ export function createAppController(
 
     setDebugMode: preferences.setDebugMode,
 
+    setSingleKeyShortcuts: preferences.setSingleKeyShortcuts,
+
     startSleepTimer(option: SleepTimerOption): void {
       sleepTimer.start(option);
       log(
         option.mode === "minutes"
           ? `Sleep timer set for ${option.minutes} minutes.`
-          : "Sleep timer set for the end of the track.",
+          : "Sleep timer set for the end of the song.",
       );
     },
 
@@ -975,16 +1021,23 @@ export function createAppController(
       updater.dismissPending();
     },
 
-    async installUpdate(): Promise<void> {
-      // The Windows installer exits Arlet at once, without the quit
-      // handshake; save the queue and settings first, briefly.
-      await Promise.race([
-        controller.prepareToQuit(),
-        new Promise<void>((resolve) =>
-          setTimeout(resolve, QUIT_SAVE_TIMEOUT_MS),
-        ),
-      ]);
-      return updater.installPending();
+    installUpdate(): Promise<void> {
+      return updater.installPending(async () => {
+        // The installer would cut a save off and leave the playlist partial.
+        if (!(await playlists.waitForWrites(PLAYLIST_SAVE_WAIT_MS))) {
+          throw new Error(
+            "A playlist is still being saved. Try again when it finishes.",
+          );
+        }
+        // The Windows installer exits Arlet at once, without the quit
+        // handshake; save the queue and settings first, briefly.
+        await Promise.race([
+          controller.prepareToQuit(),
+          new Promise<void>((resolve) =>
+            setTimeout(resolve, QUIT_SAVE_TIMEOUT_MS),
+          ),
+        ]);
+      });
     },
 
     toggleQueue(): void {

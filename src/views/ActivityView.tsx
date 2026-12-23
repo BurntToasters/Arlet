@@ -1,6 +1,6 @@
 import { ListMusic } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect } from "preact/hooks";
+import { useLayoutEffect, useState } from "preact/hooks";
 import {
   useAppController,
   useAppRouter,
@@ -42,6 +42,7 @@ function ActivityPlaylistCard({
   const subtitle = playlist.curatorName ?? "Playlist";
   return (
     <CardShell
+      listItem
       contextData={playlistContextData(playlist)}
       catalogUrl={playlist.catalogUrl}
     >
@@ -95,10 +96,13 @@ export function ActivityView({ id }: { id: string }): JSX.Element {
     state.auth.status === "authorized" &&
     state.initialization.status === "ready";
 
-  useEffect(() => {
+  const [, redraw] = useState(0);
+  useLayoutEffect(() => {
     if (!authorized) return;
     // A failed read is kept in state and shown with a retry, not rethrown here.
     void controller.loadActivity(id).catch(() => undefined);
+    // A kept page is in the store at once; draw it before the first paint.
+    redraw((count) => count + 1);
   }, [authorized, controller, id]);
 
   const retry = (): void => {
@@ -142,7 +146,11 @@ export function ActivityView({ id }: { id: string }): JSX.Element {
           aria-labelledby="activity-playlists-heading"
         >
           <h2 id="activity-playlists-heading">Playlists</h2>
-          <div className="library-card-grid" aria-label="Activity playlists">
+          <div
+            className="library-card-grid"
+            role="list"
+            aria-label="Activity playlists"
+          >
             {page.playlists.map((playlist) => (
               <ActivityPlaylistCard key={playlist.id} playlist={playlist} />
             ))}

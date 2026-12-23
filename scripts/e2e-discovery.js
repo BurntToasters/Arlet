@@ -6,7 +6,12 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import {
+  fixtureCall,
+  sleep,
+  waitFor,
+  leaveNoParkedQueue,
+} from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const ARTIST_PATH = "/v1/catalog/us/artists/artist-views";
@@ -629,7 +634,7 @@ async function searchSuggestions(page, check) {
       const row = [...document.querySelectorAll(${q(SUGGESTION_OPTIONS)})]
         .find((node) => node.querySelector(".search-suggestion-copy > span")?.textContent === "Polish Fixture Album");
       const art = row?.querySelector(".search-suggestion-art");
-      return art?.getAttribute("role") === "img" &&
+      return art?.getAttribute("aria-hidden") === "true" &&
         art.querySelector("img") === null &&
         art.querySelector("span[aria-hidden='true']")?.textContent?.trim() === "PF";
     })()`,
@@ -641,6 +646,7 @@ async function searchSuggestions(page, check) {
     const art = row?.querySelector(".search-suggestion-art");
     return {
       role: art?.getAttribute("role") ?? null,
+      hidden: art?.getAttribute("aria-hidden") ?? null,
       hasImage: Boolean(art?.querySelector("img")),
       initials: art?.querySelector("span[aria-hidden='true']")?.textContent?.trim() ?? null,
     };
@@ -649,7 +655,8 @@ async function searchSuggestions(page, check) {
     "a failed decorative suggestion cover falls back to initials",
     dispatchedError &&
       fallbackShown &&
-      fallback.role === "img" &&
+      fallback.role === null &&
+      fallback.hidden === "true" &&
       fallback.hasImage === false &&
       fallback.initials === "PF",
     { dispatchedError, fallbackShown, fallback },
@@ -839,6 +846,8 @@ async function searchResults(page, check) {
   await page.evaluate(
     `document.querySelector(".search-see-all-view .secondary-button")?.click(); return true;`,
   );
+  // Back to results goes back through history, which takes a moment.
+  await waitFor(page, `!document.querySelector(".search-see-all-view")`, 5000);
   await home(page);
   await openHash(
     page,
@@ -880,23 +889,14 @@ async function searchResults(page, check) {
   await fixtureCall(page, "reset");
   await home(page);
   try {
-    // Rows left from the earlier search make the readiness check pass at once,
-    // while this mount's own debounced search is still pending. Wait for that
-    // overview request to finish, then let the debounce window pass, before
-    // the delay is configured.
-    const mountMark = await requestCount(page);
+    // The app still holds the "discovery" results, so its rows show at once and
+    // no search is pending when the delay is configured.
     const sourceSearchReady = await openHash(
       page,
       "#/search?q=discovery",
       `Boolean(document.querySelector('#search-source-tab-catalog')) && Boolean(document.querySelector('.search-results-panel .search-row'))`,
       15_000,
     );
-    const mountSearchDone = await waitFor(
-      page,
-      `${FIXTURE}.snapshot().requests.some((item, index) => index >= ${mountMark} && item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "discovery" && item.query?.with === "topResults" && item.completedAt !== undefined)`,
-      5000,
-    );
-    await sleep(300);
     await fixtureCall(page, "configure", [
       { delayPaths: ["/v1/catalog/us/search"], delayMs: 1200 },
     ]);
@@ -962,7 +962,6 @@ async function searchResults(page, check) {
     check(
       "a delayed catalog songs page leaves Library playback authoritative and remains cached",
       sourceSearchReady &&
-        mountSearchDone &&
         seeAllSongs &&
         catalogPageStarted &&
         libraryTabClicked &&
@@ -974,7 +973,6 @@ async function searchResults(page, check) {
         catalogPageMerged,
       {
         sourceSearchReady,
-        mountSearchDone,
         seeAllSongs,
         catalogPageStarted,
         libraryTabClicked,
@@ -1080,7 +1078,9 @@ async function browseCharts(page, check) {
 }
 
 const REFRESH_BUTTON = 'button[aria-label="Refresh Browse"]';
-const REFRESH_IDLE = `(() => { const button = document.querySelector(${q(REFRESH_BUTTON)}); return Boolean(button) && !button.disabled && !button.querySelector(".spin"); })()`;
+const idleRefresh = (selector) =>
+  `(() => { const button = document.querySelector(${q(selector)}); return Boolean(button) && !button.disabled && button.getAttribute("aria-disabled") !== "true" && !button.querySelector(".spin"); })()`;
+const REFRESH_IDLE = idleRefresh(REFRESH_BUTTON);
 const REFRESH_SPINNING = `Boolean(document.querySelector(${q(`${REFRESH_BUTTON} .spin`)}))`;
 const TOP_SONGS_SEE_ALL =
   'section[aria-labelledby="browse-songs-heading"] button[aria-label="See all top songs"]';
@@ -1162,7 +1162,8 @@ async function browseRefreshFailure(page, check) {
     const failedRefresh = await clickSelector(page, REFRESH_BUTTON);
     const failed = await waitFor(
       page,
-      `[...document.querySelectorAll(".library-stale-note")].some((node) => node.textContent.includes("Some charts could not be refreshed"))`,
+      // All charts are one request, so the note must not say only some failed.
+      `[...document.querySelectorAll(".library-stale-note")].some((node) => node.textContent.startsWith("Refresh failed. Showing saved charts."))`,
       8000,
     );
     await fixtureCall(page, "configure", [{ rejectPaths: [], delayPaths: [] }]);
@@ -1230,8 +1231,9 @@ async function browseRefreshRace(page, check) {
     const clicked = await clickSelector(page, SEE_ALL_LOAD_MORE);
     await sleep(1000);
     const stillPending = await page.evaluate(`return ${REFRESH_SPINNING};`);
-    const disabledWhilePending = await page.evaluate(
-      `const button = document.querySelector(${q(SEE_ALL_LOAD_MORE)}); return Boolean(button) && button.disabled === true;`,
+    // Busy, not disabled, so keyboard focus can stay on it.
+    const busyWhilePending = await page.evaluate(
+      `const button = document.querySelector(${q(SEE_ALL_LOAD_MORE)}); return Boolean(button) && !button.disabled && button.getAttribute("aria-disabled") === "true";`,
     );
     const pagesWhilePending = sinceOf(await snapshot(page), sinceRefresh)
       .filter(
@@ -1245,7 +1247,7 @@ async function browseRefreshRace(page, check) {
     const rowsAfterRefresh = (await textOf(page, SEE_ALL_ROWS)).length;
     const more = await waitFor(
       page,
-      `(() => { const button = document.querySelector(${q(SEE_ALL_LOAD_MORE)}); return Boolean(button) && !button.disabled; })()`,
+      `(() => { const button = document.querySelector(${q(SEE_ALL_LOAD_MORE)}); return Boolean(button) && !button.disabled && button.getAttribute("aria-disabled") !== "true"; })()`,
       8000,
     );
     const clickedAgain = await clickSelector(page, SEE_ALL_LOAD_MORE);
@@ -1256,14 +1258,14 @@ async function browseRefreshRace(page, check) {
     );
     const shown = await textOf(page, SEE_ALL_ROWS);
     check(
-      "Load more during a Browse refresh is disabled until it ends, requests no chart page, and the next page appends once after it",
+      "Load more during a Browse refresh is off until it ends, requests no chart page, and the next page appends once after it",
       Object.values(opened).every(Boolean) &&
         shownBefore === 20 &&
         refreshed &&
         pending &&
         clicked &&
         stillPending &&
-        disabledWhilePending &&
+        busyWhilePending &&
         pagesWhilePending.length === 0 &&
         settled &&
         rowsAfterRefresh === 20 &&
@@ -1279,7 +1281,7 @@ async function browseRefreshRace(page, check) {
         pending,
         clicked,
         stillPending,
-        disabledWhilePending,
+        busyWhilePending,
         pagesWhilePending,
         settled,
         rowsAfterRefresh,
@@ -1291,6 +1293,277 @@ async function browseRefreshRace(page, check) {
     );
   } finally {
     await leaveSeeAll(page);
+  }
+}
+
+/**
+ * Load more in See all. Failure modes: the button is disabled or removed while
+ * the page loads, so focus drops to the body; a second press reads again; the
+ * last page removes the button and leaves focus on the body.
+ */
+async function seeAllMoreFocus(page, check) {
+  await fixtureCall(page, "reset");
+  try {
+    const opened = await openTopSongsSeeAll(page);
+    await fixtureCall(page, "configure", [
+      { delayPaths: ["offset=20"], delayMs: 2000 },
+    ]);
+    const button = `document.querySelector(${q(SEE_ALL_LOAD_MORE)})`;
+    const since = await requestCount(page);
+    await page.evaluate(`${button}?.focus(); ${button}?.click(); return true;`);
+    const loading = await waitFor(
+      page,
+      `Boolean(document.querySelector(".browse-see-all-view .browse-feedback"))`,
+      4000,
+    );
+    const during = await page.evaluate(
+      `const node = ${button};
+       node?.click();
+       return { focused: Boolean(node) && document.activeElement === node, disabled: node?.disabled ?? null, ariaDisabled: node?.getAttribute("aria-disabled") ?? null };`,
+    );
+    // Nothing to wait for: a second read would have started by now.
+    await sleep(300);
+    const reads = sinceOf(await snapshot(page), since).filter((item) =>
+      String(item.path).includes("offset=20"),
+    ).length;
+    const appended = await waitFor(
+      page,
+      `document.querySelectorAll(${q(SEE_ALL_ROWS)}).length === 30 && !${button}`,
+      8000,
+    );
+    const onNewRow = await waitFor(
+      page,
+      `document.activeElement === document.querySelectorAll(${q(SEE_ALL_ROWS)})[20]`,
+      3000,
+    );
+    check(
+      "See all Load more keeps focus while it loads, then moves to the first new song",
+      Object.values(opened).every(Boolean) &&
+        loading &&
+        during.focused &&
+        during.disabled === false &&
+        during.ariaDisabled === "true" &&
+        reads === 1 &&
+        appended &&
+        onNewRow,
+      { opened, loading, during, reads, appended, onNewRow },
+    );
+  } finally {
+    await leaveSeeAll(page);
+  }
+}
+
+/**
+ * Load more in Search's See all. Failure modes: as above; the page that loads
+ * by itself as the list opens must keep the button too.
+ */
+async function searchMoreFocus(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  // An empty Search forgets held results, so the list starts at one page.
+  await openHash(
+    page,
+    "#/search",
+    `document.querySelector(${q(SEARCH_INPUT)})?.value === "" && !document.querySelector('button[aria-label="See all songs"]')`,
+  );
+  const ready = await openHash(
+    page,
+    "#/search?q=discovery",
+    `Boolean(document.querySelector('button[aria-label="See all songs"]'))`,
+    15_000,
+  );
+  const button = `document.querySelector(".search-see-all-view .search-see-all-more button")`;
+  const rows = `document.querySelectorAll(".search-see-all-view button.search-row")`;
+  try {
+    await fixtureCall(page, "configure", [
+      { delayPaths: ["/v1/catalog/us/search"], delayMs: 2000 },
+    ]);
+    const since = await requestCount(page);
+    await page.evaluate(
+      `document.querySelector('button[aria-label="See all songs"]').click(); return true;`,
+    );
+    // The new page takes focus first.
+    const open = await waitFor(
+      page,
+      `${button} && document.activeElement?.tagName === "H1"`,
+      4000,
+    );
+    const during = await page.evaluate(
+      `const node = ${button};
+       node?.focus();
+       node?.click();
+       return { focused: Boolean(node) && document.activeElement === node, disabled: node?.disabled ?? null, ariaDisabled: node?.getAttribute("aria-disabled") ?? null };`,
+    );
+    const appended = await waitFor(
+      page,
+      `${rows}.length === 12 && !${button}`,
+      8000,
+    );
+    const onNewRow = await waitFor(
+      page,
+      `document.activeElement === ${rows}[10]`,
+      3000,
+    );
+    const reads = sinceOf(await snapshot(page), since).filter(
+      (item) => item.query?.types === "songs",
+    ).length;
+    check(
+      "Search See all Load more keeps focus while it loads, then moves to the first new song",
+      ready &&
+        open &&
+        during.focused &&
+        during.disabled === false &&
+        during.ariaDisabled === "true" &&
+        appended &&
+        onNewRow &&
+        reads === 1,
+      { ready, open, during, appended, onNewRow, reads },
+    );
+  } finally {
+    await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+    await home(page);
+  }
+}
+
+/**
+ * Catalog language. Failure modes: no `l` is sent because the storefront is
+ * read from the wrong envelope field; an exact match for a later language
+ * beats a base match for the first one (es, en-US gives en-US); a Chinese
+ * region gets the other script or English; a language the storefront lacks is
+ * sent anyway; Home recommendations are read without `l`, or other library
+ * reads get one.
+ */
+async function catalogLanguage(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const ready = await openHash(
+    page,
+    "#/browse",
+    `document.querySelectorAll(${q(`${BROWSE_SONGS} .library-track-row`)}).length > 0 && ${REFRESH_IDLE}`,
+    15_000,
+  );
+  const useLanguages = (languages) =>
+    page.evaluate(
+      `Object.defineProperty(navigator, "languages", { configurable: true, get: () => ${q(languages)} }); return true;`,
+    );
+  const cases = [
+    { languages: ["es", "en-US"], expected: "es-MX" },
+    { languages: ["zh-HK", "en-US"], expected: "zh-Hant-TW" },
+    { languages: ["zh-CN", "en-US"], expected: "zh-Hans-CN" },
+    { languages: ["de-DE"], expected: null },
+  ];
+  const seen = [];
+  try {
+    for (const { languages, expected } of cases) {
+      await useLanguages(languages);
+      const since = await requestCount(page);
+      await clickSelector(page, REFRESH_BUTTON);
+      await waitFor(
+        page,
+        `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === "/v1/catalog/us/charts" && item.completedAt !== undefined) && ${REFRESH_IDLE}`,
+        8000,
+      );
+      const chart = sinceOf(await snapshot(page), since).find(
+        (item) => pathOnly(item) === "/v1/catalog/us/charts",
+      );
+      seen.push({
+        languages,
+        expected,
+        sent: chart ? (chart.query?.l ?? null) : "no chart request",
+      });
+    }
+    check(
+      "catalog reads carry the storefront language that fits the preferred languages",
+      ready && seen.every((item) => item.sent === item.expected),
+      { ready, seen },
+    );
+
+    await useLanguages(["es", "en-US"]);
+    await openHash(page, "#/home", `Boolean(${sectionFor("Recently Played")})`);
+    const since = await requestCount(page);
+    const refreshed = await waitFor(
+      page,
+      `(() => { const button = document.querySelector('button[aria-label="Refresh Home"]'); if (!(${idleRefresh('button[aria-label="Refresh Home"]')})) return false; button.click(); return true; })()`,
+      15_000,
+    );
+    const answered = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === "/v1/me/recommendations" && item.completedAt !== undefined)`,
+      15_000,
+    );
+    await sleep(500);
+    const meReads = sinceOf(await snapshot(page), since).filter((item) =>
+      pathOnly(item).startsWith("/v1/me/"),
+    );
+    const sent = meReads.map((item) => ({
+      path: pathOnly(item),
+      l: item.query?.l ?? null,
+    }));
+    check(
+      "Home recommendations are read in that language, and other library reads carry none",
+      refreshed &&
+        answered &&
+        sent.length > 1 &&
+        sent.every(
+          (item) =>
+            item.l ===
+            (item.path === "/v1/me/recommendations" ? "es-MX" : null),
+        ),
+      { refreshed, answered, sent },
+    );
+  } finally {
+    // The own property shadows the built-in getter; removing it restores it.
+    await page.evaluate(`delete navigator.languages; return true;`);
+  }
+}
+
+/**
+ * A second search that fails. Failure modes: the first term's rows stay under
+ * the new term, where they can be played; no error is shown.
+ */
+async function failedSearch(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const ready = await openHash(
+    page,
+    "#/search?q=discovery",
+    `Boolean(document.querySelector("#search-source-tab-catalog"))`,
+    15_000,
+  );
+  await page.evaluate(
+    `document.querySelector("#search-source-tab-catalog")?.click(); return true;`,
+  );
+  const firstShown = await waitFor(
+    page,
+    `document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
+    10_000,
+  );
+  try {
+    await fixtureCall(page, "configure", [
+      { rejectPaths: ["/v1/catalog/us/search"] },
+    ]);
+    const since = await requestCount(page);
+    await typeInto(page, SEARCH_INPUT, "discovery again");
+    const failed = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.error) && document.querySelector("#search-source-panel")?.textContent.includes("Search could not be completed") === true`,
+      10_000,
+    );
+    const shown = await page.evaluate(`
+      const panel = document.querySelector("#search-source-panel");
+      return {
+        rows: panel?.querySelectorAll(".search-row").length ?? null,
+        oldResults: panel?.textContent.includes("Discovery Search") ?? null,
+      };
+    `);
+    check(
+      "a failed second search does not show the first search's results",
+      ready && firstShown && failed && shown.rows === 0 && !shown.oldResults,
+      { ready, firstShown, failed, ...shown },
+    );
+  } finally {
+    await fixtureCall(page, "reset");
+    await home(page);
   }
 }
 
@@ -1352,6 +1625,40 @@ async function radioStations(page, check) {
         .at(-1),
     },
   );
+}
+
+/**
+ * A genre's stations in more than one page. Failure modes: only the first page
+ * is shown; a page is read twice.
+ */
+async function stationPages(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const ready = await openHash(
+    page,
+    "#/radio",
+    `document.querySelectorAll('[role="group"][aria-labelledby="radio-genres-heading"] .browse-chip').length >= 2`,
+    15_000,
+  );
+  await clickByText(page, ".browse-chip", "Rock");
+  await waitFor(page, `Boolean(${sectionFor("Rock Stations")})`, 8000);
+  await fixtureCall(page, "configure", [{ genreStationPageSize: 1 }]);
+  const since = await requestCount(page);
+  await clickByText(page, ".browse-chip", "Pop");
+  const both = await waitFor(
+    page,
+    `["Pop Station One", "Pop Station Two"].every((name) => ${sectionFor("Pop Stations")}?.textContent.includes(name))`,
+    8000,
+  );
+  const reads = sinceOf(await snapshot(page), since)
+    .map((item) => item.path)
+    .filter((path) => path.includes("/station-genres/sg-pop/stations"));
+  check(
+    "a genre's stations are followed past the first page",
+    ready && both && reads.length === 2 && reads[1].includes("offset=1"),
+    { ready, both, reads },
+  );
+  await fixtureCall(page, "reset");
 }
 
 async function liveText(page, check) {
@@ -1740,6 +2047,477 @@ async function restoreSignedIn(page) {
   return detail;
 }
 
+/** What the page shows as a whole-page state: its headings and buttons. */
+const PAGE_STATE = `(() => {
+  const root = document.querySelector(".content-scroll");
+  const headings = [...(root?.querySelectorAll("h1") ?? [])];
+  return {
+    h1: headings.map((node) => node.textContent.trim()),
+    focused: headings.includes(document.activeElement),
+    buttons: [...(root?.querySelectorAll("button") ?? [])].map((node) => node.textContent.trim()),
+  };
+})()`;
+
+async function openState(page, hash, title) {
+  await openHash(
+    page,
+    hash,
+    `[...document.querySelectorAll(".content-scroll h1")].some((node) => node.textContent.trim() === ${q(title)})`,
+    12_000,
+  );
+  await waitFor(page, `${PAGE_STATE}.focused`, 3000);
+  return page.evaluate(`return ${PAGE_STATE};`);
+}
+
+/**
+ * Signed-out and offline pages. Failure modes: the state has no h1, so route
+ * focus has no heading; offline asks for a sign-in; "Sign in" stays enabled and
+ * keeps its label while a sign-in is pending.
+ */
+async function signedOutPages(page, check) {
+  const routes = [
+    ["#/browse", "Sign in to browse Apple Music"],
+    ["#/radio", "Sign in to listen to Radio"],
+    [
+      "#/curator/cur.discovery-fixture?kind=curator",
+      "Sign in to open this curator",
+    ],
+    ["#/label/rl-fixture-1", "Sign in to open this record label"],
+    ["#/activity/act-fixture-1", "Sign in to open this activity"],
+  ];
+  const signedOut = [];
+  for (const [hash, title] of routes) {
+    await home(page);
+    signedOut.push({ title, ...(await openState(page, hash, title)) });
+  }
+  check(
+    "each signed-out page has one h1, which takes focus on arrival",
+    signedOut.every(
+      (item) =>
+        sameList(item.h1, [item.title]) &&
+        item.focused &&
+        item.buttons.includes("Sign in"),
+    ),
+    { signedOut },
+  );
+
+  const offline = [];
+  try {
+    await page.evaluate(
+      `Object.defineProperty(navigator, "onLine", { configurable: true, get: () => false }); window.dispatchEvent(new Event("offline")); return true;`,
+    );
+    for (const [hash] of routes) {
+      await home(page);
+      offline.push({
+        hash,
+        ...(await openState(page, hash, "You're offline")),
+      });
+    }
+  } finally {
+    await page.evaluate(
+      `delete navigator.onLine; window.dispatchEvent(new Event("online")); return true;`,
+    );
+  }
+  check(
+    "offline pages say so and do not ask for a sign-in",
+    offline.every(
+      (item) =>
+        sameList(item.h1, ["You're offline"]) &&
+        !item.buttons.includes("Sign in"),
+    ),
+    { offline },
+  );
+
+  const signInButton = `(() => { const button = document.querySelector(".content-scroll .empty-action .primary-button"); return button ? { text: button.textContent.trim(), disabled: button.disabled } : null; })()`;
+  const pending = {};
+  try {
+    await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
+    await home(page);
+    await openState(page, "#/browse", "Sign in to browse Apple Music");
+    await page.evaluate(
+      `document.querySelector(".content-scroll .empty-action .primary-button")?.click(); return true;`,
+    );
+    await waitFor(page, `${signInButton}?.disabled`, 5000);
+    pending.browse = await page.evaluate(`return ${signInButton};`);
+    await home(page);
+    await openState(page, "#/radio", "Sign in to listen to Radio");
+    pending.radio = await page.evaluate(`return ${signInButton};`);
+  } finally {
+    await fixtureCall(page, "releaseAuthorize");
+    await fixtureCall(page, "configure", [{ hangAuthorize: false }]);
+  }
+  check(
+    "Browse and Radio Sign in is off and says Signing in… while pending",
+    [pending.browse, pending.radio].every(
+      (button) => button?.disabled === true && button.text === "Signing in…",
+    ),
+    pending,
+  );
+}
+
+/**
+ * Refresh while busy. Failure modes: the button is disabled, so focus drops to
+ * the page body; a second press reads again; the button never leaves busy.
+ */
+async function busyRefresh(page, check) {
+  const cases = [
+    ["#/home", "Refresh Home", "/v1/me/recommendations"],
+    ["#/browse", "Refresh Browse", "/v1/catalog/us/charts"],
+    ["#/radio", "Refresh Radio", "/v1/me/recent/radio-stations"],
+  ];
+  const results = [];
+  for (const [hash, label, held] of cases) {
+    await fixtureCall(page, "reset");
+    const selector = `button[aria-label="${label}"]`;
+    const button = `document.querySelector(${q(selector)})`;
+    const ready = await openHash(page, hash, idleRefresh(selector), 15_000);
+    await fixtureCall(page, "configure", [
+      { delayPaths: [held], delayMs: 2000 },
+    ]);
+    const since = await requestCount(page);
+    await page.evaluate(`${button}.focus(); ${button}.click(); return true;`);
+    const busy = await waitFor(
+      page,
+      `${button}?.getAttribute("aria-disabled") === "true"`,
+      3000,
+    );
+    const during = await page.evaluate(
+      `return { focused: document.activeElement === ${button}, disabled: ${button}.disabled };`,
+    );
+    await page.evaluate(`${button}.click(); return true;`);
+    // Nothing to wait for: a second read would have started by now.
+    await sleep(300);
+    const reads = sinceOf(await snapshot(page), since).filter(
+      (item) => pathOnly(item) === held,
+    ).length;
+    await fixtureCall(page, "configure", [{ delayPaths: [] }]);
+    const settled = await waitFor(page, idleRefresh(selector), 10_000);
+    const kept = await page.evaluate(
+      `return document.activeElement === ${button};`,
+    );
+    results.push({ label, ready, busy, ...during, reads, settled, kept });
+  }
+  await fixtureCall(page, "reset");
+  check(
+    "Refresh on Home, Browse and Radio keeps focus while busy and reads once",
+    results.every(
+      (item) =>
+        item.ready &&
+        item.busy &&
+        item.focused &&
+        item.disabled === false &&
+        item.reads === 1 &&
+        item.settled &&
+        item.kept,
+    ),
+    { results },
+  );
+}
+
+/** Rewrites MusicKit responses; `body` changes `response` for `path`. */
+function patchMusic(page, body) {
+  return page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const real = api.music;
+    window.__ARLET_E2E_UNPATCH__ = () => { api.music = real; };
+    api.music = async (path, query, options) => {
+      let response = await real.call(api, path, query, options);
+      ${body}
+      return response;
+    };
+    return true;`);
+}
+
+const unpatchMusic = (page) =>
+  page.evaluate(
+    `window.__ARLET_E2E_UNPATCH__?.(); delete window.__ARLET_E2E_UNPATCH__; return true;`,
+  );
+
+/**
+ * A genre whose charts fail, and See all. Failure modes: the error replaces the
+ * genre picker, so no other genre can be chosen; "Try again" and "Back to
+ * Browse" leave focus on the page body; one item reads "All 1 songs are shown."
+ */
+async function browseGenreFailure(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const rows = `document.querySelectorAll(${q(`${BROWSE_SONGS} .library-track-row`)})`;
+  const onHeading = `document.activeElement === document.querySelector(".content-scroll h1")`;
+  const songsInclude = (text) =>
+    `[...${rows}].some((node) => node.textContent.includes(${q(text)}))`;
+  const ready = await openHash(
+    page,
+    "#/browse",
+    `Boolean(document.querySelector("#browse-genre option[value='14']")) && ${rows}.length > 0 && ${REFRESH_IDLE}`,
+    15_000,
+  );
+  try {
+    const style = await page.evaluate(
+      `const style = getComputedStyle(document.querySelector("#browse-genre")); return { border: style.borderTopWidth, height: style.minHeight };`,
+    );
+    check(
+      "the Browse genre picker is styled like the Library selects",
+      ready && style.border === "1px" && style.height === "34px",
+      style,
+    );
+    await fixtureCall(page, "configure", [
+      { rejectPaths: ["/v1/catalog/us/charts"] },
+    ]);
+    await setSelect(page, "#browse-genre", "14");
+    const failed = await waitFor(
+      page,
+      `document.querySelector(".content-scroll .empty-state h2")?.textContent === "Browse could not be loaded"`,
+      10_000,
+    );
+    const kept = await page.evaluate(`return {
+      h1: document.querySelector(".content-scroll h1")?.textContent.trim() ?? null,
+      genre: document.querySelector("#browse-genre")?.value ?? null,
+      options: document.querySelectorAll("#browse-genre option").length,
+      note: Boolean(document.querySelector(".content-scroll .library-stale-note")),
+    };`);
+    await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+    await page.evaluate(
+      `const button = document.querySelector(".content-scroll .empty-action button"); button?.focus(); button?.click(); return true;`,
+    );
+    const retried = await waitFor(
+      page,
+      songsInclude("Pop Chart Song 1"),
+      10_000,
+    );
+    const retryFocus = await page.evaluate(`return ${onHeading};`);
+    check(
+      "a failed genre keeps the heading and picker, and Try again focuses the heading",
+      failed &&
+        kept.h1 === "Browse" &&
+        kept.genre === "14" &&
+        kept.options > 1 &&
+        !kept.note &&
+        retried &&
+        retryFocus,
+      { failed, kept, retried, retryFocus },
+    );
+
+    await patchMusic(
+      page,
+      `if (String(path).endsWith("/charts")) {
+        const data = JSON.parse(JSON.stringify(response.data));
+        const songs = data.results.songs[0];
+        songs.data = songs.data.slice(0, 1);
+        delete songs.next;
+        response = { ...response, data };
+      }`,
+    );
+    await clickSelector(page, REFRESH_BUTTON);
+    const single = await waitFor(
+      page,
+      `${rows}.length === 1 && ${REFRESH_IDLE}`,
+      10_000,
+    );
+    await clickSelector(page, TOP_SONGS_SEE_ALL);
+    await waitFor(
+      page,
+      `Boolean(document.querySelector(".browse-see-all-end"))`,
+      8000,
+    );
+    const end = await page.evaluate(
+      `return document.querySelector(".browse-see-all-end")?.textContent.trim() ?? null;`,
+    );
+    await page.evaluate(
+      `const button = document.querySelector(".browse-see-all-view .secondary-button"); button?.focus(); button?.click(); return true;`,
+    );
+    const closed = await waitFor(
+      page,
+      `!document.querySelector(".browse-see-all-view")`,
+      8000,
+    );
+    const backFocus = await page.evaluate(`return ${onHeading};`);
+    check(
+      "See all with one song says so, and Back to Browse focuses the heading",
+      single && end === "The only top song is shown." && closed && backFocus,
+      { single, end, closed, backFocus },
+    );
+  } finally {
+    await unpatchMusic(page);
+    await fixtureCall(page, "reset");
+    await setSelect(page, "#browse-genre", "");
+    await waitFor(page, songsInclude("Chart Song 1"), 10_000);
+  }
+}
+
+/**
+ * Radio shelves. Failure modes: one failed shelf is reported twice; a total
+ * failure says only some stations failed; a station that is not personal is
+ * not called "Station"; card grids are not lists; the genre chips touch
+ * the heading below.
+ */
+async function radioShelves(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const refreshButton = 'button[aria-label="Refresh Radio"]';
+  const recentPath = "/v1/me/recent/radio-stations";
+  const notes = () => textOf(page, ".content-scroll .library-stale-note");
+  const refresh = async (ready) => {
+    await waitFor(page, idleRefresh(refreshButton), 10_000);
+    await clickSelector(page, refreshButton);
+    return waitFor(page, `(${ready}) && ${idleRefresh(refreshButton)}`, 10_000);
+  };
+  const noteStarts = (text) =>
+    `[...document.querySelectorAll(".content-scroll .library-stale-note")].some((node) => node.textContent.startsWith(${q(text)}))`;
+  const noNotes = `!document.querySelector(".content-scroll .library-stale-note")`;
+  await openHash(page, "#/radio", idleRefresh(refreshButton), 15_000);
+  try {
+    // The fixture account has no stations in these shelves.
+    await refresh(noNotes);
+    await fixtureCall(page, "configure", [{ rejectPaths: [recentPath] }]);
+    const unavailable = await refresh(
+      noteStarts("Recently Played Stations unavailable"),
+    );
+    const once = await notes();
+    check(
+      "a failed Radio shelf with nothing to show is reported once",
+      unavailable && once.length === 1,
+      { unavailable, notes: once },
+    );
+
+    await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+    await patchMusic(
+      page,
+      `const station = (id, name) => ({ id, type: "stations", attributes: { name, url: "https://music.apple.com/us/station/e2e/" + id } });
+      if (String(path) === "/v1/catalog/us/stations") {
+        response = { data: { data: [query?.["filter[identity]"]
+          ? station("ra.e2e-personal", "E2E Personal")
+          : station("ra.e2e-live", "E2E Live")] } };
+      }
+      if (String(path) === ${q(recentPath)}) {
+        response = { data: { data: [station("ra.e2e-recent", "E2E Recent")] } };
+      }`,
+    );
+    const filled = await refresh(
+      `document.querySelector(".content-scroll")?.textContent.includes("E2E Recent")`,
+    );
+    const shelves = await page.evaluate(`
+      const chips = document.querySelector('section[aria-labelledby="radio-genres-heading"]');
+      const grids = [...document.querySelectorAll(".content-scroll .home-discovery-grid")];
+      return {
+        subtitles: Object.fromEntries([...document.querySelectorAll(".content-scroll .home-discovery-card")].map((card) => [card.querySelector("strong")?.textContent, card.querySelector("small")?.textContent])),
+        lists: grids.length > 0 && grids.every((grid) => grid.getAttribute("role") === "list" && [...grid.children].every((child) => child.getAttribute("role") === "listitem")),
+        gap: chips?.nextElementSibling ? Math.round(chips.nextElementSibling.getBoundingClientRect().top - chips.getBoundingClientRect().bottom) : null,
+      };`);
+    check(
+      "a station that is not live is called Station, personal or not",
+      filled &&
+        shelves.subtitles["E2E Personal"] === "Station" &&
+        shelves.subtitles["E2E Live"] === "Live radio" &&
+        shelves.subtitles["E2E Recent"] === "Station",
+      { filled, subtitles: shelves.subtitles },
+    );
+    check(
+      "Radio card grids are lists, and the genre chips keep space below",
+      shelves.lists && shelves.gap >= 16,
+      { lists: shelves.lists, gap: shelves.gap },
+    );
+
+    await fixtureCall(page, "configure", [{ rejectPaths: [recentPath] }]);
+    const some = await refresh(
+      noteStarts("Refresh failed. Some stations show saved data."),
+    );
+    const someNotes = await notes();
+    await fixtureCall(page, "configure", [
+      { rejectPaths: [recentPath, "/v1/catalog/us/stations"] },
+    ]);
+    const all = await refresh(
+      noteStarts("Refresh failed. Showing saved stations."),
+    );
+    const allNotes = await notes();
+    check(
+      "saved Radio shelves get one note that says whether some or all failed",
+      some && someNotes.length === 1 && all && allNotes.length === 1,
+      { some, someNotes, all, allNotes },
+    );
+  } finally {
+    await unpatchMusic(page);
+    await fixtureCall(page, "reset");
+    await refresh(noNotes);
+  }
+}
+
+const OFFLINE_START_KEY = "arlet-e2e-offline-start";
+
+/**
+ * A start with MusicKit out of reach and a saved library. Failure modes: Home
+ * shows the sign-in welcome under the cached-library banner; Browse, Radio and
+ * the catalog pages ask for a sign-in.
+ */
+async function offlineStart(page, check) {
+  await fixtureCall(page, "reset");
+  // A library read, so the saved copy that offline mode needs exists.
+  await openHash(
+    page,
+    "#/library/songs",
+    `Boolean(document.querySelector(".library-track-row"))`,
+    15_000,
+  );
+  await home(page);
+  let injection;
+  try {
+    injection = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `if (window.MusicKit && sessionStorage.getItem(${q(OFFLINE_START_KEY)})) window.MusicKit.configure = () => { throw new Error("Offline start (E2E)."); };`,
+    });
+    await page.evaluate(
+      `sessionStorage.setItem(${q(OFFLINE_START_KEY)}, "1"); return true;`,
+    );
+    await page.send("Page.reload", { ignoreCache: true });
+    await sleep(1000);
+    const banner = await waitFor(
+      page,
+      `Boolean(document.querySelector(".offline-banner"))`,
+      30_000,
+    );
+    const title = "Arlet can't connect to Apple Music right now";
+    const onHome = await page.evaluate(`return {
+      welcome: Boolean(document.querySelector(".welcome-card")),
+      state: document.querySelector(".content-scroll .empty-state h2")?.textContent ?? null,
+    };`);
+    const pages = [];
+    for (const hash of [
+      "#/browse",
+      "#/radio",
+      "#/curator/cur.discovery-fixture?kind=curator",
+      "#/label/rl-fixture-1",
+    ]) {
+      pages.push({ hash, ...(await openState(page, hash, title)) });
+    }
+    check(
+      "an offline start shows the offline state, not a welcome or sign-in",
+      banner &&
+        !onHome.welcome &&
+        onHome.state === title &&
+        pages.every(
+          (item) =>
+            sameList(item.h1, [title]) && !item.buttons.includes("Sign in"),
+        ),
+      { banner, onHome, pages },
+    );
+  } finally {
+    await page.evaluate(
+      `sessionStorage.removeItem(${q(OFFLINE_START_KEY)}); sessionStorage.removeItem("arlet-musickit-recovery-attempt"); location.hash = "#/home"; return true;`,
+    );
+    if (injection) {
+      await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+        identifier: injection.identifier,
+      });
+    }
+    await page.send("Page.reload", { ignoreCache: true });
+    await sleep(1000);
+    await waitFor(
+      page,
+      `Boolean(window.__ARLET_E2E_MUSIC__) && document.querySelector(".titlebar-status")?.textContent.includes("Connected") === true`,
+      30_000,
+    );
+    await leaveNoParkedQueue(page);
+  }
+}
+
 async function externalSignOut(page, check) {
   try {
     await fixtureCall(page, "reset");
@@ -1947,6 +2725,7 @@ async function externalSignOut(page, check) {
         authorized,
       },
     );
+    await signedOutPages(page, check);
   } finally {
     // Fixture first, then the app's own sign-in, so the next scenario starts signed in.
     const restored = await restoreSignedIn(page);
@@ -1960,6 +2739,7 @@ async function externalSignOut(page, check) {
 
 /** Runs the Apple Music discovery checks. Called with `{ page, check, dataDir }`. */
 export async function runDiscovery({ page, check, dataDir }) {
+  await leaveNoParkedQueue(page);
   await group(check, "artist page", () => artistPage(page, check));
   await group(check, "artist fallback", () => artistFallback(page, check));
   await group(check, "sparse artist", () => sparseArtist(page, check));
@@ -1974,7 +2754,11 @@ export async function runDiscovery({ page, check, dataDir }) {
   await group(check, "suggestion pick", () =>
     searchSuggestionPick(page, check),
   );
+  // Before the search results check, which opens a curator: the app keeps
+  // loaded pages for Back, and these checks count the first reads.
+  await group(check, "curator pages", () => curatorPages(page, check));
   await group(check, "search results", () => searchResults(page, check));
+  await group(check, "failed search", () => failedSearch(page, check));
   await group(check, "browse charts", () => browseCharts(page, check));
   await group(check, "browse refresh failure", () =>
     browseRefreshFailure(page, check),
@@ -1982,13 +2766,22 @@ export async function runDiscovery({ page, check, dataDir }) {
   await group(check, "browse refresh race", () =>
     browseRefreshRace(page, check),
   );
+  await group(check, "see all load more", () => seeAllMoreFocus(page, check));
+  await group(check, "search load more", () => searchMoreFocus(page, check));
+  await group(check, "catalog language", () => catalogLanguage(page, check));
   await group(check, "radio stations", () => radioStations(page, check));
+  await group(check, "station pages", () => stationPages(page, check));
   await group(check, "live radio text", () => liveText(page, check));
-  await group(check, "curator pages", () => curatorPages(page, check));
   await group(check, "home lists", () => homeLists(page, check));
   await group(check, "playback events", () =>
     playbackEvents(page, check, dataDir),
   );
+  await group(check, "busy refresh", () => busyRefresh(page, check));
+  await group(check, "browse genre failure", () =>
+    browseGenreFailure(page, check),
+  );
+  await group(check, "radio shelves", () => radioShelves(page, check));
+  await group(check, "offline start", () => offlineStart(page, check));
   // Last: it signs out, and restores the account in its finally block.
   await group(check, "external sign-out", () => externalSignOut(page, check));
 }

@@ -26,6 +26,7 @@ import {
   type MenuItem,
 } from "./context-menu-items.ts";
 import { activeSelectionFor } from "./track-selection.ts";
+import { FOCUSABLE_SELECTOR, pushKeyLayer } from "./use-modal-dialog.ts";
 
 interface MenuState {
   x: number;
@@ -51,6 +52,90 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 function hasSelection(): boolean {
   return Boolean(window.getSelection()?.toString());
+}
+
+/** How long after a menu action the removal of its opener is still handled. */
+const FOCUS_WATCH_MS = 10_000;
+const MODAL_BACKDROPS = ".playlist-dialog-backdrop, .update-modal-scrim";
+
+function canTakeFocus(element: HTMLElement): boolean {
+  return (
+    element.isConnected &&
+    !element.matches(":disabled") &&
+    !element.closest("[inert]") &&
+    element.getClientRects().length > 0
+  );
+}
+
+/**
+ * Where focus goes if `opener` is removed: the control now at its place in the
+ * list, else the nearest one beside it or beside a parent. Read beforehand,
+ * since a removed element has no neighbours.
+ */
+function neighbourFinder(opener: HTMLElement): () => HTMLElement | undefined {
+  const kind = opener.classList[0];
+  const alike = kind ? `.${CSS.escape(kind)}` : undefined;
+  let list: Element | undefined;
+  let place = 0;
+  const beside: HTMLElement[] = [];
+  for (
+    let node: Element = opener;
+    node !== document.body && node.parentElement;
+    node = node.parentElement
+  ) {
+    const parent = node.parentElement;
+    if (!list && alike) {
+      const members = [...parent.querySelectorAll(alike)];
+      if (members.length > 1) {
+        list = parent;
+        place = members.indexOf(opener);
+      }
+    }
+    for (const near of [node.nextElementSibling, node.previousElementSibling]) {
+      const control = near?.matches(FOCUSABLE_SELECTOR)
+        ? near
+        : near?.querySelector(FOCUSABLE_SELECTOR);
+      if (control instanceof HTMLElement) beside.push(control);
+    }
+  }
+  return () => {
+    if (list?.isConnected && alike) {
+      const members = [...list.querySelectorAll<HTMLElement>(alike)].filter(
+        canTakeFocus,
+      );
+      const same = members[Math.min(place, members.length - 1)];
+      if (same) return same;
+    }
+    return beside.find(canTakeFocus);
+  };
+}
+
+/** Gives focus back after a menu action, even if the action removes `opener`. */
+function returnFocusTo(opener: HTMLElement | null): void {
+  if (!opener || opener === document.body) return;
+  const neighbour = neighbourFinder(opener);
+  const hash = location.hash;
+  opener.focus({ preventScroll: true });
+  // Anything else that moves focus, or any user input, ends the watch.
+  const events = ["focusin", "pointerdown", "keydown", "wheel"];
+  const stop = (): void => {
+    observer.disconnect();
+    window.clearTimeout(timer);
+    for (const type of events) document.removeEventListener(type, stop, true);
+  };
+  const observer = new MutationObserver(() => {
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    // A new page places its own focus.
+    if (location.hash === hash) {
+      const next = opener.isConnected ? opener : neighbour();
+      next?.focus({ preventScroll: true });
+    }
+    stop();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  const timer = window.setTimeout(stop, FOCUS_WATCH_MS);
+  for (const type of events) document.addEventListener(type, stop, true);
 }
 
 function ContextMenuItem({ item }: { item: MenuItem }): JSX.Element {
@@ -84,12 +169,12 @@ export function ContextMenu(): JSX.Element | null {
   const focusedItemRef = useRef<string | undefined>(undefined);
   /** The element the menu opened on, and where it sat at that moment. */
   const anchorRef = useRef<
-    { element: HTMLElement; top: number; left: number } | undefined
+    { element: Element; top: number; left: number } | undefined
   >(undefined);
 
   useEffect(() => {
     const showMenu = (
-      eventTarget: HTMLElement,
+      eventTarget: Element,
       x: number,
       y: number,
       options: {
@@ -98,7 +183,20 @@ export function ContextMenu(): JSX.Element | null {
         selected: boolean;
       },
     ): void => {
-      const contextNode = closestContextTarget(eventTarget) ?? eventTarget;
+      // The update dialogs sit outside the shell's stacking context, so a menu
+      // would open underneath them.
+      if (
+        eventTarget.closest(".update-modal-scrim") &&
+        !eventTarget.closest(".app-shell")
+      ) {
+        menuRequestRef.current += 1;
+        setMenu(null);
+        return;
+      }
+      const contextNode =
+        closestContextTarget(eventTarget) ??
+        (eventTarget instanceof HTMLElement ? eventTarget : document.body);
+      const modal = document.querySelector(MODAL_BACKDROPS) !== null;
       // The page body does not move when an inner pane scrolls, so it cannot
       // serve as an anchor; without one, any scroll closes the menu as before.
       const anchorRect = eventTarget.getBoundingClientRect();
@@ -126,7 +224,7 @@ export function ContextMenu(): JSX.Element | null {
         if (menuRequestRef.current === requestId) menuRequestRef.current += 1;
         setMenu(null);
       };
-      const restoreFocus = (): void => restoreFocusRef.current?.focus();
+      const restoreFocus = (): void => returnFocusTo(restoreFocusRef.current);
       const makeItems = (navigation?: TrackNavigation): MenuEntry[] =>
         buildItems({
           controller,
@@ -136,18 +234,24 @@ export function ContextMenu(): JSX.Element | null {
           navigation,
           editable: options.editable,
           selected: options.selected,
+          modal,
           selectionTracks,
           close,
           restoreFocus,
           restoreTarget: restoreFocusRef.current ?? undefined,
         });
       const ratingTarget = ratingTargetOf(target);
+      const items = makeItems();
+      if (items.length === 0) {
+        setMenu(null);
+        return;
+      }
       setMenu({
         x,
         y,
         requestId,
         target,
-        items: makeItems(),
+        items,
         ratingKey: ratingTarget ? ratingKeyOf(ratingTarget) : undefined,
         build: makeItems,
       });
@@ -200,14 +304,17 @@ export function ContextMenu(): JSX.Element | null {
     const onContextMenu = (event: MouseEvent): void => {
       event.preventDefault();
       const eventTarget =
-        event.target instanceof HTMLElement ? event.target : document.body;
+        event.target instanceof Element ? event.target : document.body;
+      const editable = isEditableTarget(event.target);
       showMenu(eventTarget, event.clientX, event.clientY, {
         restoreFocus:
-          eventTarget.closest<HTMLElement>("button, [tabindex]") ??
+          (editable
+            ? (eventTarget as HTMLElement)
+            : eventTarget.closest<HTMLElement>("button, [tabindex]")) ??
           (document.activeElement instanceof HTMLElement
             ? document.activeElement
             : undefined),
-        editable: isEditableTarget(event.target),
+        editable,
         selected: hasSelection(),
       });
     };
@@ -240,7 +347,9 @@ export function ContextMenu(): JSX.Element | null {
         : current,
     );
   }, [menuRatingKey, liveRating]);
-  useEffect(() => {
+  // A layout effect, so the key layer comes and goes with the menu: added late,
+  // it would sit above a dialog that a menu item had just opened.
+  useLayoutEffect(() => {
     if (openRequestId === undefined) return undefined;
     focusedItemRef.current = undefined;
     const close = (): void => {
@@ -256,16 +365,33 @@ export function ContextMenu(): JSX.Element | null {
         restoreFocusRef.current?.focus();
       }
     };
+    // Above any open dialog, so Escape and Tab belong to the menu.
+    const layer = pushKeyLayer();
+    // A dialog that opens over the menu, such as the update prompt, takes focus.
+    const onFocusIn = (event: FocusEvent): void => {
+      const dialog = (event.target as Element).closest(
+        "[role='dialog'], [role='alertdialog']",
+      );
+      if (dialog && !dialog.contains(anchorRef.current?.element ?? null)) {
+        close();
+      }
+    };
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         close();
         restoreFocusRef.current?.focus();
         return;
       }
-      // Tab moves focus out of the menu, so the menu closes with it.
+      // Tab moves focus out of the menu, so the menu closes with it. Over a
+      // dialog it goes back into the dialog instead of past it.
       if (event.key === "Tab") {
         close();
+        if (document.querySelector(MODAL_BACKDROPS)) {
+          event.preventDefault();
+          restoreFocusRef.current?.focus();
+        }
         return;
       }
       // Separators are not buttons, so arrow keys and Home/End skip them.
@@ -285,9 +411,11 @@ export function ContextMenu(): JSX.Element | null {
         event.preventDefault();
         (event.key === "Home" ? items[0] : items.at(-1))?.focus();
       } else if (event.key === "Enter" || event.key === " ") {
-        if (currentIndex >= 0) {
+        const item = items[currentIndex];
+        // Paste is left to the button: it needs the trusted click.
+        if (item && item.dataset.menuItem !== "paste") {
           event.preventDefault();
-          items[currentIndex]?.click();
+          item.click();
         }
       }
     };
@@ -311,6 +439,7 @@ export function ContextMenu(): JSX.Element | null {
       close();
     };
     document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("focusin", onFocusIn);
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", close);
@@ -325,7 +454,9 @@ export function ContextMenu(): JSX.Element | null {
       first?.focus({ preventScroll: true });
     }
     return () => {
+      layer.release();
       document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", close);

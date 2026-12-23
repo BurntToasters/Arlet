@@ -6,6 +6,10 @@
 // Plugins\x86-unicode. A valid custom NSIS_PATH, the first PATH compiler, and
 // a machine without a compiler must stay unchanged.
 //
+// Environment failures: a release secret signing does not need reaches the build's
+// dependency code; the updater key, or the Azure values while code signing is on, do
+// not reach it and the build cannot sign; Azure values reach an unsigned build.
+
 // The driver is copied into a disposable fixture; a stub npx.cmd records the
 // Tauri child environment and arguments, so no real build, signing, or .env
 // access happens.
@@ -57,10 +61,9 @@ function createFixture(t, { pathKey = "PATH" } = {}) {
     path.join(scriptsDir, "tauri-windows-build.js"),
     path.join(fixture, "scripts", "tauri-windows-build.js"),
   );
-  cpSync(
-    path.join(scriptsDir, "release-policy.cjs"),
-    path.join(fixture, "scripts", "release-policy.cjs"),
-  );
+  for (const name of ["release-policy.cjs", "safe-child-env.cjs"]) {
+    cpSync(path.join(scriptsDir, name), path.join(fixture, "scripts", name));
+  }
   writeFileSync(
     path.join(fixture, "package.json"),
     JSON.stringify({ version: "0.0.0-beta.1", type: "module" }),
@@ -79,6 +82,9 @@ writeFileSync(
     nsisPath: process.env.NSIS_PATH ?? null,
     pathValue: process.env.PATH ?? process.env.Path ?? null,
     args: process.argv.slice(2),
+    secrets: Object.keys(process.env)
+      .filter((name) => process.env[name] === "secret")
+      .sort(),
   }),
 );
 `,
@@ -193,4 +199,61 @@ windowsOnly("leaves Tauri's fallback alone when no compiler exists", (t) => {
   const fixture = createFixture(t);
   const observed = runDriver(fixture, fixture.env);
   assert.equal(observed.nsisPath, null);
+});
+
+const SIGNING_SECRETS = [
+  "TAURI_SIGNING_PRIVATE_KEY",
+  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+];
+const AZURE_SIGNING = [
+  "AZURE_ARTIFACT_SIGNING_ACCOUNT",
+  "AZURE_ARTIFACT_SIGNING_ENDPOINT",
+  "AZURE_ARTIFACT_SIGNING_PROFILE",
+  "AZURE_ARTIFACT_SIGNING_PUBLISHER",
+  "AZURE_ARTIFACT_SIGNING_PUBLISHER_DN",
+  "AZURE_CLIENT_ID",
+  "AZURE_CLIENT_SECRET",
+  "AZURE_TENANT_ID",
+];
+const OTHER_SECRETS = [
+  "GPG_PASSPHRASE",
+  "MUSICKIT_DEVELOPER_TOKEN",
+  "MUSICKIT_P8_PATH",
+  "ARLET_TOKEN_SPACES_KEY",
+  "ARLET_TOKEN_SPACES_SECRET",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+];
+const secretEnv = () =>
+  Object.fromEntries(
+    [...SIGNING_SECRETS, ...AZURE_SIGNING, ...OTHER_SECRETS].map((name) => [
+      name,
+      "secret",
+    ]),
+  );
+
+windowsOnly(
+  "an unsigned build gets the updater key and no other secret",
+  (t) => {
+    const fixture = createFixture(t);
+    const observed = runDriver(fixture, { ...fixture.env, ...secretEnv() });
+    assert.deepEqual(observed.secrets, SIGNING_SECRETS);
+  },
+);
+
+windowsOnly("a signed build also gets the Azure signing values", (t) => {
+  const fixture = createFixture(t);
+  const env = { ...fixture.env, ...secretEnv(), SKIP_WIN_CODESIGN: "0" };
+  // The stub produces no bundle, so the driver stops after the Tauri child.
+  const result = spawnSync(
+    process.execPath,
+    [fixture.driver, "--target", TARGET, "--bundles", "nsis"],
+    { env, encoding: "utf8", timeout: 30_000 },
+  );
+  assert.match(result.stderr, /Expected bundle output missing/);
+  const observed = JSON.parse(readFileSync(fixture.spyFile, "utf8"));
+  assert.deepEqual(
+    observed.secrets,
+    [...AZURE_SIGNING, ...SIGNING_SECRETS].sort(),
+  );
 });

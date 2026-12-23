@@ -10,8 +10,6 @@ licenses.json
 **/.*/
 !.github/
 !.githooks/
-!src-tauri/.cargo/
-!src-tauri/.cargo/audit.toml
 
 # Runtime data
 pids
@@ -40,8 +38,6 @@ src-tauri/target/
 src-tauri/vendor/**/target/
 src-tauri/binaries/
 src-tauri/macos/build/
-src-tauri/.cargo/*
-!src-tauri/.cargo/audit.toml
 
 # Build outputs
 e2e-artifacts/

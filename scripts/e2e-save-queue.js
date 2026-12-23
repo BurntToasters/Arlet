@@ -7,7 +7,19 @@
 // save still refreshes the playlist on the new account, or the user is not told
 // how many songs were saved before the account changed.
 
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+// The update prompt, fed by faked updater commands. Failure modes: it focuses
+// Restart, so a Space or Enter meant elsewhere installs; Tab or Escape also
+// act on a dialog underneath; long notes cannot be scrolled by keyboard; an
+// install waiting on a save looks idle or can be dismissed; a refused install
+// shows nothing. A save that ends after its dialog closed must still be told.
+
+import {
+  openQueueDrawer,
+  fixtureCall,
+  leaveNoParkedQueue,
+  sleep,
+  waitFor,
+} from "./e2e-helpers.js";
 
 const CHUNK_SIZE = 100;
 const LONG_QUEUE = 600;
@@ -51,16 +63,7 @@ async function dismissToasts(page) {
 }
 
 async function openQueue(page) {
-  const alreadyOpen = await waitFor(
-    page,
-    `document.querySelector(".queue-drawer[data-state='open']")`,
-    2500,
-  );
-  if (!alreadyOpen) {
-    await page.evaluate(
-      `document.querySelector('button[aria-label="Toggle Playing Next"]')?.click(); return true;`,
-    );
-  }
+  await openQueueDrawer(page);
   return waitFor(
     page,
     `document.querySelector(".queue-drawer[data-state='open'] .queue-toolbar")`,
@@ -632,14 +635,373 @@ async function accountChangeRejectsBatch(page, check) {
   await fixtureCall(page, "configure", [{ otherAccount: false }]);
 }
 
+/**
+ * Apple answers two add batches with 429. Failure modes: the save stops
+ * part-way; a retried batch is added twice or out of order.
+ */
+async function rateLimitedSave(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        {
+          path: "/tracks",
+          method: "POST",
+          status: 429,
+          retryAfter: 1,
+          times: 2,
+        },
+      ],
+    },
+  ]);
+  await fixtureCall(page, "seedQueue", [LONG_QUEUE]);
+  const drawer = await openQueue(page);
+  const save = await submitSave(page, "Limited Queue Save", LONG_QUEUE);
+  const toast = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes(${q(`Saved ${LONG_QUEUE} songs to`)}))`,
+    10_000,
+  );
+  const result = await snapshot(page);
+  const hits = result.failPathHits ?? [];
+  const created = result.playlistMutations.created[0];
+  check(
+    "a save answered 429 waits, sends the same batch again, and completes",
+    drawer &&
+      save.closed &&
+      toast &&
+      hits.length === 2 &&
+      JSON.stringify(created?.trackIds ?? []) ===
+        JSON.stringify(expectedIds(LONG_QUEUE)),
+    {
+      drawer,
+      closed: save.closed,
+      toast,
+      hits: hits.length,
+      saved: created?.trackIds?.length ?? 0,
+    },
+  );
+}
+
+/**
+ * A library-only song added with Play later, which MusicKit's queue reports as
+ * type "song". Failure mode: the save posts its i. ID as a catalog "songs"
+ * ref, which Apple refuses or drops.
+ */
+async function uploadedSongSave(page, check) {
+  const id = "i.library-only";
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  await fixtureCall(page, "seedQueue", [SHORT_QUEUE]);
+  await page.evaluate(`
+    const items = window.MusicKit.getInstance().queue.items;
+    items.splice = function (start, remove, ...added) {
+      for (const item of added) item.type = "song";
+      return Array.prototype.splice.call(this, start, remove, ...added);
+    };
+    window.__ARLET_E2E_QUEUE_ITEMS__ = items;
+    return true;`);
+  try {
+    await fixtureCall(page, "selectContext", [id]);
+    const playLater = `document.querySelector('.context-menu [data-menu-item="play-later"]:not(:disabled)')`;
+    const offered = await waitFor(page, playLater, 8000);
+    await page.evaluate(`${playLater}?.click(); return true;`);
+    const queued = await waitFor(
+      page,
+      `window.MusicKit.getInstance().queue.items.length === ${SHORT_QUEUE + 1}`,
+      8000,
+    );
+    const drawer = await openQueue(page);
+    const save = await submitSave(page, "Uploaded Song Save", SHORT_QUEUE + 1);
+    const result = await snapshot(page);
+    const refs =
+      postRequests(result, CREATE_PATH, save.mark)[0]?.body?.relationships
+        ?.tracks?.data ?? [];
+    const sent = refs.find((ref) => ref.id === id);
+    check(
+      "a library-only song added with Play later is saved as library-songs",
+      offered &&
+        queued &&
+        drawer &&
+        save.closed &&
+        refs.length === SHORT_QUEUE + 1 &&
+        sent?.type === "library-songs",
+      { offered, queued, drawer, closed: save.closed, refs },
+    );
+  } finally {
+    await page.evaluate(`
+      delete window.__ARLET_E2E_QUEUE_ITEMS__?.splice;
+      delete window.__ARLET_E2E_QUEUE_ITEMS__;
+      return true;`);
+  }
+}
+
+const FAKE_VERSION = "999.0.0";
+const MODAL = `document.querySelector(".update-modal")`;
+const NAME_FIELD = `document.querySelector(".playlist-dialog-form input[type='text']")`;
+const UPDATE_NOTES = [
+  "## Fixture notes",
+  ...Array.from({ length: 80 }, (_, index) => `- Fixture change ${index + 1}`),
+].join("\n");
+
+/** A real key press through DevTools; `text` makes it a typed key. */
+async function pressKey(page, key, keyCode, { code = key, text } = {}) {
+  const common = { key, code, windowsVirtualKeyCode: keyCode };
+  await page.send("Input.dispatchKeyEvent", {
+    type: text ? "keyDown" : "rawKeyDown",
+    text,
+    ...common,
+  });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...common });
+}
+
+const pressEscape = (page) => pressKey(page, "Escape", 27);
+
+/** Answers the updater's commands in the page: nothing is fetched or installed. */
+function fakeUpdater(page) {
+  return page.evaluate(`
+    const native = window.fetch;
+    const state = { native, installs: 0 };
+    window.__ARLET_E2E_UPDATER__ = state;
+    const answer = (body, status) => Promise.resolve(new Response(JSON.stringify(body), {
+      headers: { "Content-Type": "application/json", "Tauri-Response": status },
+    }));
+    window.fetch = (input, init) => {
+      let command = "";
+      try {
+        const url = new URL(String(input?.url ?? input));
+        if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+      } catch {}
+      if (command === "plugin:updater|check") {
+        return answer({ rid: 999000001, currentVersion: "0.0.0", version: ${q(FAKE_VERSION)}, body: ${q(UPDATE_NOTES)}, rawJson: {} }, "ok");
+      }
+      if (command === "plugin:updater|download") return answer(999000002, "ok");
+      if (command === "plugin:updater|install") {
+        state.installs += 1;
+        return answer("Fixture install refused", "error");
+      }
+      return native.call(window, input, init);
+    };
+    return true;`);
+}
+
+const installCount = (page) =>
+  page.evaluate("return window.__ARLET_E2E_UPDATER__?.installs ?? null;");
+
+/** Runs Check now in Settings and waits for the prompt for the fake version. */
+async function showUpdatePrompt(page) {
+  const button = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
+  if (!(await waitFor(page, button, 45_000))) return false;
+  await page.evaluate(`${button}.click(); return true;`);
+  return waitFor(
+    page,
+    `${MODAL}?.textContent.includes(${q(FAKE_VERSION)})`,
+    20_000,
+  );
+}
+
+async function promptOverDialog(page, check) {
+  await page.evaluate(`
+    window.dispatchEvent(new CustomEvent("arlet:playlist-dialog", { detail: { mode: "create", tracks: [] } }));
+    return true;`);
+  const formReady = await waitFor(
+    page,
+    `document.activeElement === ${NAME_FIELD}`,
+  );
+  await typeInto(page, ".playlist-dialog-form input[type='text']", "Kept name");
+  const shown = await showUpdatePrompt(page);
+  const focused =
+    shown && (await waitFor(page, `document.activeElement === ${MODAL}`));
+  let installs = null;
+  let openAfterKeys = false;
+  let notesFocused = false;
+  let notesScrolled = false;
+  const leaks = [];
+  let escapeClosedPromptOnly = false;
+  if (focused) {
+    await pressKey(page, " ", 32, { code: "Space", text: " " });
+    await pressKey(page, "Enter", 13, { text: "\r" });
+    await sleep(300);
+    installs = await installCount(page);
+    openAfterKeys = await page.evaluate(`return Boolean(${MODAL});`);
+    await pressKey(page, "Tab", 9);
+    notesFocused = await page.evaluate(
+      `return document.activeElement?.classList.contains("update-modal-notes") === true;`,
+    );
+    await pressKey(page, "PageDown", 34);
+    notesScrolled = await waitFor(
+      page,
+      `document.querySelector(".update-modal-notes")?.scrollTop > 0`,
+      5000,
+    );
+    for (let press = 1; press <= 5; press += 1) {
+      await pressKey(page, "Tab", 9);
+      const inside = await page.evaluate(
+        `return Boolean(${MODAL}?.contains(document.activeElement));`,
+      );
+      if (!inside) leaks.push(press);
+    }
+    await pressEscape(page);
+    escapeClosedPromptOnly = await waitFor(
+      page,
+      `!${MODAL} && ${NAME_FIELD}?.value === "Kept name" && document.activeElement === ${NAME_FIELD}`,
+      5000,
+    );
+  }
+  check(
+    "the update prompt takes no button focus, so Space and Enter never install",
+    formReady && shown && focused && installs === 0 && openAfterKeys,
+    { formReady, shown, focused, installs, openAfterKeys },
+  );
+  check(
+    "the update prompt over a playlist dialog keeps Tab and Escape to itself and its notes scroll by keyboard",
+    notesFocused &&
+      notesScrolled &&
+      leaks.length === 0 &&
+      escapeClosedPromptOnly,
+    { notesFocused, notesScrolled, leaks, escapeClosedPromptOnly },
+  );
+  if (await page.evaluate(`return Boolean(${MODAL});`)) await pressEscape(page);
+  await page.evaluate(
+    `document.querySelector('[aria-label="Close playlist dialog"]')?.click(); return true;`,
+  );
+}
+
+/** Starts a batched save with its first add held, then closes the dialog. */
+async function saveAndClose(page, name, controls = {}) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  await fixtureCall(page, "configure", [
+    { holdPlaylistAdd: true, ...controls },
+  ]);
+  await fixtureCall(page, "seedQueue", [250]);
+  const drawer = await openQueue(page);
+  await beginSave(page, name, 250);
+  const held = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().playlistAddHeld === 1`,
+    10_000,
+  );
+  await pressEscape(page);
+  const closed = await waitFor(
+    page,
+    `!document.querySelector(".playlist-dialog-backdrop")`,
+  );
+  return { drawer, held, closed };
+}
+
+async function releaseHeldAdd(page) {
+  await fixtureCall(page, "configure", [{ holdPlaylistAdd: false }]);
+  return fixtureCall(page, "releasePlaylistAdd");
+}
+
+const toastWith = (text) =>
+  `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes(${q(text)}))`;
+
+async function successAfterClose(page, check) {
+  const save = await saveAndClose(page, "Closed Save");
+  const released = await releaseHeldAdd(page);
+  const toast = await waitFor(
+    page,
+    toastWith("Saved 250 songs to “Closed Save”."),
+    10_000,
+  );
+  check(
+    "a save that finishes after its dialog was closed says so",
+    save.drawer && save.held && save.closed && released === 1 && toast,
+    { ...save, released, toast },
+  );
+}
+
+async function installDuringFailingSave(page, check) {
+  const save = await saveAndClose(page, "Held Save", {
+    failNextPlaylistAdd: { nth: 1 },
+  });
+  await page.evaluate(`location.hash = "#/settings"; return true;`);
+  const shown = await showUpdatePrompt(page);
+  let busy = false;
+  let heldOpen = false;
+  if (shown) {
+    await page.evaluate(`
+      [...document.querySelectorAll(".update-modal button")]
+        .find((node) => node.textContent.trim() === "Restart and update")?.click();
+      return true;`);
+    busy = await waitFor(
+      page,
+      `${MODAL}?.getAttribute("aria-busy") === "true" && [...${MODAL}.querySelectorAll("button")].every((node) => node.disabled) && ${MODAL}.textContent.includes("Installing")`,
+      5000,
+    );
+    await pressEscape(page);
+    await sleep(300);
+    heldOpen =
+      (await page.evaluate(`return Boolean(${MODAL});`)) &&
+      (await installCount(page)) === 0;
+  }
+  const released = await releaseHeldAdd(page);
+  const lateFailure = await waitFor(
+    page,
+    toastWith("Saved 100 of 250 songs"),
+    10_000,
+  );
+  const refused = await waitFor(
+    page,
+    `document.querySelector(".update-modal-error")?.textContent.includes("Fixture install refused") && ${MODAL}.getAttribute("aria-busy") === "false"`,
+    15_000,
+  );
+  const installs = await installCount(page);
+  check(
+    "a playlist save that fails after its dialog was closed is still reported",
+    save.drawer && save.held && save.closed && released === 1 && lateFailure,
+    { ...save, released, lateFailure },
+  );
+  check(
+    "an install waiting on a save is busy and cannot be dismissed, and a refusal is shown",
+    shown && busy && heldOpen && refused && installs === 1,
+    { shown, busy, heldOpen, refused, installs },
+  );
+}
+
+/** Ends on a fresh page, which also drops the faked updater and its update. */
+async function updatePrompt(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  try {
+    await page.evaluate(`location.hash = "#/settings"; return true;`);
+    await fakeUpdater(page);
+    await promptOverDialog(page, check);
+    await successAfterClose(page, check);
+    await installDuringFailingSave(page, check);
+  } finally {
+    await page.evaluate(`
+      if (window.__ARLET_E2E_UPDATER__) window.fetch = window.__ARLET_E2E_UPDATER__.native;
+      location.hash = "#/home";
+      return true;`);
+    await fixtureCall(page, "reset");
+    await page.send("Page.reload", { ignoreCache: true });
+    await sleep(1000);
+    const ready = await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__ && document.querySelector(".app-shell .player-bar") && document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+      30_000,
+    );
+    check("save-queue reloads signed in after the update prompt", ready);
+    if (ready) await leaveNoParkedQueue(page);
+  }
+}
+
 export async function runSaveQueue({ page, check }) {
   try {
+    await leaveNoParkedQueue(page);
     await longSave(page, check);
     await shortSave(page, check);
     await partialSave(page, check);
+    await rateLimitedSave(page, check);
+    await uploadedSongSave(page, check);
     await accountChangeDuringSave(page, check);
     await accountChangeDuringAdd(page, check);
     await accountChangeRejectsBatch(page, check);
+    await updatePrompt(page, check);
   } finally {
     await fixtureCall(page, "reset");
     await dismissToasts(page);

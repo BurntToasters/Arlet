@@ -12,10 +12,15 @@
  *  - Paste leaves the input, menu, focus, or the tester's clipboard dirty.
  */
 
+// In a dialog's field the menu must show above the dialog, focus an item that
+// can be seen and offer no page navigation; Escape and Tab must leave the
+// dialog open. Paste must also work with Enter and Space on the item, whose
+// click is only trusted when the menu lets the button handle the key.
+
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { restoreClipboard } from "./e2e-clipboard.js";
+import { borrowClipboard, restoreClipboard } from "./e2e-clipboard.js";
 import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
 
 const ASSET_DIR = path.join(
@@ -28,6 +33,19 @@ const KNOWN_TEXT = "Arlet E2E paste 7f3c";
 const INPUT = ".sidebar-search input";
 const PASTE_ITEM = `.context-menu [data-menu-item="paste"]:not(:disabled)`;
 const PASTE_ITEM_READY = `document.querySelector(${JSON.stringify(PASTE_ITEM)})`;
+const NAME_FIELD = ".playlist-dialog-form input[type='text']";
+const NAME_FIELD_NODE = `document.querySelector(${JSON.stringify(NAME_FIELD)})`;
+const MENU_GONE = `!document.querySelector(".context-menu")`;
+// None of these belong over a dialog.
+const PAGE_ITEMS = [
+  "back",
+  "forward",
+  "refresh",
+  "search",
+  "settings",
+  "new-playlist",
+  "new-folder",
+];
 
 const waitFor = (page, expression, timeoutMs = 4000) =>
   pollFor(page, expression, timeoutMs, 50);
@@ -120,10 +138,10 @@ function seedClipboard(page) {
   );
 }
 
-/** Focuses and clears the sidebar search, returning whether it owns focus. */
-function focusInput(page) {
+/** Focuses and clears a text field, returning whether it owns focus. */
+function focusInput(page, selector = INPUT) {
   return page.evaluate(`
-    const input = document.querySelector(${JSON.stringify(INPUT)});
+    const input = document.querySelector(${JSON.stringify(selector)});
     if (!input) return false;
     const setter = Object.getOwnPropertyDescriptor(
       HTMLInputElement.prototype,
@@ -136,7 +154,263 @@ function focusInput(page) {
   `);
 }
 
-export async function runClipboardPaste({ page, check, artifactDir }) {
+/** A real key press through DevTools; `typed` is what the key types. */
+async function pressKey(page, key, keyCode, { code = key, typed } = {}) {
+  const common = { key, code, windowsVirtualKeyCode: keyCode };
+  await page.send("Input.dispatchKeyEvent", {
+    type: typed ? "keyDown" : "rawKeyDown",
+    text: typed,
+    ...common,
+  });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...common });
+}
+
+async function openNameDialog(page) {
+  await page.evaluate(`
+    window.dispatchEvent(new CustomEvent("arlet:playlist-dialog", { detail: { mode: "create", tracks: [] } }));
+    return true;`);
+  return waitFor(page, `document.activeElement === ${NAME_FIELD_NODE}`);
+}
+
+async function closeNameDialog(page) {
+  await page.evaluate(`
+    document.querySelector('[aria-label="Close playlist dialog"]')?.click();
+    return true;`);
+  return waitFor(page, `!document.querySelector(".playlist-dialog-backdrop")`);
+}
+
+async function rightClickField(page, selector) {
+  const point = await centerOf(page, selector);
+  if (!point) return false;
+  await clickAt(page, point, "right");
+  return waitFor(page, `document.querySelector(".context-menu")`);
+}
+
+async function menuOverDialog(page, check) {
+  const opened = await openNameDialog(page);
+  try {
+    const shown = opened && (await rightClickField(page, NAME_FIELD));
+    const menu = await page.evaluate(`
+      const onTop = (node) => {
+        if (!node) return false;
+        const rect = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      };
+      const active = document.activeElement;
+      return {
+        items: [...document.querySelectorAll(".context-menu [data-menu-item]")].map((node) => node.dataset.menuItem),
+        focusedInMenu: Boolean(active?.closest(".context-menu")),
+        focusedOnTop: onTop(active),
+        pasteOnTop: onTop(document.querySelector(${JSON.stringify(PASTE_ITEM)})),
+      };`);
+    await pressKey(page, "Escape", 27);
+    const escaped = await waitFor(
+      page,
+      `${MENU_GONE} && document.activeElement === ${NAME_FIELD_NODE}`,
+    );
+    await rightClickField(page, NAME_FIELD);
+    await pressKey(page, "Tab", 9);
+    const tabbed = await waitFor(
+      page,
+      `${MENU_GONE} && document.activeElement === ${NAME_FIELD_NODE}`,
+    );
+    check(
+      "the menu of a dialog's field shows above the dialog without page items",
+      shown &&
+        menu.focusedInMenu &&
+        menu.focusedOnTop &&
+        menu.pasteOnTop &&
+        !menu.items.some((item) => PAGE_ITEMS.includes(item)),
+      { opened, shown, ...menu },
+    );
+    check(
+      "Escape and Tab close that menu and leave focus in the dialog",
+      escaped && tabbed,
+      { escaped, tabbed },
+    );
+  } finally {
+    await closeNameDialog(page);
+  }
+}
+
+/** Opens the field's menu, arrows to Paste and activates it with one key. */
+async function pasteByKey(page, selector, key, keyCode, options) {
+  const focused = await focusInput(page, selector);
+  const shown = await rightClickField(page, selector);
+  const onPaste = `document.activeElement?.matches(${JSON.stringify(PASTE_ITEM)})`;
+  for (let press = 0; press < 12; press += 1) {
+    if (await page.evaluate(`return Boolean(${onPaste});`)) break;
+    await pressKey(page, "ArrowDown", 40);
+  }
+  const reached = await page.evaluate(`return Boolean(${onPaste});`);
+  if (reached) await pressKey(page, key, keyCode, options);
+  const inserted = await waitFor(
+    page,
+    `document.querySelector(${JSON.stringify(selector)})?.value === ${JSON.stringify(KNOWN_TEXT)}`,
+    5000,
+  );
+  await focusInput(page, selector);
+  return { focused, shown, reached, inserted };
+}
+
+async function keyboardPaste(page, check) {
+  const enter = await pasteByKey(page, INPUT, "Enter", 13, { typed: "\r" });
+  let space;
+  try {
+    const opened = await openNameDialog(page);
+    space = {
+      opened,
+      ...(await pasteByKey(page, NAME_FIELD, " ", 32, {
+        code: "Space",
+        typed: " ",
+      })),
+    };
+  } finally {
+    await closeNameDialog(page);
+  }
+  check("Enter on the Paste item inserts the clipboard text", enter.inserted, {
+    ...enter,
+  });
+  check(
+    "Space on the Paste item inserts the clipboard text in a dialog's field",
+    space.opened && space.inserted,
+    { ...space },
+  );
+  return { enter, space };
+}
+
+const PREVIOUS_EMPTY = /contents were not available|clipboard is empty/i;
+
+/** What may be recorded about a clipboard read: never what it returned. */
+const readSummary = (read) => ({
+  ok: read.ok === true,
+  error: read.error ?? null,
+  hadText: read.ok === true && typeof read.text === "string",
+  previousEmpty: PREVIOUS_EMPTY.test(read.error ?? ""),
+});
+
+const hasTextKey = (value) =>
+  value !== null &&
+  typeof value === "object" &&
+  (Object.hasOwn(value, "text") || Object.values(value).some(hasTextKey));
+
+/** Seeds the fixture text and drives Paste; returns what the artifact records. */
+async function seedAndPaste(page, check) {
+  const seeded = await seedClipboard(page);
+  check("the clipboard write permission seeds the fixture text", seeded.ok, {
+    seeded,
+  });
+  if (!seeded.ok) return { seeded };
+
+  const seededRead = await readPasteClipboard(page);
+  const seedMatches = seededRead.ok === true && seededRead.text === KNOWN_TEXT;
+  check(
+    "the paste command returns the seeded clipboard text",
+    seedMatches,
+    readSummary(seededRead),
+  );
+  const seedVerified = readSummary(seededRead);
+  if (!seedMatches) return { seeded, seedVerified };
+
+  const focused = await step("focus input", focusInput(page));
+  const inputPoint = await step("input point", centerOf(page, INPUT));
+  if (!focused || !inputPoint) {
+    check("clipboard paste can focus the text field", false, {
+      focused,
+      inputPoint,
+    });
+    return { seeded, seedVerified };
+  }
+
+  // 1. A synthetic click closes the menu but must not read or insert anything.
+  await step("right click input", clickAt(page, inputPoint, "right"));
+  const untrustedMenu = await step(
+    "wait for paste item",
+    waitFor(page, PASTE_ITEM_READY),
+  );
+  const untrustedClicked = untrustedMenu
+    ? await step(
+        "synthetic paste click",
+        page.evaluate(`
+        const item = document.querySelector(${JSON.stringify(PASTE_ITEM)});
+        if (!item) return false;
+        item.click();
+        return true;
+      `),
+      )
+    : false;
+  await sleep(300);
+  const untrustedLength = await step(
+    "read input after synthetic click",
+    page.evaluate(
+      `return document.querySelector(${JSON.stringify(INPUT)})?.value.length ?? null;`,
+    ),
+  );
+  const untrusted = { untrustedMenu, untrustedClicked, untrustedLength };
+  check(
+    "a synthetic Paste click does not read the clipboard",
+    untrustedMenu && untrustedClicked && untrustedLength === 0,
+    untrusted,
+  );
+  await waitFor(page, `!document.querySelector(".context-menu")`, 2000);
+
+  // 2. A real click pastes the seeded text into the focused field.
+  await focusInput(page);
+  await clickAt(page, inputPoint, "right");
+  const pasteMenu = await waitFor(page, PASTE_ITEM_READY);
+  const pastePoint = await centerOf(page, PASTE_ITEM);
+  if (pasteMenu && pastePoint) await clickAt(page, pastePoint);
+  const pasted = await waitFor(
+    page,
+    `document.querySelector(${JSON.stringify(INPUT)})?.value === ${JSON.stringify(KNOWN_TEXT)}`,
+    5000,
+  );
+  // Only compared in the page: a wrong value could be the owner's clipboard.
+  const inputMatches = await page.evaluate(
+    `return document.querySelector(${JSON.stringify(INPUT)})?.value === ${JSON.stringify(KNOWN_TEXT)};`,
+  );
+  const focusAfterPaste = await page.evaluate(
+    `return document.activeElement === document.querySelector(${JSON.stringify(INPUT)});`,
+  );
+  check(
+    "a trusted Paste click inserts the clipboard text",
+    pasteMenu && pasted && inputMatches,
+    { pasteMenu, pasted, inputMatches },
+  );
+  check("Paste returns focus to the text field", focusAfterPaste, {
+    focusAfterPaste,
+  });
+
+  // 3. The same from the keyboard.
+  const keyboard = await step("keyboard paste", keyboardPaste(page, check));
+
+  // 4. Leave the next scenario a clean field and menu.
+  await page.evaluate(`
+    const input = document.querySelector(${JSON.stringify(INPUT)});
+    if (input) {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      ).set;
+      setter.call(input, "");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.blur();
+    }
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    return true;
+  `);
+  return {
+    seeded,
+    seedVerified,
+    untrusted,
+    paste: { pasteMenu, pasted, inputMatches, focusAfterPaste },
+    keyboard,
+  };
+}
+
+async function pasteChecks(page, check, artifactDir, recorded) {
   await fixtureCall(page, "reset");
   await page.evaluate(`location.hash = "#/home"; return true;`);
   const shellReady = await waitFor(
@@ -181,162 +455,73 @@ export async function runClipboardPaste({ page, check, artifactDir }) {
     { readImports },
   );
 
-  const previousRead = await readPasteClipboard(page);
-  const previous =
-    previousRead.ok && typeof previousRead.text === "string"
-      ? previousRead.text
-      : null;
+  // Needs no clipboard, so it runs even when the machine refuses reads.
+  await menuOverDialog(page, check);
+
   // An image-only or empty clipboard has no text to preserve. That is not a
   // permission failure; anything else is.
-  const previousEmpty = /contents were not available|clipboard is empty/i.test(
-    previousRead.error ?? "",
-  );
+  const previousRead = readSummary(await readPasteClipboard(page));
   check(
     "the paste command can read the clipboard or finds it empty",
-    previousRead.ok === true || previousEmpty,
-    { ...previousRead, previousEmpty },
+    previousRead.ok || previousRead.previousEmpty,
+    previousRead,
   );
-  if (previousRead.ok !== true && !previousEmpty) return;
+  if (!previousRead.ok && !previousRead.previousEmpty) return;
 
-  const seeded = await seedClipboard(page);
-  check("the clipboard write permission seeds the fixture text", seeded.ok, {
-    seeded,
-  });
-  if (!seeded.ok) return;
-
-  const seededRead = await readPasteClipboard(page);
-  check(
-    "the paste command returns the seeded clipboard text",
-    seededRead.ok === true && seededRead.text === KNOWN_TEXT,
-    seededRead,
-  );
-  if (seededRead.ok !== true || seededRead.text !== KNOWN_TEXT) {
-    restoreClipboard(previous, KNOWN_TEXT);
-    return;
-  }
-
-  const focused = await step("focus input", focusInput(page));
-  const inputPoint = await step("input point", centerOf(page, INPUT));
-  if (!focused || !inputPoint) {
-    check("clipboard paste can focus the text field", false, {
-      focused,
-      inputPoint,
+  const clipboard = await borrowClipboard(page);
+  if (!clipboard.writable) {
+    check("the paste checks are skipped to keep what the owner copied", true, {
+      skipped: clipboard.reason,
+      kind: clipboard.kind,
     });
     return;
   }
 
-  // 1. A synthetic click closes the menu but must not read or insert anything.
-  await step("right click input", clickAt(page, inputPoint, "right"));
-  const untrustedMenu = await step(
-    "wait for paste item",
-    waitFor(page, PASTE_ITEM_READY),
-  );
-  const untrustedClicked = untrustedMenu
-    ? await step(
-        "synthetic paste click",
-        page.evaluate(`
-        const item = document.querySelector(${JSON.stringify(PASTE_ITEM)});
-        if (!item) return false;
-        item.click();
-        return true;
-      `),
-      )
-    : false;
-  await sleep(300);
-  const untrustedValue = await step(
-    "read input after synthetic click",
-    page.evaluate(
-      `return document.querySelector(${JSON.stringify(INPUT)})?.value ?? null;`,
-    ),
-  );
-  check(
-    "a synthetic Paste click does not read the clipboard",
-    untrustedMenu && untrustedClicked && untrustedValue === "",
-    { untrustedMenu, untrustedClicked, untrustedValue },
-  );
-  await waitFor(page, `!document.querySelector(".context-menu")`, 2000);
-
-  // 2. A real click pastes the seeded text into the focused field.
-  await focusInput(page);
-  await clickAt(page, inputPoint, "right");
-  const pasteMenu = await waitFor(page, PASTE_ITEM_READY);
-  const pastePoint = await centerOf(page, PASTE_ITEM);
-  if (pasteMenu && pastePoint) await clickAt(page, pastePoint);
-  const pasted = await waitFor(
-    page,
-    `document.querySelector(${JSON.stringify(INPUT)})?.value === ${JSON.stringify(KNOWN_TEXT)}`,
-    5000,
-  );
-  const inputValue = await page.evaluate(
-    `return document.querySelector(${JSON.stringify(INPUT)})?.value ?? null;`,
-  );
-  const focusAfterPaste = await page.evaluate(
-    `return document.activeElement === document.querySelector(${JSON.stringify(INPUT)});`,
-  );
-  check(
-    "a trusted Paste click inserts the clipboard text",
-    pasteMenu && pasted && inputValue === KNOWN_TEXT,
-    { pasteMenu, pasted, inputValue },
-  );
-  check("Paste returns focus to the text field", focusAfterPaste, {
-    focusAfterPaste,
-  });
-
-  // 3. Leave the next scenario a clean field and menu.
-  await page.evaluate(`
-    const input = document.querySelector(${JSON.stringify(INPUT)});
-    if (input) {
-      const setter = Object.getOwnPropertyDescriptor(
-        HTMLInputElement.prototype,
-        "value",
-      ).set;
-      setter.call(input, "");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.blur();
-    }
-    document.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  let outcome;
+  let clipboardRestore;
+  try {
+    outcome = await seedAndPaste(page, check);
+  } finally {
+    // Restores only while the clipboard still holds this check's text, and
+    // keeps the restored text out of clipboard history and cloud sync.
+    clipboardRestore = restoreClipboard(clipboard.previous, KNOWN_TEXT);
+    check(
+      "the clipboard is restored or left safe after Paste",
+      ["restored", "cleared", "changed"].includes(clipboardRestore),
+      { clipboardRestore, hadPreviousText: clipboard.previous !== null },
     );
-    return true;
-  `);
+  }
 
-  // Restore only while the clipboard still holds this check's text. The helper
-  // also keeps the restore out of clipboard history and cloud sync.
-  const clipboardRestore = restoreClipboard(previous, KNOWN_TEXT);
-  check(
-    "the clipboard is restored or left safe after Paste",
-    ["restored", "cleared", "changed"].includes(clipboardRestore),
-    {
-      clipboardRestore,
-      hadPreviousText: previous !== null,
-    },
-  );
-
+  const artifact = {
+    knownText: KNOWN_TEXT,
+    pluginRead,
+    readImports,
+    previousRead,
+    ...outcome,
+    clipboardRestore,
+  };
+  recorded.push(artifact);
   fs.writeFileSync(
     path.join(artifactDir, "clipboard-paste.json"),
-    `${JSON.stringify(
-      {
-        knownText: KNOWN_TEXT,
-        pluginRead,
-        readImports,
-        previousRead: {
-          ok: previousRead.ok,
-          hadText: previous !== null,
-          empty: previousEmpty,
-        },
-        seeded,
-        seedVerified: seededRead,
-        untrusted: { untrustedMenu, untrustedClicked, untrustedValue },
-        paste: {
-          pasteMenu,
-          pasted,
-          inputValue,
-          focusAfterPaste,
-          clipboardRestore,
-        },
-      },
-      null,
-      2,
-    )}\n`,
+    `${JSON.stringify(artifact, null, 2)}\n`,
   );
+}
+
+export async function runClipboardPaste({ page, check, artifactDir }) {
+  // Failure modes: a clipboard read, which carries what the owner copied, goes
+  // to a check or the artifact as it is, on any path through the scenario.
+  const recorded = [];
+  const record = (name, passed, detail) => {
+    recorded.push(detail);
+    check(name, passed, detail);
+  };
+  try {
+    await pasteChecks(page, record, artifactDir, recorded);
+  } finally {
+    check(
+      "clipboard-paste records no clipboard text",
+      !recorded.some(hasTextKey),
+      { details: recorded.length },
+    );
+  }
 }

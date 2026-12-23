@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 const TRAY_ID: &str = "arlet-tray";
 const ID_PLAY_PAUSE: &str = "tray-play-pause";
@@ -82,6 +82,17 @@ pub fn is_installed() -> bool {
     INSTALLED.load(Ordering::SeqCst)
 }
 
+/// Handles another launch handed over by the single-instance plugin.
+pub fn on_second_launch(app: &AppHandle) {
+    // This process is about to exit and the new one already has, so a window
+    // shown now would leave nothing running. Start again after the save.
+    if QUIT_REQUESTED.load(Ordering::SeqCst) {
+        RELAUNCH.store(true, Ordering::SeqCst);
+    } else {
+        show_main_window(app);
+    }
+}
+
 /// Restores a hidden or minimized main window and brings it forward.
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(auth_popup::MAIN_WINDOW_LABEL) {
@@ -118,20 +129,13 @@ pub const BEFORE_QUIT_EVENT: &str = "arlet-before-quit";
 const QUIT_SAVE_TIMEOUT: Duration = Duration::from_millis(1500);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_READY: AtomicBool = AtomicBool::new(false);
+/// Set when Arlet is opened again while it quits.
+static RELAUNCH: AtomicBool = AtomicBool::new(false);
 
 /// Quits after the page has saved. The page's own unload save is fire and
 /// forget and is lost when the process exits first, so a quit while playing
 /// used to drop up to 30 seconds of position.
 pub fn request_quit(app: &AppHandle) {
-    request_exit(app, false);
-}
-
-/// Restarts the process after the page has saved, as a quit does.
-pub fn request_restart(app: &AppHandle) {
-    request_exit(app, true);
-}
-
-fn request_exit(app: &AppHandle, restart: bool) {
     if QUIT_REQUESTED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -141,21 +145,127 @@ fn request_exit(app: &AppHandle, restart: bool) {
         // Quitting looks immediate while the page saves in the background.
         let _ = window.hide();
     }
-    let asked = app
-        .emit_to(auth_popup::MAIN_WINDOW_LABEL, BEFORE_QUIT_EVENT, ())
-        .is_ok();
+    let asked = ask_page_to_save(app);
     let handle = app.clone();
     std::thread::spawn(move || {
         let deadline = Instant::now() + QUIT_SAVE_TIMEOUT;
         while asked && !QUIT_READY.load(Ordering::SeqCst) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
-        if restart {
-            handle.request_restart();
-        } else {
-            handle.exit(0);
-        }
+        // Decided on the main thread, where second launches are handled, so
+        // none can slip in between the check and the exit.
+        let finishing = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if RELAUNCH.load(Ordering::SeqCst) {
+                finishing.request_restart();
+            } else {
+                finishing.exit(0);
+            }
+        });
     });
+}
+
+/// Emits the save request; false when no page can receive it.
+fn ask_page_to_save(app: &AppHandle) -> bool {
+    QUIT_READY.store(false, Ordering::SeqCst);
+    app.emit_to(auth_popup::MAIN_WINDOW_LABEL, BEFORE_QUIT_EVENT, ())
+        .is_ok()
+}
+
+/// Identifies the shutdown subclass on the main window.
+#[cfg(windows)]
+const SESSION_SUBCLASS_ID: usize = 0x4152_4c53;
+#[cfg(windows)]
+static SESSION_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+/// Has the page save when Windows shuts down or signs out. The event loop ends
+/// the process on WM_ENDSESSION without the quit path, so the question Windows
+/// asks first is the only chance.
+pub fn watch_session_end(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::SetWindowSubclass;
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        let _ = SESSION_APP.set(window.app_handle().clone());
+        // SAFETY: setup runs on the UI thread that owns `hwnd`, and the proc
+        // matches the subclass signature.
+        let attached =
+            unsafe { SetWindowSubclass(hwnd, Some(session_end_proc), SESSION_SUBCLASS_ID, 0) };
+        if !attached.as_bool() {
+            return Err("Unable to subclass the main window".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+    Ok(())
+}
+
+/// Window proc for the shutdown subclass. Windows calls it on the UI thread.
+#[cfg(windows)]
+unsafe extern "system" fn session_end_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _subclass_id: usize,
+    _ref_data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_QUERYENDSESSION};
+    if message == WM_QUERYENDSESSION {
+        if let Some(app) = SESSION_APP.get() {
+            save_before_session_end(app);
+        }
+    } else if message == WM_NCDESTROY {
+        // SAFETY: removes this proc from the window that is being destroyed.
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(session_end_proc), SESSION_SUBCLASS_ID);
+        }
+    }
+    // SAFETY: forwards to the rest of the chain, which agrees to the shutdown.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// Saves the window geometry and waits briefly for the page. It always
+/// returns, so a dead page never holds up the shutdown.
+#[cfg(windows)]
+fn save_before_session_end(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(auth_popup::MAIN_WINDOW_LABEL) {
+        window_state::persist(&window.as_ref().window());
+    }
+    // A quit already under way has asked the page; only wait for its answer.
+    if !QUIT_REQUESTED.load(Ordering::SeqCst) && !ask_page_to_save(app) {
+        return;
+    }
+    pump_messages_until(QUIT_SAVE_TIMEOUT, || QUIT_READY.load(Ordering::SeqCst));
+}
+
+/// Runs the UI thread's messages until `done` or the timeout. The page's save
+/// reaches Arlet as messages to this thread, so a plain wait would block it.
+#[cfg(windows)]
+fn pump_messages_until(timeout: Duration, done: impl Fn() -> bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, PostQuitMessage, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
+    };
+    let deadline = Instant::now() + timeout;
+    let mut message = MSG::default();
+    while !done() && Instant::now() < deadline {
+        // SAFETY: `message` is a valid out pointer for this thread's queue.
+        if !unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        if message.message == WM_QUIT {
+            // SAFETY: puts the quit request back for the outer loop.
+            unsafe { PostQuitMessage(message.wParam.0 as i32) };
+            return;
+        }
+        // SAFETY: `message` was just filled by PeekMessageW on this thread.
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
 }
 
 /// The page saved and Arlet may exit now.
@@ -168,12 +278,6 @@ pub fn quit_ready() {
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
     request_quit(&app);
-}
-
-/// Restarts Arlet once the page has saved its queue.
-#[tauri::command]
-pub fn restart_app(app: AppHandle) {
-    request_restart(&app);
 }
 
 fn quit(app: &AppHandle) {
@@ -266,7 +370,9 @@ fn set_tooltip(app: &AppHandle, text: String) {
     let _ = app.run_on_main_thread(move || {
         if let Some(tray) = handle.tray_by_id(TRAY_ID) {
             if let Err(error) = tray.set_tooltip(Some(text)) {
-                eprintln!("Unable to update the tray tooltip: {error}");
+                crate::logging::write_native_log(&format!(
+                    "Unable to update the tray tooltip: {error}"
+                ));
             }
         }
     });
@@ -327,7 +433,9 @@ pub fn apply(app: &AppHandle, enabled: bool) {
     let _ = app.run_on_main_thread(move || {
         if enabled {
             if let Err(error) = install(&handle) {
-                eprintln!("Unable to create the tray icon: {error}");
+                crate::logging::write_native_log(&format!(
+                    "Unable to create the tray icon: {error}"
+                ));
             }
         } else if INSTALLED.load(Ordering::SeqCst) {
             remove(&handle);

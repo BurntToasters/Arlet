@@ -9,6 +9,10 @@
   --accent-fill-strong: #b23827;
   --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
   --accent-ink: #fff9f7;
+  /* The accent is too pale for text and focus rings: these two clear 4.5:1
+     and 3:1. --accent stays for fills, borders and artwork. */
+  --accent-text: #b23827;
+  --focus-ring: var(--accent-text);
   --surface-base: #f4f4f3;
   --surface-glass: rgba(248, 248, 247, 0.76);
   --surface-raised: rgba(255, 255, 255, 0.78);
@@ -16,19 +20,22 @@
   /* Airy frosted glass: translucent enough to show the blur behind it. */
   --surface-popover: color-mix(in srgb, var(--surface-solid) 78%, transparent);
   --backdrop-popover: blur(36px) saturate(1.25);
-  --surface-modal: color-mix(in srgb, var(--surface-solid) 82%, transparent);
+  /* Nearly opaque: the dark scrim behind it dulls a clearer panel too far
+     for dialog text. */
+  --surface-modal: color-mix(in srgb, var(--surface-solid) 98%, transparent);
   --surface-scrim: rgba(10, 11, 13, 0.44);
   --backdrop-scrim: blur(14px) saturate(1.1);
   --surface-subtle: rgba(21, 22, 24, 0.045);
   --surface-hover: rgba(21, 22, 24, 0.07);
   --surface-active: color-mix(in srgb, var(--accent) 12%, transparent);
   --text: #17181b;
-  --text-muted: #67686e;
-  --text-faint: #6e6f76;
+  --text-muted: #5e5f65;
+  --text-faint: #64656c;
   --border: rgba(21, 22, 24, 0.1);
   --border-strong: rgba(21, 22, 24, 0.17);
-  --danger: #c83d38;
-  --success: #2c8c63;
+  --danger: #b3302b;
+  --success: #1f7350;
+  --warning: #855410;
   --shadow-popover:
     0 18px 50px rgba(22, 24, 28, 0.18), 0 2px 8px rgba(22, 24, 28, 0.08);
   --shadow-card:
@@ -66,11 +73,13 @@
   --surface-active: color-mix(in srgb, var(--accent) 20%, transparent);
   --text: #f3f3f1;
   --text-muted: #a8a8aa;
-  --text-faint: #8b8c91;
+  --text-faint: #9a9ba0;
   --border: rgba(255, 255, 255, 0.11);
   --border-strong: rgba(255, 255, 255, 0.18);
   --danger: #ff8175;
   --success: #6fd09e;
+  --warning: #e0a44e;
+  --accent-text: #ff8a78;
   --shadow-popover:
     0 18px 50px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.24);
   --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.14), 0 8px 24px rgba(0, 0, 0, 0.2);
@@ -97,11 +106,13 @@
     --surface-active: color-mix(in srgb, var(--accent) 20%, transparent);
     --text: #f3f3f1;
     --text-muted: #a8a8aa;
-    --text-faint: #8b8c91;
+    --text-faint: #9a9ba0;
     --border: rgba(255, 255, 255, 0.11);
     --border-strong: rgba(255, 255, 255, 0.18);
     --danger: #ff8175;
     --success: #6fd09e;
+    --warning: #e0a44e;
+    --accent-text: #ff8a78;
     --shadow-popover:
       0 18px 50px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.24);
     --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.14), 0 8px 24px rgba(0, 0, 0, 0.2);

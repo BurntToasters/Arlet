@@ -33,15 +33,6 @@ function assertExpectedRelease(
   );
 }
 
-function assertReleaseTagName(release, expectedTag, context = "Draft release") {
-  if (release?.tag_name === expectedTag) return release;
-  throw new Error(
-    `${context} ${release?.id ?? "with unknown id"} has tag_name ` +
-      `${JSON.stringify(release?.tag_name ?? null)}, expected ${JSON.stringify(expectedTag)}. ` +
-      "Retag the existing draft before continuing; do not create another draft.",
-  );
-}
-
 function assertNoMisnamedVersionDrafts(
   releases,
   expectedTag,
@@ -129,7 +120,6 @@ module.exports = {
   assertExistingTagTargetsCommit,
   assertExpectedRelease,
   assertNoMisnamedVersionDrafts,
-  assertReleaseTagName,
   isExpectedRelease,
   selectDraftRelease,
 };

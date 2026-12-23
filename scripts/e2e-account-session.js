@@ -12,7 +12,12 @@
 // the last popup leaves data fenced so the next startup deletes the library
 // cache, pins and queue; an early rejection unblocks before the other ends.
 
-import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  fixtureCall,
+  leaveNoParkedQueue,
+  sleep,
+  waitFor as pollFor,
+} from "./e2e-helpers.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -319,6 +324,8 @@ const reloadWithOfflineAccountData = (page) =>
 
 /** Queues and plays the two fixture songs, and reports 0:42 elapsed. */
 async function startPlayback(page) {
+  // The fixture's configuration and logs are read across this call.
+  await leaveNoParkedQueue(page, { reset: false });
   await page.evaluate(`
     const music = window.MusicKit.getInstance();
     await music.setQueue({ songs: ${q(SONGS)} });
@@ -671,12 +678,6 @@ async function prepare(page, check) {
       !JSON.stringify(trace.configure).includes("fixture-music-user-token"),
     { ready, connected, configure: trace.configure },
   );
-  const dialog = await page.evaluate(
-    `return Boolean(document.querySelector("#musickit-dialog"));`,
-  );
-  check("account session: no MusicKit error dialog exists", !dialog, {
-    dialog,
-  });
   const pinned = await pinFixturePlaylist(page);
   check("account session: a playlist is pinned for the checks", pinned, {
     pinned,
@@ -772,7 +773,7 @@ async function expiry(page, check, artifactDir) {
   await waitFor(page, `Boolean(document.querySelector(".connection-popover"))`);
   await page.evaluate(`
     [...document.querySelectorAll(".connection-popover [role=menuitem]")]
-      .find((node) => node.textContent.trim() === "Refresh current view")?.click();
+      .find((node) => node.textContent.trim() === "Refresh this page")?.click();
     return true;`);
   const shown = await noticeShown(page);
   const stopped = await waitForTransition(page, at, "stop");
@@ -1373,8 +1374,160 @@ async function overlappingSignIns(page, check) {
   );
 }
 
+/**
+ * The app stops while a sign-in window is still open (quit, reload, crash).
+ * Failure modes: the next start deletes the library cache, pins and queue
+ * although no account changed; they are kept but pins, read as empty while
+ * fenced, stay hidden; a window that did finish (MusicKit holds a token at the
+ * next start) keeps the previous account's data.
+ */
+async function signInLeftOpen(page, check) {
+  const openWindow = async () => {
+    await openHash(page, "#/settings");
+    await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
+    const started = await startHeldSignInAgain(page);
+    const held = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().authorizeHeld === 1`,
+      8000,
+    );
+    return started.clicked && held;
+  };
+  const cacheMeta = () =>
+    page.evaluate(
+      `return await window.__TAURI_INTERNALS__.invoke("library_cache_get_meta", { scope: "current-account" });`,
+    );
+  const fenceEmpty = `(() => {
+    try {
+      return JSON.parse(localStorage.getItem(${q(ACCOUNT_DATA_FENCE_KEY)}))?.blocked?.length === 0;
+    } catch {
+      return false;
+    }
+  })()`;
+
+  const seed = await seedAccountData(page);
+  const metaBefore = await cacheMeta();
+  const open = await openWindow();
+  const cancelled = await cancelHeldSignInAgain(page);
+  // MusicKit holds no token while its window is open, so none at the next start.
+  const restarted = await reloadWithFixtureOptions(page, {
+    startUnauthorized: true,
+  });
+  const settled = await waitFor(page, fenceEmpty, 15_000);
+  const pinShown = await waitFor(
+    page,
+    `[...document.querySelectorAll(${q(PINS)})].some((node) => node.textContent.startsWith("Fixture Playlist"))`,
+    10_000,
+  );
+  const pins = await storedPinIds(page);
+  const session = await savedPlaybackSession(page);
+  const metaAfter = await cacheMeta();
+  const fence = await accountDataFence(page);
+  check(
+    "a restart with a sign-in window open and no account change keeps the library cache, pins and queue",
+    seed.library &&
+      seed.pinned &&
+      seed.playing &&
+      Boolean(metaBefore) &&
+      open &&
+      cancelled.clicked &&
+      restarted &&
+      settled &&
+      pinShown &&
+      pins?.includes(FIXTURE_PIN_ID) === true &&
+      session?.items?.length > 0 &&
+      Boolean(metaAfter),
+    {
+      seed,
+      metaBefore: Boolean(metaBefore),
+      open,
+      cancelled,
+      restarted,
+      settled,
+      pinShown,
+      pins,
+      queued: session?.items?.length ?? null,
+      metaAfter: Boolean(metaAfter),
+      fence,
+    },
+  );
+
+  const healthy = await reloadWithFixtureOptions(page, {});
+  const reseeded = await seedAccountData(page);
+  const openAgain = await openWindow();
+  // A token at the next start means a window finished: the account may differ.
+  const changed = await reloadWithFixtureOptions(page, {});
+  const cleared = await waitFor(
+    page,
+    `${fenceEmpty} && document.querySelector(${q(STATUS)})?.textContent.includes("Connected")`,
+    20_000,
+  );
+  const oldPins = await storedPinIds(page);
+  const oldSession = await savedPlaybackSession(page);
+  check(
+    "a restart after a sign-in window finished clears the previous pins and queue",
+    healthy &&
+      reseeded.pinned &&
+      reseeded.playing &&
+      openAgain &&
+      changed &&
+      cleared &&
+      oldPins?.length === 0 &&
+      oldSession === null,
+    {
+      healthy,
+      reseeded,
+      openAgain,
+      changed,
+      cleared,
+      pins: oldPins,
+      queued: oldSession?.items?.length ?? null,
+    },
+  );
+}
+
+/**
+ * Sign out while the Apple window is still open, then Sign in. Failure mode:
+ * the button does nothing, with no window and no message.
+ */
+async function signInWithOldWindowOpen(page, check) {
+  await openHash(page, "#/settings");
+  await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
+  const started = await startHeldSignInAgain(page);
+  const held = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 1`,
+    8000,
+  );
+  const signedOut = await clickSignOut(page);
+  const ready = await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
+  const clicked = await page.evaluate(`
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => node.textContent.trim() === "Sign in" && !node.disabled);
+    button?.click();
+    return Boolean(button);`);
+  const told = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent === "Close the Apple Music sign-in window first.")`,
+    5000,
+  );
+  check(
+    "Sign in while an old Apple window is open after Sign out says to close it",
+    started.clicked && held && signedOut && ready && clicked && told,
+    { started, held, signedOut, ready, clicked, told },
+  );
+  await fixtureCall(page, "configure", [
+    { hangAuthorize: false, rejectAuthorize: true },
+  ]);
+  await fixtureCall(page, "releaseAuthorize");
+  await waitFor(page, `${FIXTURE}.snapshot().authorizeHeld === 0`, 8000);
+  await restoreSignedIn(page, check);
+}
+
 /** MusicKit revokes the token: banner, a closed window, then Sign out. */
 async function revocation(page, check, artifactDir, dataDir) {
+  // Earlier account changes cleared the recent searches this check keeps.
+  await saveRecentSearch(page);
   await openHash(page, "#/home");
   const initialSeed = await seedAccountData(page);
   check(
@@ -1415,6 +1568,15 @@ async function revocation(page, check, artifactDir, dataDir) {
       String(await recentsOf(page)).includes("discovery") &&
       trace.authorized === false,
     { rejected, settled, afterClose, authorized: trace.authorized },
+  );
+  // Only after a failed sign-in: that is when MusicKit would put up its own.
+  const dialog = await page.evaluate(
+    `return Boolean(document.querySelector("#musickit-dialog"));`,
+  );
+  check(
+    "account session: no MusicKit error dialog exists",
+    rejected && !dialog,
+    { rejected, dialog },
   );
   await fixtureCall(page, "configure", [{ rejectAuthorize: false }]);
 
@@ -1735,6 +1897,12 @@ export async function runAccountSession({ page, check, artifactDir, dataDir }) {
     );
     await group(check, "overlapping failed sign-ins", () =>
       overlappingSignIns(page, check),
+    );
+    await group(check, "sign-in left open across a restart", () =>
+      signInLeftOpen(page, check),
+    );
+    await group(check, "sign in with an old window open", () =>
+      signInWithOldWindowOpen(page, check),
     );
     await group(check, "revocation", () =>
       revocation(page, check, artifactDir, dataDir),

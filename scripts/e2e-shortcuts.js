@@ -11,8 +11,14 @@
  * Keys go through CDP Input events so real keydown listeners and focus rules run.
  */
 
-import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  fixtureCall,
+  sleep,
+  waitFor as pollFor,
+  leaveNoParkedQueue,
+} from "./e2e-helpers.js";
 
+const ALT = 1;
 const CTRL = 2;
 const SHIFT = 8;
 
@@ -23,6 +29,15 @@ const KEY = {
   tab: { key: "Tab", code: "Tab", keyCode: 9 },
   space: { key: " ", code: "Space", keyCode: 32, text: " " },
   k: { key: "k", code: "KeyK", keyCode: 75 },
+  r: { key: "r", code: "KeyR", keyCode: 82 },
+  p: { key: "p", code: "KeyP", keyCode: 80 },
+  f: { key: "f", code: "KeyF", keyCode: 70 },
+  m: { key: "m", code: "KeyM", keyCode: 77, text: "m" },
+  f5: { key: "F5", code: "F5", keyCode: 116 },
+  f11: { key: "F11", code: "F11", keyCode: 122 },
+  left: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  up: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  down: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
 };
 
 // Key and label pairs, the same set SHORTCUT_HELP holds (shortcuts.ts).
@@ -38,13 +53,13 @@ const EXPECTED_SHORTCUTS = [
   ["Esc", "Close Now Playing"],
   ["F11", "Toggle full screen"],
   ["Ctrl+K", "Search Apple Music"],
-  ["Ctrl+R", "Refresh current data"],
+  ["Ctrl+R", "Refresh this page"],
   ["Alt+←", "Back"],
   ["Alt+→", "Forward"],
   ["Ctrl+/", "Show keyboard shortcuts"],
   ["Ctrl+Shift+M", "Mini player"],
   ["Ctrl+Click / Shift+Click", "Select songs"],
-  ["Ctrl+A", "Select all songs in list"],
+  ["Ctrl+A", "Select all loaded songs in list"],
   ["Esc", "Clear selection"],
 ];
 const GROUP_HEADINGS = ["Playback", "Navigation", "Window"];
@@ -58,6 +73,11 @@ const OVERLAY_GROUPS = `[...document.querySelectorAll(".shortcut-overlay-group h
 const SETTINGS_ROWS = `[...document.querySelectorAll(".shortcut-list .shortcut-row")].map((row) => [row.querySelector("dt kbd")?.textContent.trim() ?? null, row.querySelector("dd")?.textContent.trim() ?? null])`;
 const SEARCH_VALUE = `document.querySelector(".search-form input")?.value ?? null`;
 const PLAYBACK_TYPES = ["play", "pause"];
+const NOW_PLAYING = `document.querySelector(".now-playing")`;
+const SEARCH_FOCUSED = `document.activeElement === document.querySelector(".search-form input")`;
+const SINGLE_KEYS = `document.querySelector('input[aria-describedby="single-key-help"]')`;
+const IS_FULLSCREEN = `await window.__TAURI_INTERNALS__.invoke("plugin:window|is_fullscreen", { label: "main" })`;
+const SONGS_PATH = "/v1/me/library/songs";
 
 const waitFor = (page, expression, timeoutMs = 3000) =>
   pollFor(page, expression, timeoutMs, 50);
@@ -119,8 +139,355 @@ const snapshot = (page) =>
 const playbackSince = (transitions, mark) =>
   transitions.slice(mark).filter((item) => PLAYBACK_TYPES.includes(item.type));
 
+/*
+ * App keys. Failure modes: F5, Ctrl+R, Ctrl+P or Ctrl+F reach the browser
+ * (also behind a dialog or in the mini player), F5 does not refresh, Alt+Left
+ * goes back behind a dialog, or a toast is lost around the mini player.
+ */
+
+/** Records whether the app had prevented each key; registered after it. */
+const watchKeys = (page) =>
+  page.evaluate(`
+    window.__ARLET_E2E_NO_RELOAD__ = true;
+    window.__ARLET_E2E_KEYS__ = [];
+    window.__ARLET_E2E_KEY_SPY__ = (event) => {
+      window.__ARLET_E2E_KEYS__.push(event.defaultPrevented);
+    };
+    window.addEventListener("keydown", window.__ARLET_E2E_KEY_SPY__);
+    return true;`);
+
+const readKeys = (page) =>
+  page.evaluate(`
+    return {
+      prevented: window.__ARLET_E2E_KEYS__ ?? [],
+      survived: window.__ARLET_E2E_NO_RELOAD__ === true,
+    };`);
+
+const stopWatchingKeys = (page) =>
+  page.evaluate(`
+    window.removeEventListener("keydown", window.__ARLET_E2E_KEY_SPY__);
+    delete window.__ARLET_E2E_KEY_SPY__;
+    delete window.__ARLET_E2E_KEYS__;
+    delete window.__ARLET_E2E_NO_RELOAD__;
+    return true;`);
+
+const songRequestAfter = (mark) =>
+  `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${mark}).some((item) => String(item.path).startsWith("${SONGS_PATH}"))`;
+
+const requestsSettled = `window.__ARLET_E2E_MUSIC__.snapshot().requests.every((item) => item.completedAt || item.error)`;
+
+async function checkBrowserKeys(page, check) {
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+  await waitFor(page, `document.querySelector(".library-track-row")`, 12_000);
+  await waitFor(page, requestsSettled, 12_000);
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  await watchKeys(page);
+  try {
+    let mark = (await fixtureCall(page, "snapshot")).requests.length;
+    await press(page, KEY.f5);
+    const f5Refreshed = await waitFor(page, songRequestAfter(mark), 8000);
+    await waitFor(page, requestsSettled, 12_000);
+    await press(page, KEY.r, CTRL);
+    await press(page, KEY.r, CTRL | SHIFT);
+    await press(page, KEY.p, CTRL);
+    await press(page, KEY.f, CTRL);
+    const open = await readKeys(page);
+    check(
+      "F5 refreshes the page, and F5, Ctrl+R, Ctrl+P and Ctrl+F stay out of the browser",
+      f5Refreshed &&
+        open.survived &&
+        open.prevented.length === 5 &&
+        open.prevented.every(Boolean),
+      { f5Refreshed, ...open },
+    );
+
+    await waitFor(page, requestsSettled, 12_000);
+    await press(page, KEY.slash, CTRL);
+    const dialogOpen = await waitFor(page, OVERLAY_OPEN);
+    await page.evaluate(`window.__ARLET_E2E_KEYS__.length = 0; return true;`);
+    mark = (await fixtureCall(page, "snapshot")).requests.length;
+    await press(page, KEY.f5);
+    await press(page, KEY.r, CTRL);
+    await press(page, KEY.p, CTRL);
+    await press(page, KEY.f, CTRL);
+    await press(page, KEY.left, ALT);
+    await sleep(500);
+    const behind = await readKeys(page);
+    const still = await page.evaluate(
+      `return { hash: location.hash, refreshed: ${songRequestAfter(mark)}, open: ${OVERLAY_OPEN} };`,
+    );
+    check(
+      "behind a dialog the browser keys and Alt+Left do nothing",
+      dialogOpen &&
+        behind.survived &&
+        behind.prevented.length === 5 &&
+        behind.prevented.every(Boolean) &&
+        still.hash === "#/library/songs" &&
+        !still.refreshed &&
+        still.open,
+      { dialogOpen, ...behind, ...still },
+    );
+    await press(page, KEY.escape);
+    await waitFor(page, `!${OVERLAY_OPEN}`);
+
+    // The mini player: a visible toast must be the same node on both sides.
+    await page.evaluate(`
+      document.activeElement?.blur();
+      window.dispatchEvent(new CustomEvent("arlet:action-notice", { detail: "E2E toast" }));
+      return true;`);
+    const toast = `[...document.querySelectorAll(".action-toast")].find((node) => node.textContent.includes("E2E toast"))`;
+    const toastShown = await waitFor(page, toast);
+    await page.evaluate(`${toast}.__arletE2e = true; return true;`);
+    await press(page, KEY.m, CTRL | SHIFT);
+    const mini = await waitFor(page, `document.querySelector(".mini-player")`);
+    const keptInMini = await page.evaluate(
+      `return ${toast}?.__arletE2e === true;`,
+    );
+    await page.evaluate(`window.__ARLET_E2E_KEYS__.length = 0; return true;`);
+    await press(page, KEY.f5);
+    await press(page, KEY.f, CTRL);
+    const inMini = await readKeys(page);
+    await press(page, KEY.m, CTRL | SHIFT);
+    const back = await waitFor(
+      page,
+      `document.querySelector(".app-shell .player-bar")`,
+    );
+    const keptAfter = await page.evaluate(
+      `return ${toast}?.__arletE2e === true;`,
+    );
+    check(
+      "the mini player keeps F5 and Ctrl+F from the browser",
+      mini &&
+        inMini.survived &&
+        inMini.prevented.length === 2 &&
+        inMini.prevented.every(Boolean),
+      { mini, ...inMini },
+    );
+    check(
+      "a visible toast survives entering and leaving the mini player",
+      toastShown && mini && keptInMini && back && keptAfter,
+      { toastShown, keptInMini, back, keptAfter },
+    );
+  } finally {
+    if (
+      await page.evaluate(
+        `return Boolean(document.querySelector(".mini-player"));`,
+      )
+    ) {
+      await press(page, KEY.m, CTRL | SHIFT);
+    }
+    await stopWatchingKeys(page);
+  }
+}
+
+// Failure mode: Ctrl+K on Search clears the results or leaves text unselected.
+async function checkSearchKeepsResults(page, check) {
+  const hash = "#/search?q=fixture%20top";
+  const rows = `document.querySelectorAll(".search-results-list .search-row").length`;
+  await page.evaluate(`location.hash = "${hash}"; return true;`);
+  const listed = await waitFor(page, `${rows} >= 3`, 12_000);
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  await press(page, KEY.k, CTRL);
+  const focused = await waitFor(page, SEARCH_FOCUSED);
+  const after = await page.evaluate(`
+    const input = document.querySelector(".search-form input");
+    return {
+      hash: location.hash,
+      rows: ${rows},
+      value: input.value,
+      selected: input.selectionStart === 0 && input.selectionEnd === input.value.length,
+    };`);
+  check(
+    "Ctrl+K on Search selects the query and keeps the results",
+    listed &&
+      focused &&
+      after.hash === hash &&
+      after.rows >= 3 &&
+      after.value === "fixture top" &&
+      after.selected,
+    { listed, focused, ...after },
+  );
+  await page.evaluate(
+    `document.querySelector(".clear-search")?.click(); document.activeElement?.blur(); return true;`,
+  );
+}
+
+async function openNowPlaying(page) {
+  await page.evaluate(
+    `document.querySelector("button.player-artwork-button")?.click(); return true;`,
+  );
+  return waitFor(page, NOW_PLAYING);
+}
+
+// Failure modes: a new page or the popover stays hidden under Now Playing, the
+// window stays full screen, or one Escape closes two layers.
+async function checkNowPlayingLayers(page, check) {
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await waitFor(page, `document.querySelector("button.player-artwork-button")`);
+  try {
+    const opened = await openNowPlaying(page);
+    await press(page, KEY.k, CTRL);
+    const closedBySearch = await waitFor(page, `!${NOW_PLAYING}`);
+    const searchFocused = await waitFor(page, SEARCH_FOCUSED);
+    check(
+      "Ctrl+K leaves Now Playing and focuses the search field",
+      opened && closedBySearch && searchFocused,
+      { opened, closedBySearch, searchFocused },
+    );
+
+    const reopened = await openNowPlaying(page);
+    await press(page, KEY.f11);
+    const fullscreen = await waitFor(page, IS_FULLSCREEN);
+    await press(page, KEY.left, ALT);
+    const wentBack = await waitFor(page, `location.hash === "#/home"`);
+    const closedByRoute = await waitFor(page, `!${NOW_PLAYING}`);
+    const windowed = await waitFor(page, `!(${IS_FULLSCREEN})`);
+    check(
+      "a page change closes Now Playing and leaves full screen",
+      reopened && fullscreen && wentBack && closedByRoute && windowed,
+      { reopened, fullscreen, wentBack, closedByRoute, windowed },
+    );
+
+    const again = await openNowPlaying(page);
+    await page.evaluate(
+      `document.querySelector(".titlebar-status")?.click(); return true;`,
+    );
+    const popover = `document.querySelector(".connection-popover")`;
+    const popoverShown = await waitFor(page, popover);
+    const onTop = await page.evaluate(`
+      const node = ${popover};
+      const rect = node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));`);
+    await press(page, KEY.escape);
+    const popoverClosed = await waitFor(page, `!${popover}`);
+    // Longer than the exit fade, so a closing overlay would be gone by now.
+    await sleep(400);
+    const keptAfterPopover = await page.evaluate(
+      `return Boolean(${NOW_PLAYING});`,
+    );
+    check(
+      "the connection popover shows above Now Playing and Escape closes only it",
+      again && popoverShown && onTop && popoverClosed && keptAfterPopover,
+      { again, popoverShown, onTop, popoverClosed, keptAfterPopover },
+    );
+
+    await page.evaluate(`
+      const node = ${NOW_PLAYING};
+      const rect = node.getBoundingClientRect();
+      node.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: rect.left + 20, clientY: rect.top + 80 }));
+      return true;`);
+    const menu = `document.querySelector(".context-menu")`;
+    const menuShown = await waitFor(page, menu);
+    await press(page, KEY.escape);
+    const menuClosed = await waitFor(page, `!${menu}`);
+    await sleep(400);
+    const keptAfterMenu = await page.evaluate(
+      `return Boolean(${NOW_PLAYING});`,
+    );
+    await press(page, KEY.escape);
+    const closedLast = await waitFor(page, `!${NOW_PLAYING}`);
+    check(
+      "Escape closes a menu over Now Playing first and Now Playing next",
+      menuShown && menuClosed && keptAfterMenu && closedLast,
+      { menuShown, menuClosed, keptAfterMenu, closedLast },
+    );
+  } finally {
+    if (await page.evaluate(`return ${IS_FULLSCREEN};`)) {
+      await press(page, KEY.f11);
+    }
+    if (await page.evaluate(`return Boolean(${NOW_PLAYING});`)) {
+      await press(page, KEY.escape);
+    }
+    await page.evaluate(`document.activeElement?.blur(); return true;`);
+  }
+}
+
+// Failure modes: M or ? still act when turned off, or other keys stop working.
+async function checkSingleKeysOff(page, check) {
+  const volumeSince = async (mark) =>
+    (await snapshot(page)).slice(mark).filter((item) => item.type === "volume")
+      .length;
+  const setSingleKeys = async (on) => {
+    await page.evaluate(`location.hash = "#/settings"; return true;`);
+    if (!(await waitFor(page, SINGLE_KEYS, 8000))) return false;
+    await page.evaluate(
+      `if (${SINGLE_KEYS}.checked !== ${on}) ${SINGLE_KEYS}.click(); return true;`,
+    );
+    const set = await waitFor(page, `${SINGLE_KEYS}.checked === ${on}`);
+    await page.evaluate(`document.activeElement?.blur(); return true;`);
+    return set;
+  };
+  try {
+    const off = await setSingleKeys(false);
+    let mark = (await snapshot(page)).length;
+    await press(page, KEY.m);
+    await press(page, KEY.question, SHIFT);
+    await sleep(300);
+    const muted = await volumeSince(mark);
+    const questionOpened = await page.evaluate(`return ${OVERLAY_OPEN};`);
+    await press(page, KEY.slash, CTRL);
+    const slashOpened = await waitFor(page, OVERLAY_OPEN);
+    const told = await page.evaluate(
+      `return ${OVERLAY}?.textContent.includes("M and ? are turned off") === true;`,
+    );
+    await press(page, KEY.escape);
+    await waitFor(page, `!${OVERLAY_OPEN}`);
+    await page.evaluate(`document.activeElement?.blur(); return true;`);
+    mark = (await snapshot(page)).length;
+    await press(page, KEY.down, CTRL);
+    await press(page, KEY.up, CTRL);
+    const arrows = await volumeSince(mark);
+    mark = (await snapshot(page)).length;
+    await press(page, KEY.space);
+    const spaceWorks = await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark}).some((item) => ${JSON.stringify(PLAYBACK_TYPES)}.includes(item.type))`,
+      4000,
+    );
+    await sleep(500);
+    await press(page, KEY.space);
+    check(
+      "with single-key shortcuts off, M and ? do nothing and the others still work",
+      off &&
+        muted === 0 &&
+        !questionOpened &&
+        slashOpened &&
+        told &&
+        arrows >= 2 &&
+        spaceWorks,
+      {
+        off,
+        muted,
+        questionOpened,
+        slashOpened,
+        told,
+        arrows,
+        spaceWorks,
+      },
+    );
+  } finally {
+    const on = await setSingleKeys(true);
+    const mark = (await snapshot(page)).length;
+    // Twice: mute, then back to the level before.
+    await press(page, KEY.m);
+    await press(page, KEY.m);
+    const changes = await volumeSince(mark);
+    check(
+      "turning single-key shortcuts back on restores M",
+      on && changes >= 2,
+      {
+        on,
+        changes,
+      },
+    );
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    await waitFor(page, `document.querySelector(".play-button")`);
+  }
+}
+
 export async function runShortcuts({ page, check }) {
-  await fixtureCall(page, "reset");
+  await leaveNoParkedQueue(page);
   await page.evaluate(`location.hash = "#/home"; return true;`);
   const shellReady = await waitFor(
     page,
@@ -311,6 +678,11 @@ export async function runShortcuts({ page, check }) {
   check("Space toggles playback after the overlay closes", toggled, {
     toggled,
   });
+
+  await checkBrowserKeys(page, check);
+  await checkSearchKeepsResults(page, check);
+  await checkNowPlayingLayers(page, check);
+  await checkSingleKeysOff(page, check);
 
   // 10. Leave with the overlay closed and focus on the page body.
   const cleanState = await page.evaluate(`

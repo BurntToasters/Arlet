@@ -5,6 +5,7 @@ import { resolveCleanTracks } from "../musickit/catalog.ts";
 import { LIBRARY_PAGE_LIMIT } from "../musickit/library.ts";
 import type { LibraryLoader } from "./library-loader.ts";
 import { FIRST_BATCH_LENGTH, nearestTrackIndex } from "./queue-window.ts";
+import { stationShuffle } from "./queue-setup.ts";
 
 /** Consecutive all-unverified lookup-failure pages before Clean paging stops. */
 const MAX_CLEAN_FAILURE_PAGES = 3;
@@ -247,7 +248,8 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
       // so every page is needed first.
       const shuffleOn =
         options.shuffle === true ||
-        readPlaybackModes(instance).shuffleMode === "songs";
+        (stationShuffle.get(instance) ??
+          readPlaybackModes(instance).shuffleMode === "songs");
       const tracks: Track[] = shown ? [...shown] : [];
       let pages = 0;
       // Under Clean, pages keep loading past the chosen window until a

@@ -88,7 +88,13 @@ interface PendingSeek {
 }
 
 let seekGeneration = 0;
+let lastSeekSeconds = 0;
 let pendingSeek: PendingSeek | undefined;
+
+/** The last seek the app made; `generation` moves with each one. */
+export function latestSeek(): { generation: number; seconds: number } {
+  return { generation: seekGeneration, seconds: lastSeekSeconds };
+}
 
 /**
  * Starts a seek. Until a tick lands near `seconds` (or the hold runs out),
@@ -97,6 +103,7 @@ let pendingSeek: PendingSeek | undefined;
  */
 export function beginSeek(seconds: number, now = Date.now()): number {
   seekGeneration += 1;
+  lastSeekSeconds = seconds;
   pendingSeek = {
     generation: seekGeneration,
     seconds,
@@ -188,6 +195,56 @@ function rereadAfterFailedSelection(instance: MusicKit.MusicKitInstance): void {
   if (!stopped) return;
   setPlaybackStatus("stopped");
   if (!instance.nowPlayingItem) setCurrentTrack(undefined);
+}
+
+/**
+ * Longest wait for an earlier queue call. One that never settles is then
+ * passed over, so it cannot block every later Play.
+ */
+export const SET_QUEUE_WAIT_MS = 10_000;
+
+/** Resolves once `work` settles, or after `ms`. */
+export function settledWithin(
+  work: Promise<unknown>,
+  ms: number,
+): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    const done = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    void work.then(done, done);
+  });
+}
+
+const queueTurns = new WeakMap<MusicKit.MusicKitInstance, Promise<void>>();
+
+/**
+ * Every setQueue goes through here, one at a time. MusicKit loads a queue's
+ * songs and then replaces the queue without checking for a newer call, so an
+ * older call could land last. `assertWanted` runs just before the call and
+ * throws for one that was superseded while it waited.
+ */
+export function setProviderQueue(
+  instance: MusicKit.MusicKitInstance,
+  options: MusicKit.QueueOptions,
+  assertWanted: () => void,
+): Promise<void> {
+  const previous = queueTurns.get(instance);
+  const send = async (): Promise<void> => {
+    assertWanted();
+    await instance.setQueue(options);
+  };
+  const turn = previous
+    ? settledWithin(previous, SET_QUEUE_WAIT_MS).then(send)
+    : send();
+  const done = (): void => {
+    if (queueTurns.get(instance) === tail) queueTurns.delete(instance);
+  };
+  const tail: Promise<void> = turn.then(done, done);
+  queueTurns.set(instance, tail);
+  return turn;
 }
 
 /**

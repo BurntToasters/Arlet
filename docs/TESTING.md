@@ -85,6 +85,11 @@ match the script's timestamp format are deleted, never symlinks or junctions,
 files, the current run, or other folders such as `audit-*`. The number pruned
 is logged, and a pruning failure is logged as a warning without failing the run.
 
+Startup update checks stay off for the whole run, so it never contacts the
+live feed. The runner passes its WebView2 switches in `ARLET_E2E_BROWSER_ARGS`,
+which only E2E builds read, because an elevated process such as CI ignores
+WebView2's own variable.
+
 Failure modes it covers:
 
 1. A release build serves the runtime env instead of the hosted token, or
@@ -105,9 +110,19 @@ Failure modes it covers:
     connection returning (an `online` event) does not reload to retry.
 12. A renderer crash leaves a blank window, or leaves no line in `arlet.log`.
     A renderer or browser process exit that Arlet must recover from is
-    written even with Debug Mode off. Failures WebView2 recovers from by
+    written even with Debug mode off. Failures WebView2 recovers from by
     itself (utility, GPU, and frame processes) are written only with Debug
-    Mode on.
+    mode on.
+13. Windows has turned the startup entry off but Settings shows it on, an
+    unrelated save turns it back on, or the switch cannot turn it on again.
+14. A second launch while Arlet quits hands over to the closing process, so
+    nothing is left running.
+15. The fourth renderer crash in a minute leaves a dead page, a crash restart
+    after a sign-in launch shows the window that was in the tray, or a reset
+    after such a launch restarts hidden.
+16. A Windows shutdown question loses the latest queue position, or a page that
+    does not answer holds the shutdown up.
+17. Closing the window in full screen saves the full-screen size.
 
 The saved-settings reset/restart and legacy-cache migration run entirely
 inside the isolated root. Cleanup validates its absolute path and ownership
@@ -145,7 +160,8 @@ For a focused diagnostic run, use
 `npm run test:e2e:app -- --skip-build --scenarios flows,discovery,account-session`
 after a matching E2E-feature build is available. `--scenarios` accepts only
 registered names and rejects unknown or repeated names before the harness
-builds or launches Arlet. The registered names and order live in
+builds or launches Arlet. Selected scenarios run in registry order, whatever
+order was typed. The registered names and order live in
 `scripts/e2e-scenario-names.js`; the runner fails at startup if its registry
 drifts from that list. The report records `selectedScenarios`,
 `completedScenarios` (added only after a scenario function returns without
@@ -160,9 +176,31 @@ startup diagnostics, tray/quit checks, process verification, and cleanup.
 After each native scenario the runner records one check, `<name> leaves the
 app ready for the next scenario`. It fails when the app is signed out (except
 `session-restore`, which signs out on purpose), shows the mini player instead
-of the shell, or still has a fixture hold, delay, or rejection set. The runner
-then restores those fixture controls to defaults but does not repair app state,
-so the failing check names the scenario that leaked.
+of the shell, keeps an overlay that Escape cannot close, is not on Explicit
+content Auto with Debug mode on, shuffle off and repeat off, or still holds a
+fixture call or changed control. The runner then restores the fixture controls
+to their defaults but does not repair app state, so the failing check names the
+scenario that leaked. Those defaults are `FIXTURE_CONTROL_DEFAULTS` in
+`scripts/e2e-music-fixture.js`, and `snapshot().controls` has the same keys, so
+a new control goes into both.
+
+A request that no fixture route answers gets an empty list and is recorded.
+`the fixture serves every request the run makes` fails on any such request, so
+a wrong URL cannot pass as an empty result.
+
+Helpers that scripts share:
+
+- `openQueueDrawer` (`scripts/e2e-helpers.js`) opens Playing Next without
+  clicking during a closing drawer's slide.
+- `leaveNoParkedQueue` (same file) plays one song first. A queue restored
+  after a reload ignores MusicKit events until the app plays something.
+- `borrowClipboard`, `readCopiedText` and `restoreClipboard`
+  (`scripts/e2e-clipboard.js`), see "Clipboard".
+
+Fixture controls added for 0.5.1: `failPaths` (refuse a path with a status,
+`Retry-After` and a count), `rejectPlayLater`, `holdPlayLater`,
+`emptyTracks404`, `unratedIds` and `genreStationPageSize`. The fixture header
+describes each.
 
 Scenarios must restore network blocks with `blockFixtureUrls` from
 `scripts/e2e-helpers.js`, never `Network.setBlockedURLs` with `urls: []`, because
@@ -170,7 +208,7 @@ the fixture depends on Apple's CDN block and lifting it lets the real MusicKit l
 on the next reload. The runner re-applies the fixture block before every scenario.
 
 It also writes `screenshot-offline.png`. CI runs this gate on Windows x64 and
-uploads the report as the `e2e-report` artifact.
+uploads the run folder as the `e2e-report-<commit sha>` artifact.
 
 `npm run test:e2e:app:real` (`--real-token`) serves the real `.env` token through
 the hosted-token fixture (see "Hosted MusicKit token"). The main flow then
@@ -202,8 +240,8 @@ The main flow runs these checks in the main app:
   (`{ code: "TOKEN_EXPIRED", message }`), and the page reloads in the same
   app. The notice, the offline banner, and the cached library all show.
 
-The app downloads once per process (again only when its token is within 14
-days of expiry), so the next checks each start a fresh app
+The app downloads once per process (again when its token is within 14 days of
+expiry, or when the page asks after a 401), so the next checks each start a fresh app
 and stop it before the next one starts. They run after the main app has
 stopped:
 
@@ -236,12 +274,19 @@ printed. The older, newer, and bad-signature files keep synthetic tokens. The
 main flow also checks `Apple accepts the hosted token from the release origin`.
 The Rust tests in `src-tauri/src/hosted_token.rs` cover the download, signature,
 policy, and cache failure modes, with fixtures in
-`src-tauri/tests/fixtures/hosted-token/`.
+`src-tauri/tests/fixtures/hosted-token/`. No E2E answers a 401 with a changed
+hosted token, neither against the fixture nor on a live account.
 
 The weekly canary's `hosted-token` job runs `npm run token:check`, which fails
-below 45 days left or when Apple rejects the live file. `release:preflight` also
-verifies the signature. Neither runs in the native suite; see
-`docs/RELEASE.md`.
+below 45 days left or when Apple rejects the live file, and its `signed-files`
+job verifies the signatures of the live token and minimum-version policy.
+`release:preflight` also verifies the token's signature. None of these run in
+the native suite; see `docs/RELEASE.md`.
+
+The canary's `live-musickit` job runs the whole native suite weekly against the
+MusicKit script Apple serves. The `Weekly checks` workflow
+(`.github/workflows/weekly-checks.yml`) runs `npm run release:check-feed`
+against the published updater feed, and the npm and cargo audits.
 
 ## Song navigation and playlist playback
 
@@ -273,6 +318,8 @@ Failure scenarios to cover before changing production code:
   playback reloads the playlist and plays by position.
 - Clicking a song in Library › Songs queues only that song, so the rest of
   the list does not follow it.
+- A lookup made on every song change toasts while offline, or its failure
+  blanks the player's text.
 
 The report records the fixture seed and per-scenario results. Additional
 artifacts retain navigation/playback screenshots and provider queue transitions
@@ -303,6 +350,16 @@ Failure scenarios to cover before changing production code:
   moves the queue position, so the old position names another song.
 - The Play button gives no feedback while a long playlist's pages load.
 - A keyboard shortcut calls a stale controller after the controller changes.
+- A queue row click during a refill writes the older queue back, which cuts
+  the rest of the playlist.
+- A refill that fails once throws its songs away, one that keeps failing is
+  retried without end, or one that never settles blocks every later refill.
+- With Shuffle turned on while pages load, later pages join the end in order,
+  so their songs cannot come up early.
+- A Play that MusicKit rejects shows the new list, or drops the old list's
+  waiting songs.
+- MusicKit drops the last song of the first batch without saying so, and no
+  refill is ever added.
 
 ## Unavailable songs
 
@@ -317,7 +374,7 @@ are not playable. Failure scenarios:
   ID), as the first queue setup would.
 - Rebuilding the queue from a chosen row (runtimes without
   `changeToMediaAtIndex`) fails on one unresolved song instead of dropping it.
-- Background top-ups and Play Next/Later queue by ID, so MusicKit looks up
+- Background top-ups and Play next/later queue by ID, so MusicKit looks up
   every added song (one Apple request per 16). Details are tried first; a
   rejected details call falls back to IDs once.
 
@@ -357,6 +414,10 @@ are not playable. Failure scenarios:
   removes the last good list. `loader-robustness` and `library-view` cover
   these.
 - Background queue refills show "skipped" toasts the user did not ask for.
+- A playback error cannot be read in a narrow window, in Now Playing or in the
+  mini player, or its Subscription needed button leaves the user in the mini
+  player with no notice.
+- A failed station Play labels the old song, or the parked queue, as a station.
 - A capped queue ends after its first window instead of loading the rest of
   the playlist as it plays; a refill fires twice, refills after a new play or
   `Clear`, or interrupts the current song.
@@ -412,13 +473,27 @@ planning, then abort their writes if a newer setup starts.
   the account row under the player bar instead of ending in an ellipsis.
 - A pinned playlist that is not in the loaded playlist list shows as a
   generic "Playlist" until it is opened. Its name is now saved with the pin.
-- A playlist with a large cover image pushes its title, Play all, and
+- A playlist with a large cover image pushes its title, Play, and
   Shuffle out of the header to the far right (the art's wrapper took the
   image's natural width).
 - An album, playlist or curator hero backdrop pushes the copy or actions out
   of the header, or adds horizontal overflow.
 - An artist page matches `img.detail-hero-backdrop` instead of its own
   `artist-hero-banner` / `artist-hero-backdrop` selectors.
+- The collapsed sidebar's search icon does nothing, or at 500 px the title bar
+  loses a control or its connection popover leaves the window.
+- A press on the title bar without movement starts a native drag, or a
+  double-click drags as well as maximizing.
+- The Snap Layout overlay keeps its old position after the display scale
+  changes.
+- A read-only pin accepts a dragged song, a focused pin's ring is clipped, or a
+  long pin list pushes the library links out of view.
+- In either theme, text or a focus ring misses its contrast ratio, text is
+  under 12 px or cut off, or a control is smaller than 24 px with no clear
+  space around it (WCAG 2.2 AA).
+
+The `layout` scenario answers the drag, maximize and overlay commands inside
+the page, so no real window moves. Its scale change is emulated.
 
 ## Pinned playlist artwork
 
@@ -441,6 +516,7 @@ uploaded playlist covers from signed links (`X-Amz-Date` + `X-Amz-Expires`,
   pin is looked up again on every start.
 - A lookup that fails or finds no playlist drops the saved link, so a
   network error loses the cover.
+- A right-click on a pin's icon opens the page menu, with no Unpin.
 
 ## Keyboard and transport
 
@@ -450,6 +526,13 @@ uploaded playlist covers from signed links (`X-Amz-Date` + `X-Amz-Expires`,
 - Alt+arrow history navigation stops working.
 - Mute writes volume 0 to `settings.json`, or unmute restores the wrong level.
 - Shuffle play starts the same song every time or leaves shuffle off.
+- F5, Ctrl+R, Ctrl+P or Ctrl+F reach the browser, also behind a dialog or in
+  the mini player, or F5 does not refresh.
+- Ctrl+K on Search clears the results, or does not leave Now Playing.
+- One Escape closes two layers, or a page change leaves Now Playing or full
+  screen open.
+- With single-key shortcuts off, M or ? still act.
+- A toast is lost on the way into or out of the mini player.
 
 ## Seeking
 
@@ -472,6 +555,7 @@ fixture emits playback ticks, and holds `seekToTime` with
   the slider instead of following playback again.
 - A press whose release never reaches the window (focus lost mid-drag)
   leaves the slider stuck at the pointer instead of following playback.
+- A time of an hour or more reads as minutes, such as "62:05".
 
 ## Queue editing
 
@@ -518,6 +602,19 @@ fixture emits playback ticks, and holds `seekToTime` with
   before the first rebuild settles. It checks both provider orders and that no
   queue-reloaded error toast appears. The watchdog is code-reviewed: a 20 s
   hang is too long to drive in the deterministic suite.
+- Move moves a song into or out of the Autoplay section, or a native `Clear`
+  drops the Autoplay songs or reports a working edit as failed.
+- `Clear` on a handed-off or restored queue reports success and removes
+  nothing, so Play brings the songs back.
+- Play later on a playlist that is still loading lands ahead of later pages.
+- Remove drops focus to the page, and a row that cannot play is not marked.
+- A save answered 429 stops part-way or adds a batch twice, or a library-only
+  song added with Play later is saved as a catalog song.
+- A save that ends after its dialog was closed says nothing.
+- The update prompt takes button focus, so Space or Enter installs; it lets Tab
+  or Escape reach a dialog underneath; or an install waiting on a save looks
+  idle or can be dismissed. `save-queue` drives the prompt with faked updater
+  commands, so nothing is downloaded or installed.
 
 ## Ratings and library
 
@@ -527,19 +624,41 @@ fixture emits playback ticks, and holds `seekToTime` with
   Apple answers 400 for its rating and 404 for its album and artists.
 - When Apple names none of a song's artists, the player shows "Artist 1,
   Artist 2" instead of the song's artist text.
-- Add to Library gives no confirmation and the item does not appear in
+- Add to library gives no confirmation and the item does not appear in
   Library until a manual refresh.
 - An optimistic Favorite stays set after the request fails.
 - Fast repeated clicks race and leave the wrong final rating.
 - A late rating response is shown for a newer track.
-- Add to Library duplicates an item or calls the wrong endpoint.
+- Add to library duplicates an item or calls the wrong endpoint.
 - Mutating requests (PUT/POST/DELETE) are retried.
+- A song with no catalog ID offers Start station, an unavailable song offers
+  play or add actions, or the playlist picker drops matches past Apple's first
+  five.
+- Bulk Favorite sends every request at once, reports each song, or sends songs
+  that are already favorites.
+
+### Library views and loading
+
+`library-view` and `loader-robustness` guard these:
+
+- One failing folder hides the tree or replaces the saved one.
+- The text filter needs ø, ł or a curly apostrophe typed exactly, or a list
+  with a failed page reads as "No matches".
+- Filter text or a closed folder is lost after Back, or Load more drops focus.
+- A list is cut to its first page, is paged again when unchanged, or is never
+  refreshed, and paging stops at 50,000.
+- One rate limit or server error ends a load or a Play that one more try would
+  finish, or a refused change is sent twice.
+- An empty playlist reads as an error, an error reads as empty, or a page is
+  titled with Apple's raw ID while it loads.
+- A virtual row does not say its place, a focused row unmounts, or two copies
+  of a song select as one.
 
 ## Now Playing
 
 - The overlay steals focus, traps it forever, or Esc does not close it.
 - Transport keys stop working while the overlay is open.
-- Up Next shows history or the current song, or choosing a row drops the
+- Playing Next shows history or the current song, or choosing a row drops the
   songs before it.
 - Seeking from the overlay does not reach MusicKit.
 - The cover's bloom layers are missing, or a backdrop uses a CSS `url()`
@@ -549,6 +668,13 @@ fixture emits playback ticks, and holds `seekToTime` with
 - The ambient bloom keeps drifting while playback is paused.
 - The bloom animation still runs under `prefers-reduced-motion: reduce`, or
   the bloom images stay visible under `forced-colors: active`.
+- A slider shows no keyboard focus ring, or choosing a sleep timer drops focus
+  to the page.
+- A control is cut off or scrolls sideways between 500 and 1000 px.
+- A toast leaves while the pointer or focus is on it, covers a notice, or is
+  announced with the wrong urgency.
+- Live radio text is announced by two places, or a parked station can be
+  scrubbed.
 
 ## Mini player
 
@@ -562,6 +688,8 @@ fixture emits playback ticks, and holds `seekToTime` with
   the mini size, or is larger than that monitor's work area.
 - A Win32 test helper moves a window that does not belong to the E2E
   process.
+- A toast covers a control or is lost on the switch, focus is lost either way,
+  progress is read as raw seconds, or a click starts a window drag.
 
 Checks in `scripts/e2e-mini-player.js`:
 
@@ -570,6 +698,7 @@ Checks in `scripts/e2e-mini-player.js`:
 | the mini player radiates its artwork over the native window effect          | opaque background; bloom missing; scrollbars |
 | the mini player bloom adds no scrollbars at the 300x120 minimum             | bloom overflow at the minimum window size    |
 | leaving the mini player after its monitor is gone opens on a monitor in use | off-screen restore; wrong monitor or size    |
+| a renderer crash after the monitor is gone opens on a monitor in use        | off-screen restore after renderer recovery   |
 
 ## Desktop controls
 
@@ -580,7 +709,7 @@ Checks in `scripts/e2e-mini-player.js`:
 - The sleep timer fires after sign-out or after it was cancelled.
 - The sleep timer menu opens away from its button (an inline style without
   units, which Preact 11 no longer completes).
-- `End of track` lets the next song play audibly, or never fires at queue end.
+- `End of song` lets the next song play audibly, or never fires at queue end.
 - Autoplay is offered when the runtime does not support it, or the setting is
   saved even though the runtime rejected it.
 - Windows media keys and the flyout cannot go Previous on the first song of
@@ -593,6 +722,14 @@ Checks in `scripts/e2e-mini-player.js`:
   last playing state is never cleared.
   (These two are native-only and code-reviewed: the overlay and the tray
   need a real desktop, see Release-only evidence.)
+- Use system setting does not follow Windows again after Dark or Light.
+- A refused settings save leaves the new value in effect or says nothing.
+- A setting that cannot be used (offline, MusicKit not ready, or Autoplay under
+  Clean) gives no reason, or overwrites the saved choice.
+- The update channel in use names a channel before any check.
+- A buffering song reads as paused in the Windows media session, a seek in a
+  paused song claims to play, or a paused song or live stream shows the wrong
+  timeline. `transport` reads the session back through Windows.
 
 ## Tray
 
@@ -645,6 +782,8 @@ closing the window quits.
   that fails forever, instead of the restart notice.
 - Turning Resume off while a restored queue is on screen leaves a queue that
   Play cannot start, or keeps the saved file.
+- A Shuffle, Autoplay or Explicit content change before the first Play
+  replaces the restored queue with MusicKit's empty one.
 
 ## Stream handoff and sign-in expiry
 
@@ -683,6 +822,10 @@ closing the window quits.
   for clearing, so the next start deletes the library cache, pins, and saved
   queue. Or the first failure unmarks the data while the second window is
   still open.
+- Arlet stops while a sign-in window is open, and the next start deletes data
+  although no account changed, or keeps the previous account's data after a
+  window that did finish.
+- After Sign out with the Apple window still open, Sign in does nothing.
 
 `scripts/e2e-account-session.js` drives these against the MusicKit fixture
 (`stop` and `unauthorize` transitions, `configure({ rejectMeStatus: 403 })`
@@ -735,7 +878,7 @@ theme.
 The `deep-regressions` native scenario runs after `audit-regressions` and
 before `account-session`. It reloads the fixture between cases and covers:
 
-- A held manual Play Next for an album rejects with `NOT_FOUND` after a newer
+- A held manual Play next for an album rejects with `NOT_FOUND` after a newer
   Play has started. The stale retry must not add songs to the new queue.
 - With MusicKit's indexed-selection methods removed, a held Playing Next row
   selection rejects after a newer Play. Its fallback must not replace that
@@ -750,6 +893,10 @@ before `account-session`. It reloads the fixture between cases and covers:
   The UI must show the save error, persisted pins must stay unchanged, and a
   later pin write must persist and survive reload after the fault directory is
   removed.
+- A slow or stuck `setQueue` replaces or blocks a newer Play, or a queue
+  command used while a Play is setting up acts on the queue being replaced.
+- A queue rebuild undoes a seek made during it, or scrubbing from the end of a
+  song sets off the sleep timer.
 
 Run only this scenario with
 `npm run test:e2e:app -- --skip-build --scenarios deep-regressions` after a
@@ -780,6 +927,9 @@ between cases and covers:
   Missing both files and an invalid backup must load defaults. The cases
   preserve and restore the original primary and backup bytes in the marked
   run's owned data directory.
+- After a parked resume, Shuffle off or Previous loses the playlist's order,
+  Shuffle turned on while parked is ignored, or the parked queue still says
+  songs are waiting to be added.
 
 Run only this scenario with
 `npm run test:e2e:app -- --skip-build --scenarios handoff-settings-regressions`
@@ -793,8 +943,10 @@ scenario continues to cover a successful rebuild retaining its mode.
 
 ## Radio and artist pages
 
-- Start Station on a library song with no catalog ID, or an artist with none,
-  throws instead of reporting that no station is available.
+- Start station is offered for a library song with no catalog ID, or an artist
+  with no station throws instead of reporting that none is available.
+- Shuffle on an album during a station is refused, or Shuffle shows the wrong
+  state after the station.
 - A station lookup that finishes after the user started something else
   replaces the newer playback.
 - Play next or Play later on an album or playlist queues only the first page,
@@ -848,23 +1000,44 @@ scenario continues to cover a successful rebuild retaining its mode.
 - An uncaught error or unhandled promise rejection never reaches `arlet.log`,
   so a support report cannot show it.
 
-The update-ready dialog is not driven here: it needs a signed installer from
-a live feed, so it is checked by hand on each release (see below).
+- An expired sign-in keeps a green dot, the banner does not warn that signing
+  in again clears data, a failed Sign in again says nothing, or focus drops to
+  the page after a connection menu action.
 
-## Debug Mode
+The update prompt is driven by `save-queue` (see "Queue editing").
 
-`scripts/e2e-app.js` starts with Debug Mode off (the default), checks it,
+## Clipboard
+
+`clipboard-paste` covers the Paste item: a synthetic click reads nothing, a
+real click, Enter or Space inserts the text, and over a dialog's field the menu
+shows above the dialog. It fails if the generic clipboard read permission
+returns, or if a check or artifact records clipboard text.
+
+A check that writes the clipboard borrows it first. It writes only when the
+clipboard is empty or holds text that can be read back, and restores it
+afterwards. Otherwise it records a `... skipped to keep ...` check, which
+passes.
+
+With the PC locked or the screen idle, Windows refuses clipboard reads. Then
+`the paste command can read the clipboard or finds it empty` fails, and the
+copy checks record themselves as skipped. Look at the owners in
+`foreground.json` before debugging, and run a release proof on an unlocked
+desktop.
+
+## Debug mode
+
+`scripts/e2e-app.js` starts with Debug mode off (the default), checks it,
 then turns it on through Settings for the rest of the run.
 
-- With Debug Mode off, startup or app activity still writes `arlet.log`.
+- With Debug mode off, startup or app activity still writes `arlet.log`.
   The run starts from a settings file with no `debugMode` key.
-- Turning Debug Mode on in Settings is not saved, or logging only starts
+- Turning Debug mode on in Settings is not saved, or logging only starts
   after a restart.
 - Turning it off keeps writing until restart.
 
 A native crash or a failed window start is written to `arlet.log` even with
-Debug Mode off, because nothing else records it. Routine native events, such
-as a pause on suspend or lid close, are written only with Debug Mode on. The
+Debug mode off, because nothing else records it. Routine native events, such
+as a pause on suspend or lid close, are written only with Debug mode on. The
 crash path is not driven here.
 
 ## Rendering performance
@@ -872,7 +1045,7 @@ crash path is not driven here.
 `scripts/e2e-performance.js` runs inside the native suite against the MusicKit
 fixture. It measures CDP `Performance` metric deltas (ScriptDuration,
 LayoutCount, RecalcStyleCount, Nodes, JSHeapUsedSize) for steady playback, a
-volume drag, a large library, Up Next, and artwork sizes. Every number is
+volume drag, a large library, Playing Next, and artwork sizes. Every number is
 written to the check `detail` and lands in `report.json`.
 
 The metrics are relative. A report records numbers from one machine and one
@@ -918,7 +1091,7 @@ in the detail.
 
 Artwork is an exact check, not a ceiling. The fixture serves an mzstatic-shaped
 template (`configure({ artworkTemplate })`, with `{id}` per resource) so the
-app's size rewrite runs. For a 42 px Up Next queue thumbnail and the Now Playing
+app's size rewrite runs. For a 42 px Playing Next thumbnail and the Now Playing
 hero, the check reads `devicePixelRatio` and each rendered CSS width, then
 computes the expected size with the rule in `artworkBucketFor`: the smallest of
 96, 300 or 640 px that covers CSS width times DPR, else 640. Every logged
@@ -936,7 +1109,8 @@ Failure modes this pass must not have:
   on each event.
 - Library album and artist grids with thousands of items mount every card,
   so scrolling costs grow with the library instead of the viewport.
-- Now Playing's Up Next mounts hundreds of rows, not the visible ones.
+- Now Playing's Playing Next mounts hundreds of rows, not the visible ones.
+- A focused card in a virtual grid unmounts, or cards do not say their place.
 - A 42 px thumbnail downloads a 300 px (or larger) image, and hero art is
   upscaled from a smaller source.
 - A library page refresh waits on disk writes before it shows anything.
@@ -944,7 +1118,7 @@ Failure modes this pass must not have:
   configure before they appear.
 - The cache's write-ahead log files survive a library clear and resurrect
   old data on the next start.
-- With Debug Mode off, logging still crosses IPC for every line.
+- With Debug mode off, logging still crosses IPC for every line.
 
 ## Artwork sizing
 
@@ -985,10 +1159,9 @@ Failure modes this pass must not have:
 - A library artist's page hero has no picture, although its catalog artist has
   artwork.
 - An album with no artwork shows no initials, or the wrong initials.
-- Run on its own, or after a scenario that leaves the app signed in, Home and
-  the library still hold data loaded before the artwork fixture was turned
-  on, so the views show none of its cards. (In the full suite `discovery`
-  leaves the app signed out first, which hid this.)
+- Home and the library still hold data loaded before the artwork fixture was
+  turned on, so the views show none of its cards. The scenario signs out first,
+  and ends signed in.
 
 Each check's `detail` in `report.json` holds the measurements: the rects of the
 artwork, content box and overlay, the row widths, and the kind of art each card
@@ -1027,19 +1200,17 @@ The latter records 20 frozen screenshots covering saturated blue and orange,
 dark, pale and missing artwork in dark and light themes at desktop and narrow
 widths. Compare files with the same name in the before and after run folders.
 
-A check that fails names the gap in its `detail`. The album header menu has no
-copy-link item (the hero carries no catalog URL), which is the one known gap at
-this writing. A check failing means the source is behind the target below, not
-that the test is wrong.
+A check that fails names the gap in its `detail`. A check failing means the
+source is behind the target below, not that the test is wrong.
 
 Toasts: a success toast carries `action-toast-success`. An error toast has no
 class of its own, so the checks match it as an `.action-toast` that is not a
 success.
 
-Clipboard: the copied text is not read back. Reading it through
-`navigator.clipboard` makes WebView2 show a Block/Allow prompt on the test
-machine, which stalls the run. Copy-link is checked by its success toast, and
-the exact URL is checked on the card shell.
+Clipboard: copy-link borrows the clipboard (see "Clipboard"). The text is read
+back through the app's paste command, not `navigator.clipboard`, which makes
+WebView2 show a prompt that stalls the run. Copy-link is checked by its success
+toast, and the exact URL is checked on the card shell.
 
 F11 works while focus is in a text field or a dialog, by design: it has no
 text-editing meaning, so it is a window action everywhere (`src/app/shortcuts.ts`).
@@ -1063,10 +1234,10 @@ Floating surfaces:
 
 Album and playlist headers:
 
-- A header button (Add to Library, Favorite, Pin/Unpin, "…") acts on the wrong
+- A header button (Add to library, Favorite, Pin/Unpin, "…") acts on the wrong
   item, such as the first track or the previously opened album.
 - A header button does not reflect state: Favorite's `aria-pressed`, the Pin or
-  Unpin label, or Add to Library's done state is stale after the library or
+  Unpin label, or Add to library's done state is stale after the library or
   ratings change.
 - Favorite sends two requests for one click, or none.
 - "…" opens the context menu for another item, or without the album's
@@ -1149,79 +1320,91 @@ Keyboard and later items:
 - The explicit badge has no accessible name, or its name is only "explicit".
 - A page state (loading, empty, error) renders without an `h1`.
 
+Search, history and scrolling:
+
+- Typing without Enter leaves the address behind, replacing it moves the caret
+  or adds history entries, or Back or Enter searches a second time.
+- "See all" is not a history entry, or Back from it loses the place or focus.
+- Opening Search again clears the query, "No matches" shows before a search
+  ran, or an offline Search asks for a sign-in.
+- Recent searches cannot be removed from the keyboard, or a remove button is
+  under 24 px.
+- Back returns to the top, a new page keeps the old position, or the restore
+  fights the user's scrolling.
+
 Checks in `scripts/e2e-polish.js`, by the failure mode each one guards (the
 check name is the `report.json` name):
 
-| Check                                                                                                                                     | Guards                                                                      |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| polish fixture data reachable                                                                                                             | fixture route renders (kept from the first pass)                            |
-| album metadata: year, song count, runtime from 703 s, genre                                                                               | invented values; total length                                               |
-| sparse album shows only its song count                                                                                                    | invented values; "NaN" or "0 min"; More shown with no content               |
-| More toggle expands and collapses, with aria-expanded matching the panel                                                                  | More toggle state                                                           |
-| editorial notes are plain text: no markup element, no script ran                                                                          | notes render HTML or run script                                             |
-| record label and copyright appear under More                                                                                              | label or copyright for the wrong item                                       |
-| playlist description renders as plain text                                                                                                | description HTML or script                                                  |
-| Disc 1 and Disc 2 headings group the four tracks in album order                                                                           | disc grouping                                                               |
-| rows show per-disc track numbers                                                                                                          | disc numbering (not a listed failure mode; the spec for this pass)          |
-| clicking the first row of Disc 2 starts MusicKit's queue at that song: [d2 t1, d2 t2] at index 0                                          | disc grouping breaks click-to-play                                          |
-| the Disc 2 Play was given the whole album from the page: no track pages fetched                                                           | album re-fetched before Play                                                |
-| Previous from Disc 2 track 1 plays Disc 1 track 2 (the album's earlier songs are kept)                                                    | earlier songs dropped from Previous history                                 |
-| a single-disc album shows no Disc heading                                                                                                 | single-disc "Disc 1" heading                                                |
-| header Favorite toggles once per click, sending one PUT then one DELETE                                                                   | Favorite sends two requests or none; aria-pressed                           |
-| More actions opens the album menu and its target is the album                                                                             | "..." acts on the wrong item                                                |
-| context menu has no leading, trailing or double separators                                                                                | separators doubled, leading or trailing                                     |
-| ArrowDown visits each menu item once, wraps, and never lands on a separator                                                               | separators reachable by arrow keys                                          |
-| album header menu offers Copy Apple Music link                                                                                            | copy-link missing (expected to fail; see above)                             |
-| Escape closes the album menu and returns focus to its More button                                                                         | menu focus                                                                  |
-| Pin and Unpin flip the playlist header label both ways                                                                                    | Pin or Unpin label stale                                                    |
-| album card carries its Apple Music link on the card shell                                                                                 | copy-link URL                                                               |
-| keyboard Tab from the card reaches its Play button, then its More actions button                                                          | card "..." not focusable                                                    |
-| card menu offers Copy Apple Music link and has clean separators                                                                           | copy-link on a card                                                         |
-| copy-link shows the success toast, not the error style                                                                                    | success styled as error                                                     |
-| (no check: the copied text is not read back; the exact URL is asserted on the card shell, and copy-link is asserted by its success toast) | copy-link URL                                                               |
-| card Play starts the album from its first track                                                                                           | card Play starts the wrong collection                                       |
-| Arrow, Home and End keys move selection, focus and the tabpanel label together                                                            | search tabs ignore Arrow keys                                               |
-| open animation moves the dialog when motion is allowed (baseline)                                                                         | baseline for the reduced-motion check                                       |
-| Now Playing controls carry their state labels                                                                                             | controls missing or stale labels                                            |
-| volume slider reads a percentage and reaches the player                                                                                   | volume writes or reads wrong                                                |
-| seek slider reads m:ss of m:ss, not a raw number                                                                                          | slider aria-valuetext "NaN" or raw number                                   |
-| artwork bgColor tints Now Playing through --now-playing-tint                                                                              | tint missing                                                                |
-| a track without bgColor keeps the plain surface                                                                                           | tint on a track without bgColor                                             |
-| closing Now Playing returns focus to the artwork button and unmounts it                                                                   | focus after close; dialog left mounted                                      |
-| reduced motion: opening Now Playing runs no transform animation                                                                           | animation with reduced motion                                               |
-| reduced motion: closing Now Playing unmounts within 400 ms                                                                                | exit transition with reduced motion                                         |
-| opening Playing Next moves focus to its heading                                                                                           | queue drawer focus                                                          |
-| Escape closes Playing Next and returns focus to its toggle                                                                                | queue drawer focus after Esc                                                |
-| a rejected rating shows the error style and rolls Favorite back                                                                           | error styled as success; rollback                                           |
-| radio first load shows a labelled role=status skeleton, removed once data renders                                                         | skeleton stuck or unlabelled                                                |
-| a failed first load ends the skeleton instead of keeping it                                                                               | skeleton on a failed load                                                   |
-| Ctrl+R refresh keeps album cards on screen and shows no skeleton                                                                          | refresh replaces data with a skeleton                                       |
-| About links are enabled type=button elements labelled Project page, Release notes and License, with no href or target (not clicked)       | About link navigates the window, is missing, or is disabled                 |
-| a route change moves focus to the page h1                                                                                                 | route focus, including a deferred heading focus stealing search-tab focus   |
-| viewport override switches the shell to the compact layout (720 px)                                                                       | environment: the webview ignores the override (a failing check, not a skip) |
-| opening the compact drawer moves focus into it                                                                                            | compact drawer focus                                                        |
-| Escape closes the compact drawer and focuses the menu button                                                                              | compact drawer Esc                                                          |
-| Tab on the last drawer control wraps to the first one                                                                                     | compact drawer focus trap                                                   |
-| F11 enters window fullscreen; the Now Playing button then reads Exit full screen                                                          | fullscreen state disagrees with the window                                  |
-| Escape in Now Playing closes it and leaves fullscreen                                                                                     | fullscreen sticks after Esc                                                 |
-| album header blooms its artwork behind a right-side reading scrim                                                                         | detail hero backdrop missing; copy or actions outside the header            |
-| playlist header blooms its artwork behind a right-side reading scrim                                                                      | playlist backdrop missing; hero overflow                                    |
-| the search suggestion popup is a translucent frosted surface                                                                              | opaque popup or missing blur                                                |
-| media suggestions show a 32 px thumbnail and their kind; text completions do not                                                          | thumbnails missing on media, or shown on terms                              |
-| recent searches stay text-only with no thumbnail                                                                                          | recent rows grow a thumbnail                                                |
-| the selection bar is a translucent frosted surface                                                                                        | opaque selection bar or missing blur                                        |
-| the context menu is a translucent frosted surface                                                                                         | opaque context menu or missing blur                                         |
-| the queue drawer is a translucent frosted surface                                                                                         | opaque queue drawer or missing blur                                         |
-| the action toast is a translucent frosted surface                                                                                         | opaque toast or missing blur                                                |
-| Now Playing renders its artwork backdrop and cover bloom                                                                                  | bloom layers missing; wrong alt or aria-hidden                              |
-| pausing playback holds the bloom still                                                                                                    | bloom drifts while paused                                                   |
-| resuming playback runs the bloom again                                                                                                    | bloom stops after pause and never restarts                                  |
-| Now Playing bloom capture covers artwork variants, themes and widths                                                                      | visual matrix missing an artwork, theme or viewport                         |
-| both bloom layers sit under the shared scrim with foreground content above                                                                | halo escapes the scrim or foreground is covered                             |
-| Now Playing has no horizontal overflow and its controls and queue stay reachable                                                          | narrow layout clips or blocks controls or queue                             |
-| forced colors hides the bloom decorations and keeps the track visible                                                                     | artwork, scrim or dither in forced colors                                   |
-| a track without artwork renders no bloom images                                                                                           | broken backdrop or halo `<img>`                                             |
-| reduced motion: the artwork bloom runs no animation                                                                                       | bloom animation with reduced motion                                         |
+| Check                                                                                            | Guards                                                                      |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| polish fixture data reachable                                                                    | fixture route renders (kept from the first pass)                            |
+| album metadata: year, song count, runtime from 703 s, genre                                      | invented values; total length                                               |
+| sparse album shows only its song count                                                           | invented values; "NaN" or "0 min"; More shown with no content               |
+| More toggle expands and collapses, with aria-expanded matching the panel                         | More toggle state                                                           |
+| editorial notes are plain text: no markup element, no script ran                                 | notes render HTML or run script                                             |
+| record label and copyright appear under More                                                     | label or copyright for the wrong item                                       |
+| playlist description renders as plain text                                                       | description HTML or script                                                  |
+| Disc 1 and Disc 2 headings group the four tracks in album order                                  | disc grouping                                                               |
+| rows show per-disc track numbers                                                                 | disc numbering (not a listed failure mode; the spec for this pass)          |
+| clicking the first row of Disc 2 starts MusicKit's queue at that song: [d2 t1, d2 t2] at index 0 | disc grouping breaks click-to-play                                          |
+| the Disc 2 Play was given the whole album from the page: no track pages fetched                  | album re-fetched before Play                                                |
+| Previous from Disc 2 track 1 plays Disc 1 track 2 (the album's earlier songs are kept)           | earlier songs dropped from Previous history                                 |
+| a single-disc album shows no Disc heading                                                        | single-disc "Disc 1" heading                                                |
+| header Favorite toggles once per click, sending one PUT then one DELETE                          | Favorite sends two requests or none; aria-pressed                           |
+| More actions opens the album menu and its target is the album                                    | "..." acts on the wrong item                                                |
+| context menu has no leading, trailing or double separators                                       | separators doubled, leading or trailing                                     |
+| ArrowDown visits each menu item once, wraps, and never lands on a separator                      | separators reachable by arrow keys                                          |
+| album header menu offers Copy Apple Music link for the album                                     | copy-link missing                                                           |
+| Escape closes the album menu and returns focus to its More button                                | menu focus                                                                  |
+| Pin and Unpin flip the playlist header label both ways                                           | Pin or Unpin label stale                                                    |
+| album card carries its Apple Music link on the card shell                                        | copy-link URL                                                               |
+| keyboard Tab from the card reaches its Play button, then its More actions button                 | card "..." not focusable                                                    |
+| card menu offers Copy Apple Music link and has clean separators                                  | copy-link on a card                                                         |
+| copy-link shows the success toast, not the error style                                           | success styled as error                                                     |
+| the copy-link click is skipped to keep the clipboard                                             | an image or file list the owner copied is overwritten                       |
+| card Play starts the album from its first track                                                  | card Play starts the wrong collection                                       |
+| Arrow, Home and End keys move selection, focus and the tabpanel label together                   | search tabs ignore Arrow keys                                               |
+| open animation moves the dialog when motion is allowed (baseline)                                | baseline for the reduced-motion check                                       |
+| Now Playing controls carry their state labels                                                    | controls missing or stale labels                                            |
+| volume slider reads a percentage and reaches the player                                          | volume writes or reads wrong                                                |
+| seek slider reads m:ss of m:ss, not a raw number                                                 | slider aria-valuetext "NaN" or raw number                                   |
+| artwork bgColor tints Now Playing through --now-playing-tint                                     | tint missing                                                                |
+| a track without bgColor keeps the plain surface                                                  | tint on a track without bgColor                                             |
+| closing Now Playing returns focus to the artwork button and unmounts it                          | focus after close; dialog left mounted                                      |
+| reduced motion: opening Now Playing runs no transform animation                                  | animation with reduced motion                                               |
+| reduced motion: closing Now Playing unmounts within 400 ms                                       | exit transition with reduced motion                                         |
+| opening Playing Next moves focus to its heading                                                  | queue drawer focus                                                          |
+| Escape closes Playing Next and returns focus to its toggle                                       | queue drawer focus after Esc                                                |
+| a rejected rating shows the error style and rolls Favorite back                                  | error styled as success; rollback                                           |
+| radio first load shows a labelled role=status skeleton, removed once data renders                | skeleton stuck or unlabelled                                                |
+| a failed first load ends the skeleton instead of keeping it                                      | skeleton on a failed load                                                   |
+| Ctrl+R refresh keeps album cards on screen and shows no skeleton                                 | refresh replaces data with a skeleton                                       |
+| About reveals the runtime and friendly native link buttons without exposing URLs                 | About link navigates the window, is missing, or is disabled                 |
+| a route change moves focus to the page h1                                                        | route focus, including a deferred heading focus stealing search-tab focus   |
+| viewport override switches the shell to the compact layout (720 px)                              | environment: the webview ignores the override (a failing check, not a skip) |
+| opening the compact drawer moves focus into it                                                   | compact drawer focus                                                        |
+| Escape closes the compact drawer and focuses the menu button                                     | compact drawer Esc                                                          |
+| Tab on the last drawer control wraps to the first one                                            | compact drawer focus trap                                                   |
+| F11 enters window fullscreen; the Now Playing button then reads Exit full screen                 | fullscreen state disagrees with the window                                  |
+| Escape in Now Playing closes it and leaves fullscreen                                            | fullscreen sticks after Esc                                                 |
+| album header blooms its artwork behind a right-side reading scrim                                | detail hero backdrop missing; copy or actions outside the header            |
+| playlist header blooms its artwork behind a right-side reading scrim                             | playlist backdrop missing; hero overflow                                    |
+| the search suggestion popup is a translucent frosted surface                                     | opaque popup or missing blur                                                |
+| media suggestions show a 32 px thumbnail and their kind; text completions do not                 | thumbnails missing on media, or shown on terms                              |
+| recent searches stay text-only with no thumbnail                                                 | recent rows grow a thumbnail                                                |
+| the selection bar is a translucent frosted surface                                               | opaque selection bar or missing blur                                        |
+| the context menu is a translucent frosted surface                                                | opaque context menu or missing blur                                         |
+| the queue drawer is a translucent frosted surface                                                | opaque queue drawer or missing blur                                         |
+| the action toast is a translucent frosted surface                                                | opaque toast or missing blur                                                |
+| Now Playing renders its artwork backdrop and cover bloom                                         | bloom layers missing; wrong alt or aria-hidden                              |
+| pausing playback holds the bloom still                                                           | bloom drifts while paused                                                   |
+| resuming playback runs the bloom again                                                           | bloom stops after pause and never restarts                                  |
+| Now Playing bloom capture covers artwork variants, themes and widths                             | visual matrix missing an artwork, theme or viewport                         |
+| both bloom layers sit under the shared scrim with foreground content above                       | halo escapes the scrim or foreground is covered                             |
+| Now Playing has no horizontal overflow and its controls and queue stay reachable                 | narrow layout clips or blocks controls or queue                             |
+| forced colors hides the bloom decorations and keeps the track visible                            | artwork, scrim or dither in forced colors                                   |
+| a track without artwork renders no bloom images                                                  | broken backdrop or halo `<img>`                                             |
+| reduced motion: the artwork bloom runs no animation                                              | bloom animation with reduced motion                                         |
 
 Fullscreen is read from the window size against the screen, because the app
 uses window fullscreen and not DOM fullscreen (`document.fullscreenElement`
@@ -1235,11 +1418,11 @@ fixture header lists every id, route and control. Each check's `detail` holds
 the values it saw, and the run writes `discovery-trace.json` (the fixture
 snapshot) and `screenshot-discovery.png` to the artifact folder.
 
-The scenario resets the fixture between groups. External sign-out runs last
-and restores the account in `finally`, so Session restore starts signed in.
+The scenario resets the fixture between groups. External sign-out runs late and
+restores the account in `finally`, so the scenario ends signed in.
 
-Not covered yet: the fixture has one account, so recent searches are not
-tested across accounts; the see-all loop guard (`repeatViewCursor`) is in the
+Not covered yet: recent searches are not tested across accounts (the fixture's
+`otherAccount` is used by `account-session` for library data); the see-all loop guard (`repeatViewCursor`) is in the
 fixture but no check drives it; Home's other card types are not modeled.
 
 Failure modes, each with the check that guards it (the check names are the
@@ -1301,8 +1484,8 @@ Search suggestions (`/search/suggestions`):
 - Picking a term does not run that search. [picking a suggested term runs that
   search]
 - A media suggestion has no thumbnail, or a text completion or recent search
-  grows one. [media suggestions carry a decorative thumbnail; term suggestions
-  stay text-only]
+  grows one. [media suggestions show a 32 px thumbnail and their kind; text
+  completions do not; recent searches stay text-only with no thumbnail]
 - The recent-search check starts before MusicKit authorization, catalog source,
   the submitted search route, or stored recent term settles. It must prove the
   real form submit and storage/route state before clearing the field and
@@ -1333,8 +1516,8 @@ Browse charts (`/charts` with `genre`, `with`, `next`):
   a See all page does not strand Load more; the next page appends once]
 - Load more during a Browse refresh follows the old cursor, so a chart page for
   the replaced list is requested and appended to the new one. [Load more during
-  a Browse refresh requests no chart page, and the next page appends once after
-  it]
+  a Browse refresh is off until it ends, requests no chart page, and the next
+  page appends once after it]
 
 Radio station genres (`station-genres`, `station-genres/{id}/stations`):
 
@@ -1380,6 +1563,19 @@ Home (`recent/played`, `history/heavy-rotation`, `recommendations`):
 - A nested recommendation group is dropped, or merged into its parent. [a
   nested recommendation group becomes its own titled shelf]
 
+Added for 0.5.1 (checked in the same scenario):
+
+- A failed second search keeps the first term's rows, which can still be
+  played.
+- Catalog reads send no `l`, or one the storefront lacks. [catalog reads carry
+  the storefront language that fits the preferred languages]
+- A genre's stations stop at the first page.
+- Refresh or Load more is disabled while busy and drops focus, or a second
+  press reads again.
+- A signed-out or offline page has no `h1`, or offline asks for a sign-in.
+- A failed genre replaces the genre picker, or a failed Radio shelf is
+  reported twice.
+
 MusicKit events (fixture controls in the header):
 
 - A late duration leaves seek disabled. [a late duration enables seek and shows
@@ -1387,8 +1583,10 @@ MusicKit events (fixture controls in the header):
 - An external volume change is not shown or not saved, or the app writes it
   back again. The control makes one "volume" write; any more is a loop. [an
   external volume change shows, saves to settings, and does not loop]
-- External sign-out leaves recent searches or the signed-in UI in place. [external
-  sign-out runs local cleanup and shows the signed-out UI]
+- External sign-out deletes data by itself, shows no banner, or the Sign out
+  that follows leaves recent searches behind. [external
+  sign-out shows the sign-in banner, keeps data, then Sign out runs local
+  cleanup]
 
 ## Audit fixes
 
@@ -1435,14 +1633,16 @@ Failure modes:
 - Parked station seek (item 12): `seek` on a parked station moves the shown
   position or the resumed track. The scrubber stays enabled for a parked
   station. Seek is dropped on a normal queue.
+- Pins that cannot be read are taken for "no pins", and the next pin writes
+  over the file.
 
 E2E suite (`scripts/e2e-audit-fixes.js`, run after "artwork" in the native
 run): idle cap and activity re-arm (6 s stand-in for 4 h, with the keydown at
 2 s and reads at 7 s), a `windows-media-control` "pause" event, the
 `online` event with healthy MusicKit (no reload; the reload after a failed
 start, with Apple's CDN blocked, is `e2e-app.js` item 11), the diagnostics copy
-answering within 6 s with "Copied" or the busy error (the logged path is
-recorded when readable), cancel of a stuck sign-in from the notice, titlebar
+answering within 6 s with "Copied" (skipped when the clipboard cannot be
+borrowed; the logged path is recorded when readable), cancel of a stuck sign-in from the notice, titlebar
 and Settings (a held `configure({ hangAuthorize: true })` call is released
 later and must still sign in; a new attempt during an abandoned one starts
 fresh; a later expiry is detected), the notice stack container, and a parked
@@ -1501,7 +1701,7 @@ and `parked queue order`). The rest are code-reviewed:
   parked queue wraps the same way. Failure modes: Next or the end of the last
   song loops back to the chosen song, so the songs before it never repeat;
   the pass stays after Repeat All is turned off, so playback runs past the
-  album's end; a song added with Play Later after the pass is removed with
+  album's end; a song added with Play later after the pass is removed with
   it; Next on the last parked song does nothing; Previous on the first parked
   song restarts it instead of playing the last; the Windows media flyout and
   taskbar Next are disabled on the last song with Repeat All on. Songs before
@@ -1525,10 +1725,9 @@ and `parked queue order`). The rest are code-reviewed:
   code-reviewed. The desktop check is under "Release-only evidence".
 - Newer release replaces a pending update (item 4), and a failed periodic check
   keeps a ready update (item 5), in `src/updater.ts`: code-reviewed, not driven.
-  Reaching the updater needs the live release feed, and a pending update needs
-  a signed installer downloaded from it. The E2E build does not stub that feed,
-  and a fake feed would bypass the signed-updater check the flow keeps. Check
-  these by hand on a release build: a newer release replaces a downloaded one,
+  `save-queue` fakes the updater commands to reach the prompt, but does not
+  drive these two, and a fake feed skips the signed-updater check. Check these
+  by hand on a release build: a newer release replaces a downloaded one,
   a same-version check keeps "ready", and a failed check keeps Install.
 
 Stale sign-in after Sign out and Sign in (found after a real password change).
@@ -1554,12 +1753,13 @@ rejects `/v1/me` with a bare `403`, as the old token would. Driven by the check
 ## MusicKit parity
 
 `scripts/e2e-musickit-parity.js` is the `musickit-parity` scenario. In the full
-suite it runs second to last, after `catalog-extras` and before
-`session-restore`, because its station checks fill the app's caches.
-`session-restore` stays last because it signs out at the end. The fixture
-(`scripts/e2e-music-fixture.js`) is being rebuilt to match live MusicKit v3
-`3.2526.0`, so these checks assert MusicKit's real behavior rather than
-Arlet's guess at it. The ground truth the fixture copies:
+suite it runs after `catalog-extras`, because its station checks fill the app's
+caches, and before `ui-audit`, `explicit-content`, `cloud-resilience`,
+`mandatory-update` and `session-restore`, which stays last because it signs out
+at the end. The fixture (`scripts/e2e-music-fixture.js`) copies live MusicKit v3
+`3.2526.0`, with queue removal and shuffle compared again on `3.2646.0`, so
+these checks assert MusicKit's real behavior rather than Arlet's guess at it.
+The ground truth the fixture copies:
 
 - `PlayerRepeatMode`: none 0, one 1, all 2.
 - `PlayerShuffleMode`: off 0, songs 1.
@@ -1593,9 +1793,15 @@ Failure scenarios to cover before changing production code:
   show one mode while MusicKit plays another.
 - The canary is skipped when MusicKit is not loaded, so the feature checks run
   against the fixture alone and report a pass.
+- MusicKit drops an event, method or property Arlet calls, and the fixture,
+  which still has it, hides that.
+
+The weekly canary workflow runs these with the rest of the suite.
 
 Check names in `report.json`:
 
+- `live MusicKit loads from Apple's CDN`, recorded only when it does not load
+- `live MusicKit keeps every API Arlet relies on`
 - `live MusicKit repeat and shuffle enums match Arlet's mapping`
 - `live MusicKit playback states and bitrates match the E2E fixture`
 - `live MusicKit script keeps the queue model the E2E fixture copies`
@@ -1630,8 +1836,8 @@ Check names in `report.json`:
   on `setQueue` and Arlet does not pass `startWith`.
 - A parked queue resumed with shuffle on is reshuffled, so the saved order and
   the position the user left are lost.
-- Turning shuffle off after a kept-order resume reshuffles the queue into a
-  random order.
+- Turning shuffle off after a kept-order resume leaves the shuffled order
+  instead of returning to the album's order.
 - A queue rebuild with shuffle on reshuffles the edited order, so an edit moves
   songs the user did not touch.
 - Choosing a Playing Next song while Arlet holds MusicKit's shuffle off writes
@@ -1643,7 +1849,7 @@ Check names in `report.json`:
 - `shuffle on puts the playing song first and keeps playing it`
 - `a Play with shuffle on starts the chosen song even though MusicKit reshuffles the queue`
 - `a parked queue resumed with shuffle on keeps its saved order and still shows shuffle on`
-- `turning shuffle off after a kept-order resume does not reshuffle`
+- `turning shuffle off after a kept-order resume returns to the album's order around the playing song`
 - `a queue rebuild with shuffle on keeps the edited order`
 - `choosing a Playing Next song while the shuffled order is held plays that song and keeps the order`
 
@@ -1655,19 +1861,19 @@ Check names in `report.json`:
   station queues ignore both.
 - During a station, Arlet's shuffle button shows on while MusicKit plays in
   order.
-- Play Next during a station shows MusicKit's raw `UNSUPPORTED_ERROR` text
+- Play next during a station shows MusicKit's raw `UNSUPPORTED_ERROR` text
   instead of an explanation.
-- Play Later or Clear during a station fails silently or shows the raw error.
+- Play later or Clear during a station fails silently or shows the raw error.
 
 Check names in `report.json`:
 
 - `choosing a song in Playing Next never clears the player or the Windows media controls`
 - `during a station, shuffle and repeat are hidden`
-- `Play Next during a station explains it is unavailable instead of showing MusicKit's error`
+- `Play next during a station explains it is unavailable instead of showing MusicKit's error`
 
 ### Autoplay
 
-- Play Later songs show after the autoplay songs in Playing Next, while MusicKit
+- Play later songs show after the autoplay songs in Playing Next, while MusicKit
   plays them before the autoplay songs.
 - Clear removes autoplay songs and MusicKit adds them straight back.
 - Repeat on leaves autoplay songs queued, so they keep playing after the user's
@@ -1689,7 +1895,7 @@ Check names in `report.json`:
 Check names in `report.json`:
 
 - `autoplay songs show under an Autoplay heading after the queue`
-- `Play Later adds songs before the autoplay songs`
+- `Play later adds songs before the autoplay songs`
 - `Clear removes queued songs and keeps the autoplay songs`
 - `Repeat on removes autoplay songs and Repeat off brings them back`
 - `the Playing Next autoplay toggle turns autoplay off, removes its songs, saves the setting, and stays to turn it back on`
@@ -1789,8 +1995,7 @@ request, and a check that reads only Arlet's request would miss a reshuffle.
   order while preserving the clicked occurrence", "middle playlist occurrence
   keeps the full paginated queue and selects that duplicate", "Playing Next
   shows all playlist occurrences in MusicKit's shuffled order with the selected
-  occurrence active" (renamed in beta.5 from "...in order with the selected
-  occurrence active"), and "clicking Playing Next row 3 of 6 keeps the queue and
+  occurrence active", and "clicking Playing Next row 3 of 6 keeps the queue and
   selects that index".
 - `scripts/e2e-queue-edit.js`: "editing with shuffle on keeps the explicit order
   and restores shuffle".
@@ -1805,7 +2010,7 @@ request, and a check that reads only Arlet's request would miss a reshuffle.
 
 `scripts/e2e-catalog-extras.js` is the `catalog-extras` scenario. It covers
 Replay shelves on Home, record label pages, activity pages, Search groups for
-record labels and activities, a Get Info song dialog, choosing a parent folder
+record labels and activities, a Get info song dialog, choosing a parent folder
 when creating a playlist or folder, and the Edit in Apple Music context-menu
 item on editable library playlists.
 
@@ -1821,7 +2026,7 @@ item on editable library playlists.
 - Activity pages read `GET /v1/catalog/{sf}/activities/{id}?include=playlists`
   and list at most 10 playlists.
 - Search has record label and activity groups.
-- Get Info opens a song info dialog with composer, genre, release date, disc and
+- Get info opens a song info dialog with composer, genre, release date, disc and
   track, duration, content rating, ISRC, label, and copyright. It is text only,
   and nothing in it is navigable.
 - Creating a playlist or folder lets you choose a parent folder.
@@ -1852,7 +2057,7 @@ Failure scenarios to cover before changing production code:
   response without a limit.
 - Search drops the new record label and activity groups, or files results under
   the wrong group.
-- Get Info shows another song's fields, or renders the song's metadata as HTML
+- Get info shows another song's fields, or renders the song's metadata as HTML
   instead of plain text.
 - A playlist created "in" a folder lands at the root.
 - Edit in Apple Music is missing from an editable library playlist in the
@@ -1865,6 +2070,8 @@ Failure scenarios to cover before changing production code:
 - Clicking Edit in Apple Music opens the link more than once.
 - A real browser page opens during the test, because a click reached the real
   `open_subscribe_link` command instead of the E2E build's recording path.
+- Back to a label, activity or curator page reads it again or shows another
+  page's content, or "Try again" and "Load more" drop focus.
 
 Check names:
 
@@ -1874,7 +2081,7 @@ Check names:
 - `an album's More section lines up with its header, and its record label opens its label page`
 - `an activity page lists its playlists`
 - `Search shows record labels and activities`
-- `Get Info shows the song's composer, ISRC, and label as plain text`
+- `Get info shows the song's composer, ISRC, and label as plain text`
 - `New playlist can be created inside a folder`
 - `Edit in Apple Music shows for an editable library playlist in the sidebar, the playlist list, and the playlist page, and opens its music.apple.com library link once`
 - `Edit in Apple Music is absent from search results, albums, songs, catalog playlists, read-only playlists, and folders`
@@ -1902,7 +2109,7 @@ values.
 
 Failure scenarios to cover before changing production code:
 
-- Now Playing's Up Next list stretches a few rows over the full panel height,
+- Now Playing's Playing Next list stretches a few rows over the full panel height,
   leaving large gaps between rows. The list is a grid that grows to fill its
   panel.
 - At 720 px wide or less, the absolutely positioned queue button in the player
@@ -1919,7 +2126,7 @@ Failure scenarios to cover before changing production code:
 - The licenses dialog lets Tab move focus behind it, does not return focus to
   the button that opened it, or shows "No packages found." when the license list
   fails to load instead of an error.
-- A modal dialog (reset settings, keyboard shortcuts, Get Info, update ready,
+- A modal dialog (reset settings, keyboard shortcuts, Get info, update ready,
   playlist dialogs, Now Playing, the narrow sidebar drawer, and licenses) lets
   Tab leave it, or loses its opener's focus on close, after the dialogs move to
   one shared focus-trap hook.
@@ -1944,10 +2151,15 @@ Failure scenarios to cover before changing production code:
   The `settings-*-narrow-dark.png` screenshots in `scripts/e2e-polish.js`
   showed a dimmed mid-transition frame. The screenshot must wait until the
   theme transition ends.
+- A dialog over Now Playing loses Tab or Escape to it, a menu action drops
+  focus, or Search Apple Music in the menu leaves the field unfocused.
+- Get info shows a raw ISO date.
+- A button's accessible name leaves out the words on screen, or an image has
+  an empty name.
 
 Check names:
 
-- `Up Next rows in Now Playing stack without gaps when only a few songs are queued`
+- `Playing Next rows in Now Playing stack without gaps when only a few songs are queued`
 - `at 360 px the queue button does not cover the Favorite button`
 - `a shelf with two cards keeps the same card width as a full shelf`
 - `the page heading shows no focus outline after keyboard navigation`
@@ -1961,12 +2173,15 @@ Check names:
 - `a failed Windows media control command is written to the log`
 - `no text in the main views is smaller than 11 px`
 - `the content column grows to 1180 px on wide windows`
+- `a dialog over Now Playing keeps Tab and Escape to itself`
+- `a menu action returns focus, or moves it to the next row when its own row is gone`
+- `every visible button or link names its visible text, and no image has an empty name`
 
 Mechanisms the checks use to reach their failure states:
 
-- Licenses load failure: `Network.setBlockedURLs` blocks `*licenses.json*` and
-  `*licenses-cargo.json*` while the dialog opens, then the block list is
-  cleared. The dialog must show "Licenses could not be loaded." with
+- Licenses load failure: `blockFixtureUrls` blocks `*licenses.json*` and
+  `*licenses-cargo.json*` while the dialog opens, then restores the fixture's
+  own block. The dialog must show "Licenses could not be loaded." with
   role="alert".
 - Media control failure: fixture `configure({ rejectSkip: true })` makes Next
   reject. The check then runs the harness hook
@@ -1974,8 +2189,8 @@ Mechanisms the checks use to reach their failure states:
   registered for `windows-media-control`. The page cannot call
   `plugin:event|emit` itself, because the ACL refuses it. The check reads
   `Media control next failed: Fixture skip rejected` from arlet.log, which needs
-  Debug Mode on.
-- Get Info focus return: the menu opens through the app's
+  Debug mode on.
+- Get info focus return: the menu opens through the app's
   `arlet:open-context-menu` request, anchored to the Refresh Home button the way
   card and row action buttons anchor it. The fixture's own `selectContext`
   anchor is a non-focusable div, so focus cannot return to it.
@@ -2004,6 +2219,7 @@ from an already-playing queue, preserves tracks rated clean, and never
 substitutes a different recording. The fixture trace confirms these paths never change
 MusicKit's account policy. In Auto, a `CONTENT_RESTRICTED` failure is described
 as a MusicKit restriction without guessing which account control caused it.
+Previous after a restricted Play must not send the removed songs again.
 
 The restricted-account checks run after those, with `configure({ restricted:
 true })` and explicit songs in Fixture Playlist. A Play in Auto whose queue the
@@ -2023,9 +2239,9 @@ explicit last row of Fixture Playlist starts a kept song, shows the one-song
 skip notice, and shows no restricted-song error; the shuffled batch no longer
 decides the start. The long playlist case plays `playlist-big` from its first
 row with `big-0115` (the last song of the first refill) explicit. After the
-refill, the Up Next rest note still counts unqueued songs, `big-0115` is not
+refill, the Playing Next rest note still counts unqueued songs, `big-0115` is not
 queued, and the app log records the insert's removal and no "Queue was
-replaced" line. That log check turns Debug Mode on for its run and restores the
+replaced" line. That log check turns Debug mode on for its run and restores the
 saved value afterwards, since the app writes arlet.log only with it on.
 
 The Clean queue checks run last. A long playlist whose first page is all
@@ -2033,10 +2249,12 @@ explicit loads its second page and plays the clean song there. Clean removing
 the current song of a parked queue shows the next clean song at 0:00 and Play
 does not seek. A Play started while Clean is still emptying the old queue waits
 for that and keeps its own queue, with no notice from the old one. Shuffle Play
-starts a clean song even when none follows the random start position.
+starts a clean song even when none follows the random start position. Later
+pages of a playlist are filtered as they arrive, without rebuilding the queue,
+and turning Clean on keeps the current song's position and the pages still
+loading.
 
-The legacy override helper remains unimported by production code. The scenario
-checks rendered options, persisted legacy settings, queue transitions, and the
+The old override helper is no longer in the source tree. The scenario checks rendered options, persisted legacy settings, queue transitions, and the
 absence of account-policy writes; it does not claim that a fixture proves
 Apple's protected playback behavior.
 
@@ -2048,7 +2266,7 @@ scenario. In the full suite it runs after `explicit-content` and before
 minimum-version policy (`tokenFixture.setMinimumPolicy`), so it needs no Apple
 account and plays only the fixture.
 
-The scenario starts Fixture Album with **Play all**, then publishes a signed
+The scenario starts Fixture Album with **Play**, then publishes a signed
 policy whose beta floor is `99.0.0-beta.1`, opens Settings, and clicks **Check
 now**. With the update-required dialog up, it checks that:
 
@@ -2099,12 +2317,16 @@ Failure modes it guards against:
 - A required update leaves the window in the mini player, the dialog's three
   actions fall outside the viewport, or a newer signed policy does not clear
   the gate.
+- A 404 or 500 page shows a bare number, a read answered 503 once fails or is
+  read more than twice, a refused grouped view fails the whole curator page,
+  or a change answered 503 is sent a second time.
+- Window focus and blur fill `arlet.log` in a release build.
 
-The checks, in order:
+The request and log checks above run first. Then, in order:
 
 1. `expired developer token does not expire the sign-in`: a synthetic token
    with `exp` about 25 s after the reload. After it expires, the connection
-   menu's **Refresh current view** runs with `/v1/me` refused as 401. Expects
+   menu's **Refresh this page** runs with `/v1/me` refused as 401. Expects
    the expiry notice (text with "expired" and a Reconnect button), no
    "Sign in again" notice, no "Sign in needed", and the pins kept in the
    sidebar and on disk.
@@ -2112,7 +2334,7 @@ The checks, in order:
    `NETWORK`, which shows `.offline-banner`. The flag is cleared in the page
    without a click, and the recovery tick reloads the app within 75 s. Expects
    MusicKit configured and the title "Connected".
-3. `required update leaves the mini player`: enters mini mode with **Play all**
+3. `required update leaves the mini player`: enters mini mode with **Play**
    playing, publishes a signed policy with beta floor `99.0.0-beta.1`, and
    waits for the shortened poll. Expects the normal shell and the update dialog,
    with **Check for updates**, **Download manually**, and **Quit Arlet** inside
@@ -2143,8 +2365,8 @@ the deterministic smoke gate:
   restart, architecture selection, and rollback behavior.
 - A published, signed updater manifest and its installer/signature sidecar are
   required to prove the live stable or beta feed, and the update-ready dialog
-  (it opens only once a real installer has downloaded; Install hands off to
-  the NSIS installer). Use the existing read-only
+  with a real download (E2E drives the dialog with faked updater commands;
+  Install hands off to the NSIS installer). Use the existing read-only
   release verification commands after publishing; they must not be replaced by
   provider-account fixtures.
 - Apple developer-token/account credentials are required for the manual
@@ -2174,7 +2396,7 @@ the deterministic smoke gate:
   - Unplug the headphones or disconnect Bluetooth while playing. Arlet pauses
     once. A default output change while paused does nothing.
   - Lock the screen while playing. Playback continues, by design.
-- `End of track` pauses at the next item change, so a brief bleed of the next
+- `End of song` pauses at the next item change, so a brief bleed of the next
   song may be audible on MusicKit before the pause lands. Listen for it on
   protected and unprotected tracks.
 - A signed-in Apple Music account is required for the 0.2.0 behavior the
@@ -2187,11 +2409,20 @@ the deterministic smoke gate:
     block, Phase 9: edits serialize per instance with a 20 s watchdog, and the
     double Move up and Move+Remove serial scenarios run there).
   - A library-only (uploaded) song plays from the `songs` descriptor.
-  - Favorite, Dislike, clear, and Add to Library reach Apple (check the Music app).
+  - Favorite, Dislike, clear, and Add to library reach Apple (check the Music app).
   - Autoplay continues after the queue ends when enabled.
-  - `Start Station` for a catalog song, a library song, and an artist; Top
+  - `Start station` for a catalog song, a library song, and an artist; Top
     Songs for a library artist.
   - A restored session resumes at the saved song and position.
+- No E2E covers these, so check them by hand on a signed build:
+  - Taskbar thumbnail buttons, also after a tray hide and show and after a real
+    Explorer restart.
+  - The pause on closing the lid or losing the output device.
+  - A maximized window moved to a second monitor.
+  - A 401 answered with a changed hosted token, on a live account.
+  - Arlet's and WebView2's media entries in the Windows media flyout.
+  - Title bar drag after a quick click.
+  - Whether a favorited song shows up in Apple's Favorite Songs playlist.
 
 Beta.5 real-account checks, on a signed-in Apple Music account with Arlet's
 developer token. The E2E harness does not run these:
@@ -2208,7 +2439,7 @@ developer token. The E2E harness does not run these:
 5. Shuffle mid-album, and a playlist with a duplicate song.
 6. Clicking a Playing Next row: no flash in the player or the Windows media
    controls.
-7. A station: Shuffle and Repeat are hidden, and Play Next shows the message.
+7. A station: Shuffle and Repeat are hidden, and Play next shows the message.
 8. A natural song end: the Windows media controls do not flicker.
 9. A parked queue resumed with shuffle on keeps its order.
 10. Replay on an account with no Replay data shows no error.

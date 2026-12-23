@@ -10,7 +10,11 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
+import {
+  assertStableReleaseOverridesAllowed,
+  WINDOWS_SIGNING_ENV,
+} from "./release-policy.cjs";
+import { safeChildEnv, updaterSignerEnv } from "./safe-child-env.cjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(scriptDir, "..");
@@ -19,24 +23,13 @@ const args = process.argv.slice(2);
 assertStableReleaseOverridesAllowed();
 
 const skipSigning = process.env.SKIP_WIN_CODESIGN?.trim() === "1";
-const requiredEnv = [
-  "AZURE_CLIENT_ID",
-  "AZURE_TENANT_ID",
-  "AZURE_CLIENT_SECRET",
-  "AZURE_ARTIFACT_SIGNING_ENDPOINT",
-  "AZURE_ARTIFACT_SIGNING_ACCOUNT",
-  "AZURE_ARTIFACT_SIGNING_PROFILE",
-  "AZURE_ARTIFACT_SIGNING_PUBLISHER",
-  "AZURE_ARTIFACT_SIGNING_PUBLISHER_DN",
-];
-
 if (process.platform !== "win32") {
   throw new Error("Signed Windows builds must run on Windows.");
 }
 
 const missing = skipSigning
   ? []
-  : requiredEnv.filter((name) => !process.env[name]?.trim());
+  : WINDOWS_SIGNING_ENV.filter((name) => !process.env[name]?.trim());
 if (missing.length > 0) {
   throw new Error(
     `Missing Artifact Signing environment variables: ${missing.join(", ")}. ` +
@@ -67,7 +60,8 @@ if (
 }
 if (
   target === "aarch64-pc-windows-msvc" &&
-  spawnSync("clang", ["--version"], { stdio: "ignore" }).status !== 0
+  spawnSync("clang", ["--version"], { stdio: "ignore", env: safeChildEnv() })
+    .status !== 0
 ) {
   throw new Error(
     "clang is not on PATH; the ARM64 build needs it. Run `npm run wc` and build from inside that shell.",
@@ -78,25 +72,15 @@ if (!/^[a-z0-9,-]+$/i.test(bundles)) {
   throw new Error(`Invalid --bundles value "${bundles}".`);
 }
 
-// .env secrets the build never uses. Every build.rs and proc-macro in the
-// dependency tree can read the environment, so these stay out of it.
-const SECRETS_NOT_FOR_BUILD = [
-  "GPG_PASSPHRASE",
-  "GPG_KEY_ID",
-  "GPG_RELEASE_FINGERPRINT",
-  "MUSICKIT_TEAM_ID",
-  "MUSICKIT_KEY_ID",
-  "MUSICKIT_P8_PATH",
-  "MUSICKIT_DEVELOPER_TOKEN",
-  "ARLET_TOKEN_SPACES_KEY",
-  "ARLET_TOKEN_SPACES_SECRET",
-  "GH_TOKEN",
-  "GITHUB_TOKEN",
-];
-
+// Every build.rs and proc-macro in the dependency tree can read the environment. Only
+// what signing needs gets through: the updater key, and Azure's values when code signing
+// is on, because `tauri build` runs both signers itself.
 function buildEnv() {
-  const env = { ...process.env };
-  for (const name of SECRETS_NOT_FOR_BUILD) delete env[name];
+  const env = updaterSignerEnv();
+  if (skipSigning) return env;
+  for (const [name, value] of Object.entries(process.env)) {
+    if (/^AZURE_/i.test(name)) env[name] = value;
+  }
   return env;
 }
 

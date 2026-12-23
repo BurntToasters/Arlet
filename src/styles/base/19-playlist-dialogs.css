@@ -80,6 +80,10 @@
   text-align: left;
 }
 
+.playlist-dialog-option:focus-visible {
+  outline-offset: -2px;
+}
+
 .playlist-dialog-option:last-child {
   border-bottom: 0;
 }
@@ -109,7 +113,7 @@
 .playlist-dialog-option small,
 .playlist-dialog-seed {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .playlist-dialog-feedback {
@@ -121,7 +125,7 @@
   margin: 0;
   padding: 16px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   text-align: center;
 }
 
@@ -134,12 +138,13 @@
   display: grid;
   gap: 6px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
 .playlist-dialog-form label small {
   color: var(--text-faint);
+  font-size: 12px;
   font-weight: 400;
 }
 
@@ -164,7 +169,7 @@
 .playlist-dialog-form select:focus,
 .playlist-dialog-form textarea:focus,
 .playlist-dialog-search:focus-within {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
@@ -175,7 +180,7 @@
 .playlist-dialog-error {
   margin: 0;
   color: var(--danger);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .sr-only {
@@ -218,15 +223,6 @@
 }
 
 @media (max-width: 720px) {
-  .titlebar-status-wrap {
-    display: none;
-  }
-
-  .connection-popover {
-    left: auto;
-    right: 0;
-  }
-
   .library-heading-actions {
     padding-top: 8px;
   }

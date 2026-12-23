@@ -3,8 +3,13 @@
 // must leave "Checking favorites…" instead of waiting forever.
 // Failure modes: a repeated detail cursor replaces the cached full list and
 // calls it fresh; a rejected native section replacement leaves the section
-// missing; a 10,000-song playlist drops a song and caches as complete.
+// missing; a 10,000-song playlist drops a song and caches as complete; a
+// rate-limited or failing Apple answer ends a load or a Play that one more try
+// would have finished, or repeats a change that must be sent once; a list or
+// its offline copy shrinks to its first page, is paged again when unchanged, or
+// is never refreshed; an empty playlist reads as an error, or an error as empty.
 
+import { reloadWithFixtureOptions } from "./e2e-account-session.js";
 import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
@@ -21,6 +26,27 @@ const TEN_THOUSAND_ROW = 10_000;
 const ROAD_PLAYLISTS = 60;
 const FAILED_PAGE_PATH = "playlist-big/tracks?offset=300";
 const CLEANUP_SECTIONS = [BIG_SECTION, REPEATED_SECTION, TEN_THOUSAND_SECTION];
+const RECENT_ADDED_PATH = "library/recently-added";
+const RECENT_SEED = 600;
+const BIG_OFFSET_PATH = "playlist-big/tracks?offset";
+const BIG_OFFSET_REQUESTS = 3;
+const SONG_COUNT = 120;
+const SONGS_PATH = "/v1/me/library/songs";
+const SONGS_PAGE_TWO = "library/songs?offset=100";
+const LARGE_LIBRARY = 50_100;
+const EMPTIED_SECTION = "playlist:saved-playlist-1";
+const BROKEN_SECTION = "playlist:saved-playlist-2";
+const CLEANUP_LISTS = [
+  "songs",
+  "albums",
+  "artists",
+  "recent",
+  EMPTIED_SECTION,
+  BROKEN_SECTION,
+];
+const RECENT_PATH = "/v1/me/recent/played";
+const ARTIST_VIEWS_PATH = "/v1/catalog/us/artists/artist-views";
+const POLISH_PLAYLIST = "pl.polish-fixture";
 const FAVORITES = {
   "library-albums:lib-library-albums-00003": 1,
   "library-albums:lib-library-albums-00044": 1,
@@ -72,6 +98,97 @@ async function waitCacheCount(
     await sleep(pollMs);
   }
   return false;
+}
+
+const staleNote = `[...document.querySelectorAll(".library-stale-note")].some((node) => node.textContent.includes("Refresh failed"))`;
+
+async function open(page, hash) {
+  await page.evaluate(`location.hash = ${q(hash)}; return true;`);
+}
+
+// Leaves a page and comes back, so its loader runs again.
+async function reopen(page, hash) {
+  await open(page, "#/settings");
+  await sleep(200);
+  await open(page, hash);
+}
+
+async function reloadApp(page) {
+  await open(page, "#/home");
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1000);
+  await waitFor(
+    page,
+    "window.__ARLET_E2E_MUSIC__ && document.querySelector('.app-shell .player-bar')",
+    30_000,
+  );
+  // Home reads Recently Played only once the sign-in is ready.
+  return waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.some((request) => request.path === ${q(RECENT_PATH)} && request.completedAt)`,
+    30_000,
+  );
+}
+
+async function clearSection(page, section) {
+  await page.evaluate(`
+    await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
+      scope: ${q(CACHE_SCOPE)},
+      section: ${q(section)},
+    });
+    return true;`);
+}
+
+async function replaceCache(page, section, items, next) {
+  await page.evaluate(`
+    await window.__TAURI_INTERNALS__.invoke("library_cache_replace_section", {
+      scope: ${q(CACHE_SCOPE)},
+      section: ${q(section)},
+      pages: [{ items: ${q(items)}, next: ${q(next ?? null)}, updatedAt: Date.now() }],
+    });
+    return true;`);
+}
+
+// As after an edit on another device: the saved change marker is out of date.
+async function markPlaylistChanged(page, section) {
+  await page.evaluate(`
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const scope = ${q(CACHE_SCOPE)};
+    const section = ${q(section)};
+    const cached = await invoke("library_cache_read_section", { scope, section });
+    const [header, ...rest] = cached.items;
+    await invoke("library_cache_replace_section", {
+      scope,
+      section,
+      pages: [{
+        items: [{ ...header, trackCount: header.trackCount - 1 }, ...rest],
+        updatedAt: cached.updatedAt,
+      }],
+    });
+    return true;`);
+}
+
+async function requestsSince(page, mark, match) {
+  const { requests } = await snapshot(page);
+  return requests.slice(mark).filter(match);
+}
+
+const requestMark = async (page) => (await snapshot(page)).requests.length;
+
+// Moves the wall clock past the age at which a list is refreshed again.
+async function ageClock(page) {
+  await page.evaluate(`
+    window.__ARLET_E2E_CLOCK__ ??= Date.now;
+    const real = window.__ARLET_E2E_CLOCK__;
+    Date.now = () => real() + 16 * 60 * 1000;
+    return true;`);
+}
+
+async function restoreClock(page) {
+  await page.evaluate(`
+    if (window.__ARLET_E2E_CLOCK__) Date.now = window.__ARLET_E2E_CLOCK__;
+    delete window.__ARLET_E2E_CLOCK__;
+    return true;`);
 }
 
 async function toggleFavorites(page) {
@@ -139,12 +256,25 @@ async function runDetailPaging(page, check) {
         updatedAt: Date.now(),
       },
     ]);
-    return { invalid, oversized };`);
+    // The first page is written before the second is refused.
+    const midWrite = await reject([
+      {
+        items: [{ id: "mid-write", type: "library-songs" }],
+        updatedAt: Date.now(),
+      },
+      {
+        cursor: "second",
+        items: [{ id: "x".repeat(2049), type: "library-songs" }],
+        updatedAt: Date.now(),
+      },
+    ]);
+    return { invalid, oversized, midWrite };`);
   const afterReplace = await cacheSectionSummary(page, BIG_SECTION);
   check(
     "a rejected section replace leaves the previous cache intact",
     replaceErrors.invalid?.includes("Library cache") === true &&
       replaceErrors.oversized?.includes("Library cache") === true &&
+      replaceErrors.midWrite?.includes("Library cache") === true &&
       beforeReplace?.count === BIG_ITEM_COUNT &&
       afterReplace?.count === beforeReplace.count &&
       afterReplace?.firstId === beforeReplace.firstId &&
@@ -155,6 +285,8 @@ async function runDetailPaging(page, check) {
 
   await page.evaluate(`location.hash = "#/library/playlists"; return true;`);
   await sleep(200);
+  // An unchanged full list is not paged again, so this one reads as changed.
+  await markPlaylistChanged(page, BIG_SECTION);
   const before = (await snapshot(page)).requests.length;
   await fixtureCall(page, "configure", [
     { failNextLibraryPage: { path: FAILED_PAGE_PATH } },
@@ -219,7 +351,7 @@ async function runDetailPaging(page, check) {
     { failNextLibraryPage: { path: FAILED_PAGE_PATH } },
   ]);
   await page.evaluate(
-    `document.querySelector('button[aria-label="Refresh details"]')?.click(); return true;`,
+    `document.querySelector('button[aria-label="Refresh this page"]')?.click(); return true;`,
   );
   const refreshFailed = await waitFor(
     page,
@@ -274,12 +406,13 @@ async function runRepeatedDetailCursor(page, check) {
 
   await page.evaluate(`location.hash = "#/library/playlists"; return true;`);
   await sleep(200);
+  await markPlaylistChanged(page, REPEATED_SECTION);
   await fixtureCall(page, "configure", [{ repeatPlaylistCursor: true }]);
-  const requestMark = (await snapshot(page)).requests.length;
+  const mark = (await snapshot(page)).requests.length;
   await page.evaluate(`location.hash = "#/playlist/playlist-1"; return true;`);
   const repeatedRequest = await waitFor(
     page,
-    `${FIXTURE}.snapshot().requests.slice(${requestMark}).some((request) => request.path.includes("playlist-1/tracks?offset=4"))`,
+    `${FIXTURE}.snapshot().requests.slice(${mark}).some((request) => request.path.includes("playlist-1/tracks?offset=4"))`,
     15_000,
   );
   const noteShown = await waitFor(
@@ -363,7 +496,67 @@ async function runTenThousandPlaylist(page, check) {
       cached,
     },
   );
+  await checkRowFocus(page, check);
   await fixtureCall(page, "configure", [{ tenThousandPlaylist: false }]);
+}
+
+// Failure modes: virtual rows do not say their place in the whole list; the
+// focused row unmounts when scrolled out of view, or stays after focus leaves.
+async function checkRowFocus(page, check) {
+  const rows = ".library-track-list > li:not([aria-hidden])";
+  const scrollTo = (end) =>
+    page.evaluate(`
+      const scroller = document.querySelector(".content-scroll");
+      scroller.scrollTop = ${end ? "scroller.scrollHeight" : "0"};
+      return true;`);
+  const read = () =>
+    page.evaluate(`
+      const rows = [...document.querySelectorAll(${q(rows)})];
+      const held = window.__ARLET_E2E_ROW__;
+      return {
+        first: Number(rows[0]?.getAttribute("aria-posinset")),
+        last: Number(rows.at(-1)?.getAttribute("aria-posinset")),
+        setsize: Number(rows[0]?.getAttribute("aria-setsize")),
+        mounted: rows.length,
+        heldFocused: held ? document.activeElement === held && held.isConnected : null,
+      };`);
+  // Without this, an unfocused window sends no focus events.
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  try {
+    await scrollTo(false);
+    await waitFor(
+      page,
+      `document.querySelector(${q(rows)})?.getAttribute("aria-posinset") === "1"`,
+      5_000,
+    );
+    await page.evaluate(`
+      window.__ARLET_E2E_ROW__ = document.querySelector(${q(`${rows} .library-track-row`)});
+      window.__ARLET_E2E_ROW__.focus();
+      return true;`);
+    await scrollTo(true);
+    await waitFor(page, `${lastRowNumber} === "${TEN_THOUSAND_ROW}"`, 5_000);
+    await sleep(200);
+    const away = await read();
+    await page.evaluate(`window.__ARLET_E2E_ROW__.blur(); return true;`);
+    const released = await waitFor(
+      page,
+      `!window.__ARLET_E2E_ROW__.isConnected`,
+      5_000,
+    );
+    check(
+      "a focused row stays mounted out of view, and rows say their place",
+      away.heldFocused &&
+        away.first === 1 &&
+        away.last === TEN_THOUSAND_ROW &&
+        away.setsize === TEN_THOUSAND_ROW &&
+        away.mounted < 200 &&
+        released,
+      { ...away, released },
+    );
+  } finally {
+    await scrollTo(false);
+    await page.evaluate(`delete window.__ARLET_E2E_ROW__; return true;`);
+  }
 }
 
 async function runFavoritesFailure(page, check) {
@@ -376,7 +569,8 @@ async function runFavoritesFailure(page, check) {
     page,
     `(() => {
       const button = document.querySelector('button[aria-label="Refresh library"]');
-      return Boolean(button) && !button.disabled;
+      return Boolean(button) && !button.disabled &&
+        button.getAttribute("aria-disabled") !== "true";
     })()`,
     10_000,
   );
@@ -451,11 +645,1053 @@ async function runFavoritesFailure(page, check) {
   );
 }
 
+// Failure modes: one 429 ends the load with "Refresh failed"; Retry-After is
+// ignored and Apple is asked again too soon.
+async function runRateLimitedPage(page, check) {
+  // Neither the cache nor the running app may still hold the full list.
+  await clearSection(page, BIG_SECTION);
+  await reloadApp(page);
+  const mark = (await snapshot(page)).requests.length;
+  // Two seconds, so the header is told apart from the one-second default.
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        { path: FAILED_PAGE_PATH, status: 429, retryAfter: 2, times: 1 },
+      ],
+    },
+  ]);
+  await page.evaluate(
+    `location.hash = "#/playlist/playlist-big"; return true;`,
+  );
+  const fullCached = await waitCacheCount(
+    page,
+    BIG_SECTION,
+    BIG_ITEM_COUNT,
+    20_000,
+  );
+  const fullLoaded = await waitFor(
+    page,
+    `${lastRowNumber} === "${PLAY_LIMIT}"`,
+    10_000,
+  );
+  const trace = await snapshot(page);
+  const attempts = trace.requests
+    .slice(mark)
+    .filter((request) => request.path.includes(FAILED_PAGE_PATH));
+  const waitedMs =
+    attempts.length === 2
+      ? attempts[1].startedAt - attempts[0].startedAt
+      : null;
+  const failedNote = await page.evaluate(
+    `return [...document.querySelectorAll(".library-stale-note")].some((node) => node.textContent.includes("Refresh failed"));`,
+  );
+  check(
+    "a library page answered 429 once loads after the Retry-After wait",
+    fullCached &&
+      fullLoaded &&
+      trace.failPathHits.length === 1 &&
+      attempts.length === 2 &&
+      waitedMs >= 1900 &&
+      !failedNote,
+    {
+      fullCached,
+      fullLoaded,
+      hits: trace.failPathHits,
+      attempts: attempts.length,
+      waitedMs,
+      failedNote,
+    },
+  );
+}
+
+// Failure modes: a refused change is sent a second time, so Apple can apply it
+// twice; the refusal is reported as success, or not reported at all.
+async function runRateLimitedPost(page, check) {
+  // A catalog song no other scenario adds; the app remembers what it added.
+  await fixtureCall(page, "selectContext", ["top-3"]);
+  const menuShown = await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="add-to-library"]')`,
+    10_000,
+  );
+  const mark = (await snapshot(page)).requests.length;
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [
+        {
+          path: "/v1/me/library",
+          method: "POST",
+          status: 429,
+          retryAfter: 1,
+          times: 1,
+        },
+      ],
+    },
+  ]);
+  await page.evaluate(
+    `document.querySelector('.context-menu [data-menu-item="add-to-library"]')?.click(); return true;`,
+  );
+  const reported = await waitFor(
+    page,
+    `document.querySelector(".action-toast:not(.action-toast-success)")`,
+    10_000,
+  );
+  // Longer than a read would wait before trying again.
+  await sleep(2500);
+  const trace = await snapshot(page);
+  const posts = trace.requests
+    .slice(mark)
+    .filter(
+      (request) =>
+        request.method === "POST" && request.path === "/v1/me/library",
+    );
+  const claimedSuccess = await page.evaluate(
+    `return document.body.textContent.includes("Added to your library.");`,
+  );
+  check(
+    "a change answered 429 is sent once and its failure is shown",
+    menuShown &&
+      reported &&
+      posts.length === 1 &&
+      trace.failPathHits.length === 1 &&
+      !claimedSuccess,
+    {
+      menuShown,
+      reported,
+      posts: posts.length,
+      hits: trace.failPathHits,
+      claimedSuccess,
+    },
+  );
+}
+
+// Failure modes: one failed song lookup fails the whole Play; with the lookup
+// failing twice, the single timed retry is missing and nothing starts.
+async function runPlayDuringOutage(page, check, times, name) {
+  await page.evaluate(`location.hash = "#/library/playlists"; return true;`);
+  await sleep(200);
+  await page.evaluate(`location.hash = "#/playlist/playlist-1"; return true;`);
+  const rowsReady = await waitFor(
+    page,
+    // The cache count includes the playlist itself; the last row number does not.
+    `document.querySelectorAll(".library-track-row").length === ${Number(REPEATED_ROW)}`,
+    15_000,
+  );
+  await fixtureCall(page, "configure", [
+    {
+      failPaths: [{ path: "/v1/catalog/us/songs?ids=", status: 503, times }],
+    },
+  ]);
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[2]?.click(); return true;`,
+  );
+  const started = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().queue.activeId === "song-c" && document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+    15_000,
+  );
+  const trace = await snapshot(page);
+  check(name, rowsReady && started && trace.failPathHits.length === times, {
+    rowsReady,
+    started,
+    hits: trace.failPathHits,
+  });
+}
+
+// Failure modes: every visit downloads all of an unchanged playlist again;
+// leaving the page does not stop the paging, or stopping writes a partial list.
+async function runPlaylistRevisit(page, check) {
+  // One full read first, so the saved list and its marker are current.
+  await reopen(page, "#/playlist/playlist-big");
+  await sleep(3000);
+  await open(page, "#/library/playlists");
+  await sleep(200);
+  const mark = await requestMark(page);
+  await open(page, "#/playlist/playlist-big");
+  const firstRead = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.slice(${mark}).some((request) => request.path === "/v1/me/library/playlists/playlist-big/tracks" && request.completedAt)`,
+    15_000,
+  );
+  await sleep(1000);
+  const later = await requestsSince(page, mark, (request) =>
+    request.path.includes(BIG_OFFSET_PATH),
+  );
+  const full = await waitFor(
+    page,
+    `${lastRowNumber} === "${PLAY_LIMIT}"`,
+    5_000,
+  );
+  check(
+    "reopening an unchanged long playlist reads its first page only",
+    firstRead && full && later.length === 0,
+    { firstRead, full, laterPages: later.length },
+  );
+
+  await open(page, "#/library/playlists");
+  await markPlaylistChanged(page, BIG_SECTION);
+  await fixtureCall(page, "configure", [
+    { delayPaths: [BIG_OFFSET_PATH], delayMs: 1500 },
+  ]);
+  const leaveMark = await requestMark(page);
+  await open(page, "#/playlist/playlist-big");
+  const paging = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.slice(${leaveMark}).some((request) => request.path.includes(${q(BIG_OFFSET_PATH)}))`,
+    15_000,
+  );
+  await open(page, "#/library/playlists");
+  await sleep(2500);
+  const afterLeave = await requestsSince(page, leaveMark, (request) =>
+    request.path.includes(BIG_OFFSET_PATH),
+  );
+  const cacheKept = (await cacheCount(page, BIG_SECTION)) === BIG_ITEM_COUNT;
+  await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+  const backMark = await requestMark(page);
+  await open(page, "#/playlist/playlist-big");
+  const reread = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.slice(${backMark}).filter((request) => request.path.includes(${q(BIG_OFFSET_PATH)}) && request.completedAt).length === ${BIG_OFFSET_REQUESTS}`,
+    20_000,
+  );
+  check(
+    "leaving a playlist stops its paging, and reopening it loads every page",
+    paging && afterLeave.length === 1 && cacheKept && reread,
+    { paging, pagesAfterLeave: afterLeave.length, cacheKept, reread },
+  );
+}
+
+// Failure modes: a refresh shows or saves page 1 of a longer list; a failed
+// later page loses the list; a failed or old refresh is never tried again; a
+// song that sorts past page 1 is missing after Add to library.
+async function runSectionRefresh(page, check) {
+  const songsReady = () =>
+    waitFor(page, `${lastRowNumber} === "${SONG_COUNT}"`, 15_000);
+  const configure = (extra = {}) =>
+    fixtureCall(page, "configure", [{ libraryView: true, ...extra }]);
+  const pageTwo = (mark) =>
+    waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${mark}).some((request) => request.path.includes(${q(SONGS_PAGE_TWO)}) && request.completedAt)`,
+      15_000,
+    );
+  const state = async () => {
+    // The windowed rows render a frame after the scroll.
+    await page.evaluate(`return ${lastRowNumber};`);
+    await sleep(200);
+    return {
+      rows: await page.evaluate(`return ${lastRowNumber};`),
+      cached: await cacheCount(page, "songs"),
+    };
+  };
+  const whole = ({ rows, cached }) =>
+    rows === String(SONG_COUNT) && cached === SONG_COUNT;
+
+  await clearSection(page, "songs");
+  await reloadApp(page);
+  await configure();
+  await open(page, "#/library/songs");
+  // Scrolling to the end loads the second page.
+  const loaded =
+    (await songsReady()) &&
+    (await waitCacheCount(page, "songs", SONG_COUNT, 15_000));
+
+  await reloadApp(page);
+  await configure({ delayPaths: [SONGS_PAGE_TWO], delayMs: 2000 });
+  await open(page, "#/library/songs");
+  const asked = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.some((request) => request.path.includes(${q(SONGS_PAGE_TWO)}))`,
+    15_000,
+  );
+  const during = await state();
+  const reloaded = await pageTwo(0);
+  await sleep(500);
+  const after = await state();
+  check(
+    "a multi-page Songs list keeps its rows and saved copy through a reload",
+    loaded && asked && reloaded && whole(during) && whole(after),
+    { loaded, asked, reloaded, during, after },
+  );
+  await configure({ delayPaths: [], delayMs: 800 });
+
+  await configure({ failNextLibraryPage: { path: SONGS_PAGE_TWO } });
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Refresh library"]')?.click(); return true;`,
+  );
+  const noted = await waitFor(page, staleNote, 10_000);
+  const failed = await state();
+  check(
+    "a refresh whose second page fails keeps the list and its saved copy",
+    noted && whole(failed),
+    { noted, ...failed },
+  );
+
+  const retryMark = await requestMark(page);
+  await reopen(page, "#/library/songs");
+  const retried = await pageTwo(retryMark);
+  const cleared = await waitFor(page, `!(${staleNote})`, 10_000);
+  const quickMark = await requestMark(page);
+  await reopen(page, "#/library/songs");
+  await sleep(1000);
+  const quick = await requestsSince(page, quickMark, (request) =>
+    request.path.startsWith(SONGS_PATH),
+  );
+  check(
+    "a failed refresh is tried again on the next visit, a good one is not",
+    retried && cleared && quick.length === 0,
+    { retried, cleared, quickRequests: quick.length },
+  );
+
+  try {
+    await ageClock(page);
+    const ageMark = await requestMark(page);
+    await reopen(page, "#/library/songs");
+    const refreshed = await pageTwo(ageMark);
+    await sleep(500);
+    const aged = await state();
+    check(
+      "a section reopened after 15 minutes refreshes every page in place",
+      refreshed && whole(aged),
+      { refreshed, ...aged },
+    );
+  } finally {
+    await restoreClock(page);
+  }
+
+  // The saved list predates ten songs, which sort onto page 2.
+  const saved = await page.evaluate(`
+    const cached = await window.__TAURI_INTERNALS__.invoke(
+      "library_cache_read_section",
+      { scope: ${q(CACHE_SCOPE)}, section: "songs" },
+    );
+    return cached.items.slice(0, ${SONG_COUNT - 10});`);
+  await replaceCache(page, "songs", saved);
+  await reloadApp(page);
+  await configure();
+  await fixtureCall(page, "selectContext", ["top-3"]);
+  const menu = await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="add-to-library"]')`,
+    10_000,
+  );
+  await page.evaluate(
+    `document.querySelector('.context-menu [data-menu-item="add-to-library"]')?.click(); return true;`,
+  );
+  const grown = await waitCacheCount(page, "songs", SONG_COUNT, 15_000);
+  const summary = await cacheSectionSummary(page, "songs");
+  check(
+    "after Add to library, a song that sorts past page 1 is in the list",
+    menu && grown && summary?.lastId === "lv-song-00119",
+    { menu, grown, summary },
+  );
+}
+
+// Failure modes: the list end is reached while a refresh is still saving, and
+// that call is dropped, so page two never loads; or it is asked for twice.
+async function runLoadMoreDuringSave(page, check) {
+  await clearSection(page, "songs");
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [{ libraryView: true }]);
+  try {
+    // Holds the save of the refreshed list, as a slow disk would.
+    await page.evaluate(`
+      const real = window.fetch;
+      window.__ARLET_E2E_UNPATCH__ = () => { window.fetch = real; };
+      window.fetch = async (input, init) => {
+        const url = String(input?.url ?? input);
+        if (url.includes("library_cache_replace_section")) {
+          window.__ARLET_E2E_SAVE_HELD__ = true;
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+        }
+        return real.call(window, input, init);
+      };
+      return true;`);
+    const mark = await requestMark(page);
+    await open(page, "#/library/songs");
+    const complete = await waitFor(
+      page,
+      `${lastRowNumber} === "${SONG_COUNT}"`,
+      15_000,
+    );
+    const held = await page.evaluate(
+      "return window.__ARLET_E2E_SAVE_HELD__ === true;",
+    );
+    const asked = await requestsSince(page, mark, (request) =>
+      request.path.includes(SONGS_PAGE_TWO),
+    );
+    check(
+      "the list end reached while a refresh saves loads the next page once",
+      held && complete && asked.length === 1,
+      { held, complete, pageTwoRequests: asked.length },
+    );
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_UNPATCH__?.();
+      delete window.__ARLET_E2E_UNPATCH__;
+      delete window.__ARLET_E2E_SAVE_HELD__;
+      return true;`);
+  }
+}
+
+// Failure modes: paging stops at 50,000; the cache drops its first pages.
+async function runLargeLibrary(page, check) {
+  const seed = Array.from({ length: 101 }, (_, index) => ({
+    id: `lib-library-albums-${String(index).padStart(5, "0")}`,
+    type: "library-albums",
+    title: `Saved album ${index + 1}`,
+  }));
+  await replaceCache(
+    page,
+    "albums",
+    seed,
+    "/v1/me/library/albums?offset=101&limit=100",
+  );
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [{ librarySize: LARGE_LIBRARY }]);
+  await open(page, "#/library/albums");
+  const complete = await waitCacheCount(
+    page,
+    "albums",
+    LARGE_LIBRARY,
+    120_000,
+    3000,
+  );
+  const summary = await cacheSectionSummary(page, "albums");
+  check(
+    "a library over 50,000 loads and saves every page, first one included",
+    complete &&
+      summary?.firstId === "lib-library-albums-00000" &&
+      summary.lastId === "lib-library-albums-50099" &&
+      summary.next === null,
+    { complete, summary },
+  );
+}
+
+// Failure modes: an empty playlist shows an error or keeps its removed songs;
+// another failure reads as an empty playlist.
+async function runEmptiedPlaylist(page, check) {
+  const ids = await page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const create = async (name) => {
+      const response = await api.music("/v1/me/library/playlists", undefined, {
+        fetchOptions: {
+          method: "POST",
+          body: JSON.stringify({ attributes: { name } }),
+        },
+      });
+      return response.data.data[0].id;
+    };
+    return [await create("Emptied"), await create("Broken")];`);
+  await replaceCache(page, EMPTIED_SECTION, [
+    { id: ids[0], type: "library-playlists", title: "Emptied", trackCount: 1 },
+    { id: "gone-1", type: "library-songs", title: "Removed Song" },
+  ]);
+  await clearSection(page, BROKEN_SECTION);
+  await fixtureCall(page, "configure", [
+    {
+      emptyTracks404: true,
+      // Twice: a read answered 500 is sent once more.
+      failPaths: [{ path: `${ids[1]}/tracks`, status: 500, times: 2 }],
+    },
+  ]);
+  // The whole-page state has an h1; under a header it is an h2.
+  const emptyTitle = `document.querySelector(".empty-state h1, .empty-state h2")?.textContent`;
+  await open(page, `#/playlist/${ids[0]}`);
+  const nothing = await waitFor(
+    page,
+    `${emptyTitle} === "Nothing here yet"`,
+    15_000,
+  );
+  const removed = await waitCacheCount(page, EMPTIED_SECTION, 1, 10_000);
+  const noNote = !(await page.evaluate(`return ${staleNote};`));
+  check(
+    "an emptied playlist shows Nothing here yet and drops its saved songs",
+    nothing && removed && noNote,
+    { nothing, removed, noNote },
+  );
+
+  await open(page, `#/playlist/${ids[1]}`);
+  const kept = await waitFor(
+    page,
+    `${emptyTitle} === "Playlist could not be loaded"`,
+    15_000,
+  );
+  check("a playlist whose songs answer 500 keeps its error", kept, { kept });
+}
+
+// Failure modes: Recently Played leaves out library albums; Home is never read
+// again in a long session, or is read on every visit.
+async function runHomeRefresh(page, check) {
+  await reloadApp(page);
+  const recent = `${FIXTURE}.snapshot().requests.filter((request) => request.path === ${q(RECENT_PATH)})`;
+  const first = await waitFor(page, `${recent}.length >= 1`, 15_000);
+  const types = await page.evaluate(
+    `return String(${recent}[0]?.query?.types ?? "");`,
+  );
+  await sleep(1000);
+  const mark = await requestMark(page);
+  await reopen(page, "#/home");
+  await sleep(1000);
+  const quick = await requestsSince(
+    page,
+    mark,
+    (request) => request.path === RECENT_PATH,
+  );
+  let aged = false;
+  try {
+    await ageClock(page);
+    const ageMark = await requestMark(page);
+    await reopen(page, "#/home");
+    aged = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${ageMark}).some((request) => request.path === ${q(RECENT_PATH)})`,
+      10_000,
+    );
+  } finally {
+    await restoreClock(page);
+  }
+  check(
+    "Home asks for library albums and refreshes only after 15 minutes",
+    first &&
+      types.split(",").includes("library-albums") &&
+      quick.length === 0 &&
+      aged,
+    { first, types, quickRequests: quick.length, aged },
+  );
+}
+
+// Failure modes: a failed read with extras is sent again whatever the answer;
+// a refused extra takes the page down with it.
+async function runViewsRetry(page, check) {
+  const attempts = async (status) => {
+    await reloadApp(page);
+    await fixtureCall(page, "configure", [
+      { failPaths: [{ path: ARTIST_VIEWS_PATH, status, times: 1 }] },
+    ]);
+    const mark = await requestMark(page);
+    await open(page, "#/artist/artist-views?source=catalog");
+    await waitFor(
+      page,
+      `${FIXTURE}.snapshot().failPathHits.length === 1`,
+      15_000,
+    );
+    await sleep(1500);
+    const sent = await requestsSince(
+      page,
+      mark,
+      (request) => request.path === ARTIST_VIEWS_PATH,
+    );
+    return sent.length;
+  };
+  const afterForbidden = await attempts(403);
+  const afterRefusal = await attempts(400);
+  check(
+    "a read with extras is retried without them only after 400 or 404",
+    afterForbidden === 1 && afterRefusal === 2,
+    { afterForbidden, afterRefusal },
+  );
+}
+
+// Failure modes: track bodies sent beside the identifiers are not found, so
+// the tracks are asked for a second time.
+async function runIncludedTracks(page, check) {
+  await reloadApp(page);
+  const path = `/v1/catalog/us/playlists/${POLISH_PLAYLIST}`;
+  try {
+    await page.evaluate(`
+      const api = window.MusicKit.getInstance().api;
+      const real = api.music;
+      window.__ARLET_E2E_UNPATCH__ = () => { api.music = real; };
+      api.music = async (path, query, options) => {
+        const response = await real.call(api, path, query, options);
+        if (String(path) === ${q(path)} && query?.include) {
+          const tracks = response.data.data[0].relationships.tracks;
+          response.data.included = tracks.data;
+          tracks.data = tracks.data.map(({ id, type }) => ({ id, type }));
+        }
+        return response;
+      };
+      return true;`);
+    const mark = await requestMark(page);
+    await open(page, `#/playlist/${POLISH_PLAYLIST}?source=catalog`);
+    const listed = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${mark}).some((request) => request.path === ${q(path)} && request.completedAt) && document.querySelectorAll(".library-track-row").length > 0`,
+      15_000,
+    );
+    await sleep(500);
+    const extra = await requestsSince(page, mark, (request) =>
+      request.path.startsWith(`${path}/tracks`),
+    );
+    check(
+      "track bodies in included are read without a second request",
+      listed && extra.length === 0,
+      { listed, extraRequests: extra.length },
+    );
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_UNPATCH__?.();
+      delete window.__ARLET_E2E_UNPATCH__;
+      return true;`);
+  }
+}
+
+// Failure modes: one failed id chunk drops what the other chunks answered, so a
+// found playlist is asked for again on its own.
+async function runPartialPlaylistLookup(page, check) {
+  const known = "pl.e2e-known";
+  const unknown = Array.from({ length: 25 }, (_, index) => `pl.e2e-${index}`);
+  const saved = await page.evaluate(
+    `return (await window.__TAURI_INTERNALS__.invoke("load_pins")) ?? null;`,
+  );
+  const pin = async (id) => {
+    await fixtureCall(page, "selectContext", [
+      { id, kind: "playlist", source: "catalog" },
+    ]);
+    const item = `document.querySelector('.context-menu [data-menu-item="pin-playlist"]')`;
+    await waitFor(page, item, 5_000);
+    await page.evaluate(`${item}?.click(); return true;`);
+    await sleep(100);
+  };
+  try {
+    // Catalog ids go 25 to a request, so a 26th pin makes a second one.
+    await page.evaluate(`
+      const api = window.MusicKit.getInstance().api;
+      const real = api.music;
+      window.__ARLET_E2E_UNPATCH__ = () => { api.music = real; };
+      const calls = (window.__ARLET_E2E_PINS__ = { batches: [], single: [] });
+      const playlist = {
+        id: ${q(known)},
+        type: "playlists",
+        attributes: { name: "Known Playlist" },
+      };
+      const refuse = (status) =>
+        Object.assign(new Error(String(status)), { data: { status } });
+      api.music = async (path, query, options) => {
+        const text = String(path);
+        if (!text.startsWith("/v1/catalog/us/playlists")) {
+          return real.call(api, path, query, options);
+        }
+        if (query?.ids === undefined) {
+          const id = text.split("/").pop();
+          calls.single.push(id);
+          if (id !== playlist.id) throw refuse(404);
+          return { data: { data: [playlist] } };
+        }
+        const ids = String(query.ids).split(",");
+        calls.batches.push(ids.length);
+        if (calls.failFull && ids.length === 25) throw refuse(403);
+        const data = ids.includes(playlist.id) ? [playlist] : [];
+        return { data: { data } };
+      };
+      return true;`);
+    for (const id of unknown) await pin(id);
+    await sleep(1000);
+    await page.evaluate(`
+      Object.assign(window.__ARLET_E2E_PINS__, {
+        batches: [], single: [], failFull: true,
+      });
+      return true;`);
+    await pin(known);
+    const named = await waitFor(
+      page,
+      `String(await window.__TAURI_INTERNALS__.invoke("load_pins")).includes("Known Playlist")`,
+      15_000,
+    );
+    await sleep(500);
+    const calls = await page.evaluate("return window.__ARLET_E2E_PINS__;");
+    check(
+      "one failed id chunk keeps the playlists the other chunks found",
+      named &&
+        calls.batches.length === 2 &&
+        calls.single.length === unknown.length &&
+        !calls.single.includes(known),
+      { named, ...calls },
+    );
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_UNPATCH__?.();
+      delete window.__ARLET_E2E_UNPATCH__;
+      delete window.__ARLET_E2E_PINS__;
+      await window.__TAURI_INTERNALS__.invoke("save_pins", {
+        json: ${q(saved ?? '{"schemaVersion":1,"pins":[]}')},
+      });
+      return true;`);
+    // The pins just made are still in the app's memory.
+    await reloadApp(page);
+  }
+}
+
+const rowSelector = ".library-track-list > li:not([aria-hidden])";
+
+// Failure modes: a failed detail load reads as "Nothing here yet"; Try again
+// drops focus, or is disabled so focus leaves it; an hour-long song reads as
+// more than sixty minutes.
+async function runDetailFailure(page, check) {
+  await clearSection(page, REPEATED_SECTION);
+  await reloadApp(page);
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  // The header of the failed page comes from this list row. Home and the
+  // sidebar can show the same playlist before the list itself has loaded.
+  await open(page, "#/library/playlists");
+  const inList = await waitFor(
+    page,
+    `document.querySelector('.playlist-tree [data-context-id="playlist-1"]') &&
+      !document.querySelector(".content-scroll .skeleton-status") &&
+      !document.querySelector('button[aria-label="Refresh library"][aria-disabled="true"]')`,
+    15_000,
+  );
+  await fixtureCall(page, "configure", [
+    // Twice: a read answered 500 is sent once more.
+    { failPaths: [{ path: "playlist-1/tracks", status: 500, times: 2 }] },
+  ]);
+  await open(page, "#/playlist/playlist-1");
+  const view = `return {
+    h1: [...document.querySelectorAll(".content-scroll h1")].map((node) => node.textContent.trim()),
+    h2: document.querySelector(".empty-state h2")?.textContent ?? null,
+    nothing: document.querySelector(".content-scroll")?.textContent.includes("Nothing here yet") ?? null,
+    rows: document.querySelectorAll(${q(rowSelector)}).length,
+    focused: document.activeElement?.tagName ?? null,
+    busy: document.activeElement?.getAttribute("aria-disabled") ?? null,
+  };`;
+  const button = `document.querySelector(".content-scroll .empty-action button")`;
+  const shown = await waitFor(page, button, 15_000);
+  const failed = await page.evaluate(view);
+  check(
+    "a playlist whose songs fail shows the error under its header, not empty",
+    inList &&
+      shown &&
+      failed.h1.join() === "Fixture Playlist" &&
+      failed.h2 === "Playlist could not be loaded" &&
+      failed.nothing === false,
+    { inList, ...failed },
+  );
+
+  await fixtureCall(page, "configure", [
+    { delayPaths: ["playlist-1/tracks"], delayMs: 1500 },
+  ]);
+  await page.evaluate(`${button}.focus(); ${button}.click(); return true;`);
+  const waiting = await waitFor(
+    page,
+    `${button}?.getAttribute("aria-disabled") === "true"`,
+    5_000,
+  );
+  const during = await page.evaluate(view);
+  const listed = await waitFor(
+    page,
+    `document.querySelector(${q(rowSelector)}) && document.activeElement?.tagName === "H1"`,
+    15_000,
+  );
+  const retried = await page.evaluate(view);
+  check(
+    "Try again keeps focus while it runs, then hands it to the heading",
+    waiting && during.busy === "true" && listed && retried.rows > 0,
+    { waiting, during, retried },
+  );
+  await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+
+  try {
+    await page.evaluate(`
+      const api = window.MusicKit.getInstance().api;
+      const real = api.music;
+      window.__ARLET_E2E_UNPATCH__ = () => { api.music = real; };
+      api.music = async (path, query, options) => {
+        const response = await real.call(api, path, query, options);
+        if (!String(path).includes("playlist-1/tracks")) return response;
+        const data = response.data.data.map((item, index) =>
+          index
+            ? item
+            : { ...item, attributes: { ...item.attributes, durationInMillis: 3723000 } },
+        );
+        return { ...response, data: { ...response.data, data } };
+      };
+      return true;`);
+    await page.evaluate(
+      `document.querySelector('button[aria-label="Refresh this page"]')?.click(); return true;`,
+    );
+    const long = await waitFor(
+      page,
+      `document.querySelector(".library-track-list .library-row-duration")?.textContent.trim() === "1:02:03"`,
+      15_000,
+    );
+    check("a song over an hour reads as h:mm:ss", long, { long });
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_UNPATCH__?.();
+      delete window.__ARLET_E2E_UNPATCH__;
+      return true;`);
+  }
+}
+
+// Failure modes: the page is titled with Apple's raw id, or reads as empty,
+// while it loads; an unplayable row is not marked; two copies of a song select
+// as one, a Shift range starts at the other copy, or an unselected copy offers
+// the selection's menu.
+async function runDetailRows(page, check) {
+  await clearSection(page, BIG_SECTION);
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [
+    {
+      bigPlaylistDuplicate: { from: 3, to: 5 },
+      delayPaths: ["playlist-big"],
+      delayMs: 1500,
+    },
+  ]);
+  try {
+    await page.evaluate(`
+      const seen = (window.__ARLET_E2E_TITLES__ = { titles: [], empty: false });
+      const observer = new MutationObserver(() => {
+        const title = document.querySelector(".content-scroll h1")?.textContent.trim();
+        if (title && !seen.titles.includes(title)) seen.titles.push(title);
+        if (document.querySelector(".content-scroll")?.textContent.includes("Nothing here yet")) {
+          seen.empty = true;
+        }
+      });
+      observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+      window.__ARLET_E2E_UNPATCH__ = () => observer.disconnect();
+      return true;`);
+    await open(page, "#/playlist/playlist-big");
+    const listed = await waitFor(
+      page,
+      `document.querySelectorAll(${q(rowSelector)}).length > 8`,
+      20_000,
+    );
+    const seen = await page.evaluate("return window.__ARLET_E2E_TITLES__;");
+    check(
+      "a loading playlist never shows its id or an empty state",
+      listed && !seen.titles.includes("playlist-big") && !seen.empty,
+      { listed, ...seen },
+    );
+
+    const playable = await page.evaluate(`
+      return [...document.querySelectorAll(${q(`${rowSelector} .song-row-shell`)})]
+        .slice(0, 3)
+        .map((row) => row.getAttribute("data-context-playable"));`);
+    check(
+      "a row that cannot play is marked for the menu",
+      playable.join() === ",false,",
+      { playable },
+    );
+    const unnamed = await page.evaluate(`
+      return {
+        images: document.querySelectorAll('.library-track-list [role="img"][aria-label=""]').length,
+        groups: document.querySelectorAll(".song-row-actions[aria-label]").length,
+      };`);
+    check(
+      "song rows have no empty image label or unnamed labelled group",
+      unnamed.images === 0 && unnamed.groups === 0,
+      unnamed,
+    );
+
+    const row = (place) =>
+      `document.querySelector('.library-track-list > li[aria-posinset="${place}"] .library-track-row')`;
+    const press = (place, type, keys) =>
+      page.evaluate(`
+        ${row(place)}.dispatchEvent(new MouseEvent(${q(type)}, {
+          bubbles: true, cancelable: true, clientX: 300, clientY: 300, ...${q(keys)},
+        }));
+        return true;`);
+    const selected = () =>
+      page.evaluate(`
+        return [...document.querySelectorAll(".library-track-list > li.is-selected")]
+          .map((node) => Number(node.getAttribute("aria-posinset")));`);
+    const escape = (target) =>
+      page.evaluate(`
+        ${target}?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        return true;`);
+    const menuText = async (place) => {
+      await press(place, "contextmenu", {});
+      const item = `document.querySelector('.context-menu [data-menu-item="play-next"]')`;
+      await waitFor(page, item, 5_000);
+      const text = await page.evaluate(
+        `return ${item}?.textContent.trim() ?? null;`,
+      );
+      await escape(`document.querySelector(".context-menu")`);
+      await waitFor(page, `!document.querySelector(".context-menu")`, 5_000);
+      return text;
+    };
+    const ids = await page.evaluate(
+      `return [4, 6].map((place) => document.querySelector('.library-track-list > li[aria-posinset="' + place + '"] .song-row-shell')?.getAttribute("data-context-id"));`,
+    );
+    await press(6, "click", { ctrlKey: true });
+    await sleep(100);
+    const one = await selected();
+    await press(8, "click", { shiftKey: true });
+    await sleep(100);
+    const range = await selected();
+    const otherCopy = await menuText(4);
+    const ownCopy = await menuText(6);
+    await escape(row(6));
+    await sleep(100);
+    const cleared = await selected();
+    check(
+      "two copies of a song select by row",
+      ids[0] === ids[1] &&
+        one.join() === "6" &&
+        range.join() === "6,7,8" &&
+        !otherCopy?.includes("songs") &&
+        ownCopy?.includes("3 songs") &&
+        cleared.length === 0,
+      { ids, one, range, otherCopy, ownCopy, cleared },
+    );
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_UNPATCH__?.();
+      delete window.__ARLET_E2E_UNPATCH__;
+      delete window.__ARLET_E2E_TITLES__;
+      return true;`);
+    await clearSection(page, BIG_SECTION);
+  }
+}
+
+// Failure modes: Recently Added mounts every card of a large list; "Updating…"
+// shows with no refresh running, or stays after it; a failed refresh reads as
+// "Load more" failing, or drops the saved list.
+async function runRecentlyAdded(page, check) {
+  const items = Array.from({ length: RECENT_SEED }, (_, index) => ({
+    id: `recent-seed-${index}`,
+    type: "library-albums",
+    title: `Recent album ${index + 1}`,
+  }));
+  const view = `return (() => {
+    const section = document.querySelector('section[aria-label="Recently added collections"]');
+    return {
+      cards: section?.querySelectorAll(".library-card").length ?? 0,
+      setsize: section?.querySelector('[role="listitem"]')?.getAttribute("aria-setsize") ?? null,
+      badge: document.querySelector(".library-source-badge")?.textContent.trim() ?? null,
+      note: document.querySelector(".library-stale-note")?.textContent.trim() ?? null,
+    };
+  })();`;
+  const badge = `document.querySelector(".library-source-badge")?.textContent.trim()`;
+
+  await replaceCache(page, "recent", items);
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [
+    { delayPaths: [RECENT_ADDED_PATH], delayMs: 4000 },
+  ]);
+  await open(page, "#/library/recent");
+  await waitFor(page, `${badge} === "Updating…"`, 5_000);
+  const during = await page.evaluate(view);
+  const settled = await waitFor(page, `${badge} !== "Updating…"`, 15_000);
+  const after = await page.evaluate(view);
+  check(
+    "a large Recently Added list mounts a window, and says Updating… only while it refreshes",
+    during.badge === "Updating…" &&
+      during.cards > 0 &&
+      during.cards < 200 &&
+      during.setsize === String(RECENT_SEED) &&
+      settled &&
+      after.badge !== "Updating…",
+    { during, after },
+  );
+
+  await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+  await replaceCache(page, "recent", items);
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [
+    { failPaths: [{ path: RECENT_ADDED_PATH, status: 500, times: 2 }] },
+  ]);
+  await open(page, "#/library/recent");
+  await waitFor(page, staleNote, 15_000);
+  const failed = await page.evaluate(view);
+  check(
+    "a failed refresh keeps the saved list, marked Cached, and says so",
+    failed.note?.startsWith("Refresh failed. Showing saved data.") &&
+      failed.badge === "Cached" &&
+      failed.setsize === String(RECENT_SEED),
+    failed,
+  );
+}
+
+// Failure modes: an empty section is called an empty library.
+async function runEmptySection(page, check) {
+  await clearSection(page, "artists");
+  await reloadApp(page);
+  try {
+    await page.evaluate(`
+      const api = window.MusicKit.getInstance().api;
+      const real = api.music;
+      window.__ARLET_E2E_UNPATCH__ = () => { api.music = real; };
+      api.music = async (path, query, options) =>
+        String(path).startsWith("/v1/me/library/artists")
+          ? { data: { data: [] } }
+          : real.call(api, path, query, options);
+      return true;`);
+    await open(page, "#/library/artists");
+    const title = `document.querySelector(".content-scroll .empty-state h2")?.textContent`;
+    const named = await waitFor(page, `${title} === "No artists yet"`, 15_000);
+    check("an empty section is named", named, {
+      title: await page.evaluate(`return ${title} ?? null;`),
+    });
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_UNPATCH__?.();
+      delete window.__ARLET_E2E_UNPATCH__;
+      return true;`);
+  }
+}
+
+// Failure modes: the shared album grid is not a list, or its cards are not
+// items of it.
+async function runShelfList(page, check) {
+  await open(page, "#/label/rl-fixture-1");
+  const cards = `document.querySelectorAll('.library-card-grid[role="list"] > [role="listitem"]')`;
+  await waitFor(page, `${cards}.length > 0`, 15_000);
+  const grid = await page.evaluate(`
+    return {
+      items: ${cards}.length,
+      cards: document.querySelectorAll(".content-scroll .library-card-grid .library-card").length,
+    };`);
+  check(
+    "album shelf grids are lists of their cards",
+    grid.items > 0 && grid.items === grid.cards,
+    grid,
+  );
+}
+
+// Failure modes: an offline detail page asks for a sign-in; the signed-out or
+// offline state has no h1.
+async function runSignedOutDetail(page, check) {
+  const state = `return {
+    h1: [...document.querySelectorAll(".content-scroll h1")].map((node) => node.textContent.trim()),
+    buttons: [...document.querySelectorAll(".content-scroll .empty-action button")].map((node) => node.textContent.trim()),
+  };`;
+  const titled = (title) =>
+    `document.querySelector(".content-scroll h1")?.textContent.trim() === ${q(title)}`;
+  try {
+    await reloadWithFixtureOptions(page, { startUnauthorized: true });
+    await open(page, "#/album/album-1");
+    await waitFor(page, titled("Sign in to open this library item"), 15_000);
+    const signedOut = await page.evaluate(state);
+    await page.evaluate(
+      `Object.defineProperty(navigator, "onLine", { configurable: true, get: () => false }); window.dispatchEvent(new Event("offline")); return true;`,
+    );
+    await waitFor(page, titled("You're offline"), 5_000);
+    const offline = await page.evaluate(state);
+    check(
+      "a detail page has an h1 signed out, and says offline before asking for a sign-in",
+      signedOut.h1.join() === "Sign in to open this library item" &&
+        signedOut.buttons.includes("Sign in") &&
+        offline.h1.join() === "You're offline" &&
+        !offline.buttons.includes("Sign in"),
+      { signedOut, offline },
+    );
+  } finally {
+    await page.evaluate(
+      `delete navigator.onLine; window.dispatchEvent(new Event("online")); return true;`,
+    );
+    await fixtureCall(page, "configure", [{ startUnauthorized: false }]);
+    await reloadApp(page);
+  }
+}
+
 export async function runLoaderRobustness({ page, check }) {
   try {
     await fixtureCall(page, "reset");
     await dismissToasts(page);
     await runDetailPaging(page, check);
+    await runPlaylistRevisit(page, check);
     await fixtureCall(page, "reset");
     await dismissToasts(page);
     await runRepeatedDetailCursor(page, check);
@@ -465,6 +1701,48 @@ export async function runLoaderRobustness({ page, check }) {
     await fixtureCall(page, "reset");
     await dismissToasts(page);
     await runFavoritesFailure(page, check);
+    await fixtureCall(page, "reset");
+    await dismissToasts(page);
+    await runRateLimitedPage(page, check);
+    await fixtureCall(page, "reset");
+    await dismissToasts(page);
+    await runRateLimitedPost(page, check);
+    await fixtureCall(page, "reset");
+    await dismissToasts(page);
+    await runPlayDuringOutage(
+      page,
+      check,
+      1,
+      "a Play whose song lookup answers 503 once still starts",
+    );
+    await fixtureCall(page, "reset");
+    await dismissToasts(page);
+    await runPlayDuringOutage(
+      page,
+      check,
+      2,
+      "a Play whose song lookup answers 503 twice starts on the retry",
+    );
+    for (const run of [
+      runSectionRefresh,
+      runLoadMoreDuringSave,
+      runEmptiedPlaylist,
+      runHomeRefresh,
+      runViewsRetry,
+      runIncludedTracks,
+      runPartialPlaylistLookup,
+      runDetailFailure,
+      runDetailRows,
+      runRecentlyAdded,
+      runEmptySection,
+      runShelfList,
+      runSignedOutDetail,
+      runLargeLibrary,
+    ]) {
+      await fixtureCall(page, "reset");
+      await dismissToasts(page);
+      await run(page, check);
+    }
   } finally {
     await fixtureCall(page, "reset");
     await fixtureCall(page, "configure", [
@@ -477,13 +1755,15 @@ export async function runLoaderRobustness({ page, check }) {
       },
     ]);
     await page.evaluate(`
-      for (const section of ${q(CLEANUP_SECTIONS)}) {
+      for (const section of ${q([...CLEANUP_SECTIONS, ...CLEANUP_LISTS])}) {
         await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
           scope: ${q(CACHE_SCOPE)},
           section,
         });
       }
       return true;`);
+    // The long lists above would otherwise stay in the app's memory.
+    await reloadApp(page);
     await dismissToasts(page);
   }
 }

@@ -17,6 +17,7 @@ import {
 // - release-session creation must validate coverage before accepting a proof;
 // - only the native app E2E may be deferred (SSH release VM); a deferred stage
 //   cannot also be verified, and deferral cannot cover any other stage.
+// - reading the Tauri CLI version (third-party code) hands it a release secret.
 
 const now = 1_800_000_000_000;
 const expectedIdentity = {
@@ -168,4 +169,22 @@ test("release session cannot be created from an identity-only proof", () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("the Tauri CLI version probe never sees release secrets", (t) => {
+  const root = scratchReleaseRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cli = path.join(root, "node_modules", "@tauri-apps", "cli");
+  fs.mkdirSync(cli, { recursive: true });
+  fs.writeFileSync(
+    path.join(cli, "tauri.js"),
+    'process.stdout.write(process.env.GPG_PASSPHRASE ?? "clean");\n',
+  );
+  const previous = process.env.GPG_PASSPHRASE;
+  process.env.GPG_PASSPHRASE = "fixture-secret";
+  t.after(() => {
+    if (previous === undefined) delete process.env.GPG_PASSPHRASE;
+    else process.env.GPG_PASSPHRASE = previous;
+  });
+  assert.equal(currentReleaseIdentity(root).tauriCli, "clean");
 });

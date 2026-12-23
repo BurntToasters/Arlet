@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  openQueueDrawer,
+  fixtureCall,
+  sleep,
+  waitFor as pollFor,
+} from "./e2e-helpers.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const CURRENT_TITLE =
@@ -141,7 +146,7 @@ async function stalePlayNext(page, check) {
   await required(
     page,
     `document.querySelector('.context-menu [data-menu-item="play-next-collection"]:not(:disabled)')`,
-    "Album Play Next menu missing",
+    "Album Play next menu missing",
   );
   const actionAccepted = await page.evaluate(`return (() => {
     const item = document.querySelector('.context-menu [data-menu-item="play-next-collection"]');
@@ -152,7 +157,7 @@ async function stalePlayNext(page, check) {
   await required(
     page,
     "window.__DEEP_PLAY_NEXT__?.held === true",
-    "Old Play Next call was not held",
+    "Old Play next call was not held",
   );
   const held = await page.evaluate(
     "return window.__DEEP_PLAY_NEXT__?.held === true;",
@@ -178,7 +183,7 @@ async function stalePlayNext(page, check) {
   };
   preconditions(
     check,
-    "an unresolved Play Next from an older selection cannot insert after a newer Play",
+    "an unresolved Play next from an older selection cannot insert after a newer Play",
     pre,
     retries.length === 0 &&
       JSON.stringify(afterFailure.queueIds) ===
@@ -210,11 +215,9 @@ async function staleQueueSelection(page, check) {
       if (audit.released) audit.retries.push(idsFromOptions(options));
       return original(options);
     };
-    if (!document.querySelector(".queue-drawer")) {
-      document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-    }
     return true;
   })()`);
+  await openQueueDrawer(page);
   const indexedSelectionMethodsRemoved = await page.evaluate(`return (() => {
     const instance = window.MusicKit.getInstance();
     return typeof instance.changeToMediaAtIndex !== "function";
@@ -365,10 +368,7 @@ async function staleQueueEdit(page, check) {
   await route(page, "#/playlist/playlist-1", PLAYLIST_TRACK_A_READY);
   const initial = await startRow(page, 0, "Track A");
   await fixtureCall(page, "configure", [{ nativeQueueEdit: false }]);
-  await page.evaluate(`if (!document.querySelector(".queue-drawer")) {
-    document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
-  }
-  return true;`);
+  await openQueueDrawer(page);
   await required(
     page,
     'document.querySelectorAll(".queue-drawer .queue-list > li").length === 6',
@@ -674,6 +674,214 @@ function writeObservations(artifactDir, results) {
   );
 }
 
+const clickTrackRow = (page, index) =>
+  page.evaluate(
+    `document.querySelectorAll(".library-track-row")[${index}]?.click(); return true;`,
+  );
+
+const scrubTo = (page, seconds) =>
+  page.evaluate(`
+    const input = document.querySelector('.player-bar input[aria-label="Playback position"]');
+    if (!input || input.disabled) return false;
+    input.value = ${q(String(seconds))};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  `);
+
+/**
+ * Failure modes: an older setQueue that loads slowly lands after a newer Play
+ * and replaces its queue; one that never settles blocks every later Play.
+ */
+async function setQueueOrder(page, check) {
+  const results = {};
+  for (const [name, hold, later] of [
+    ["slow", { setQueueDelayMs: 2000 }, { setQueueDelayMs: 0 }],
+    ["stuck", { holdSetQueue: true }, { holdSetQueue: false }],
+  ]) {
+    await fresh(page);
+    await route(page, "#/playlist/playlist-1", PLAYLIST_TRACK_A_READY);
+    const before = (await state(page)).queueEdit.setQueueStarts;
+    await fixtureCall(page, "configure", [hold]);
+    await clickTrackRow(page, 0);
+    const sent = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().queueEdit.setQueueStarts > ${before}`,
+    );
+    await fixtureCall(page, "configure", [later]);
+    await clickTrackRow(page, 2);
+    const played = await waitFor(
+      page,
+      `${CURRENT_TITLE} === "Track C" && ${FIXTURE}.snapshot().queue.activeId === "song-c"`,
+      25_000,
+    );
+    // The slow call has had time to land if it was not put first.
+    await sleep(3000);
+    const after = await state(page);
+    results[name] = { sent, played, after };
+  }
+  const second = ({ sent, played, after }) =>
+    sent && played && after.activeId === "song-c" && after.title === "Track C";
+  check(
+    "a slow first setQueue cannot replace the queue of the Play after it",
+    second(results.slow),
+    results.slow,
+  );
+  check(
+    "a setQueue that never settles does not block the next Play",
+    second(results.stuck),
+    results.stuck,
+  );
+  return results;
+}
+
+/**
+ * Failure modes: a queue command used while a Play is still being set up acts
+ * on the queue being replaced, and the new queue then lands over it.
+ */
+async function commandsDuringSlowPlay(page, check) {
+  const row = (title, selector) => `
+    const item = [...document.querySelectorAll(".queue-drawer .queue-list > li")]
+      .find((entry) => entry.querySelector("strong")?.textContent === ${q(title)});
+    const button = item?.querySelector(${q(selector)});
+    button?.click();
+    return Boolean(button);
+  `;
+  const button = (label) => `
+    const target = document.querySelector('button[aria-label=${q(label)}]');
+    if (!target || target.disabled) return false;
+    target.click();
+    return true;
+  `;
+  const upcoming = (after) => after.queueIds.slice(after.queueIndex + 1);
+  const results = {};
+  for (const [name, label, command, expected] of [
+    [
+      "next",
+      "Next during a slow Play moves on in the new queue",
+      button("Next song"),
+      (after) => after.activeId === "song-duplicate" && after.queueIndex === 1,
+    ],
+    [
+      "clear",
+      "Clear during a slow Play empties the new queue's upcoming songs",
+      button("Clear Playing Next"),
+      (after) => after.activeId === "song-a" && upcoming(after).length === 0,
+    ],
+    [
+      "row",
+      "a queue row click during a slow Play plays that song of the new queue",
+      row("Track C", ".queue-row"),
+      (after) => after.activeId === "song-c",
+    ],
+    [
+      "remove",
+      "Remove during a slow Play removes the song from the new queue",
+      row("Track C", '[data-queue-action="remove"]'),
+      (after) =>
+        after.activeId === "song-a" &&
+        !after.queueIds.includes("song-c") &&
+        after.queueIds.includes("song-f"),
+    ],
+  ]) {
+    await fresh(page);
+    await route(page, "#/album/album-1", ALBUM_TRACK_A_READY);
+    await startRow(page, 0, "Album Track A");
+    await route(page, "#/playlist/playlist-1", PLAYLIST_TRACK_A_READY);
+    await openQueueDrawer(page);
+    await fixtureCall(page, "configure", [{ setQueueDelayMs: 1500 }]);
+    await clickTrackRow(page, 0);
+    await required(
+      page,
+      `[...document.querySelectorAll(".queue-drawer .queue-copy strong")].some((node) => node.textContent === "Track C")`,
+      "The queue drawer did not show the new queue during its setup",
+    );
+    const accepted = await page.evaluate(command);
+    await sleep(4000);
+    const after = await state(page);
+    results[name] = { accepted, after };
+    check(label, accepted && expected(after), results[name]);
+  }
+  return results;
+}
+
+/** Failure mode: a seek made while the queue is rebuilt is undone by it. */
+async function seekDuringRebuild(page, check) {
+  await fresh(page);
+  await route(page, "#/playlist/playlist-1", PLAYLIST_TRACK_A_READY);
+  await startRow(page, 0, "Track A");
+  await fixtureCall(page, "emitPlaybackTime", [30]);
+  await openQueueDrawer(page);
+  const before = await state(page);
+  await fixtureCall(page, "configure", [{ setQueueDelayMs: 1500 }]);
+  const removed = await page.evaluate(`
+    const item = [...document.querySelectorAll(".queue-drawer .queue-list > li")]
+      .find((entry) => entry.querySelector("strong")?.textContent === "Track E");
+    const button = item?.querySelector('[data-queue-action="remove"]');
+    button?.click();
+    return Boolean(button);
+  `);
+  const rebuilding = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().queueEdit.setQueueStarts > ${before.queueEdit.setQueueStarts}`,
+  );
+  const scrubbed = await scrubTo(page, 90);
+  await sleep(4000);
+  const after = await state(page);
+  const seeks = after.transitions
+    .slice(before.transitions.length)
+    .filter((item) => item.type === "seekToTime")
+    .map((item) => item.seconds);
+  check(
+    "a seek made during a queue rebuild is the position the rebuilt queue takes",
+    removed && rebuilding && scrubbed && seeks.at(-1) === 90,
+    { removed, rebuilding, scrubbed, seeks },
+  );
+  return { seeks };
+}
+
+/**
+ * Failure mode: scrubbing from the end of a song back to its start looks like
+ * the song wrapping, so the end-of-track timer pauses there.
+ */
+async function sleepTimerScrubBack(page, check) {
+  await fresh(page);
+  await route(page, "#/playlist/playlist-1", PLAYLIST_TRACK_A_READY);
+  await startRow(page, 0, "Track A");
+  const armed = await page.evaluate(`
+    document.querySelector(".sleep-timer-button")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const item = [...document.querySelectorAll('.sleep-timer-menu [role="menuitemradio"]')]
+      .find((entry) => entry.textContent.trim() === "End of song");
+    item?.click();
+    return Boolean(item);
+  `);
+  await fixtureCall(page, "emitPlaybackTime", [178, 180]);
+  await sleep(300);
+  const before = await state(page);
+  const scrubbed = await scrubTo(page, 0);
+  await sleep(1000);
+  const after = await state(page);
+  const observed = await page.evaluate(`
+    return {
+      timerOn: Boolean(document.querySelector(".sleep-timer-button.is-active")),
+      playButton: document.querySelector(".player-bar .play-button")?.getAttribute("aria-label"),
+    };
+  `);
+  check(
+    "scrubbing back from the end of a song does not set off the sleep timer",
+    armed &&
+      scrubbed &&
+      observed.timerOn &&
+      observed.playButton === "Pause" &&
+      !after.transitions
+        .slice(before.transitions.length)
+        .some((item) => item.type === "pause"),
+    { armed, scrubbed, observed },
+  );
+  return observed;
+}
+
 export async function runDeepRegressions({
   page,
   check,
@@ -688,6 +896,10 @@ export async function runDeepRegressions({
     ["stale-queue-selection", (p, c) => staleQueueSelection(p, c)],
     ["parked-resume", (p, c) => parkedResume(p, c)],
     ["stale-queue-edit", (p, c) => staleQueueEdit(p, c)],
+    ["set-queue-order", (p, c) => setQueueOrder(p, c)],
+    ["commands-during-slow-play", (p, c) => commandsDuringSlowPlay(p, c)],
+    ["seek-during-rebuild", (p, c) => seekDuringRebuild(p, c)],
+    ["sleep-timer-scrub", (p, c) => sleepTimerScrubBack(p, c)],
     [
       "pin-persistence",
       (p, c) => pinPersistence(p, c, dataDir, logDir, artifactDir),

@@ -17,8 +17,8 @@
 // token when a refresh fails; codeless command errors; a tampered, truncated,
 // or stray-temp cache; a stalled, redirected, non-200, oversized, or
 // unreachable server, with and without a cache; a non-HTTPS URL outside E2E
-// builds; E2E variables read by an ordinary build; a malformed public key; and
-// error text that echoes the token.
+// builds; E2E variables read by an ordinary build; a malformed public key; a
+// forced refresh looping or keeping an older token; an error echoing a token.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -58,6 +58,10 @@ const E2E_TOKEN_PUBKEY_ENV: &str = "ARLET_E2E_TOKEN_PUBKEY";
 /// not repeated by the webview's first call, while Reconnect still retries.
 const FAILED_FETCH_RETRY_SECS: u64 = 10;
 
+/// The page can ask for a download ahead of expiry, after a signing key is
+/// replaced. This bounds how often that request reaches the server.
+const FORCED_FETCH_INTERVAL_SECS: u64 = 60;
+
 /// A token fetched by this process is downloaded again once it is this close
 /// to expiry, so a reload in a long-running process picks up a renewed file.
 /// Matches the 14-day expiry notice in the frontend.
@@ -77,6 +81,8 @@ struct Attempts {
     fetched: Option<VerifiedToken>,
     /// When the last download that produced no valid token finished.
     failed_at: Option<u64>,
+    /// When the last download made only because the page asked for it started.
+    forced_at: Option<u64>,
 }
 
 /// A token whose file passed every check. `bytes` is the signed file, verbatim.
@@ -554,8 +560,12 @@ fn choose(now: u64, candidates: &[Verdict]) -> Result<VerifiedToken, ServeError>
 /// True when no failure is recent enough to block another download. A clock
 /// that moved backwards also allows one.
 fn retry_allowed(failed_at: Option<u64>, now: u64) -> bool {
-    match failed_at {
-        Some(failed) if now >= failed => now - failed >= FAILED_FETCH_RETRY_SECS,
+    window_passed(failed_at, now, FAILED_FETCH_RETRY_SECS)
+}
+
+fn window_passed(since: Option<u64>, now: u64, window_secs: u64) -> bool {
+    match since {
+        Some(since) if now >= since => now - since >= window_secs,
         _ => true,
     }
 }
@@ -568,9 +578,10 @@ fn needs_refresh(token: &VerifiedToken, now: u64) -> bool {
 impl HostedTokenState {
     /// Waits for any in-flight download. Downloads when this process has no
     /// fetched token, or its fetched token is near expiry, and only once the
-    /// retry window since the last failure has passed. Then serves the best of
-    /// the new download, the earlier fetched token, and the verified cache.
-    async fn serve(&self, settings: &Settings) -> Result<VerifiedToken, ServeError> {
+    /// retry window since the last failure has passed. `refresh` also downloads
+    /// ahead of expiry, at most once per forced interval. Then serves the best
+    /// of the new download, the earlier fetched token, and the verified cache.
+    async fn serve(&self, settings: &Settings, refresh: bool) -> Result<VerifiedToken, ServeError> {
         let now = (settings.clock)();
         let mut attempts = self.attempts.lock().await;
         let previous = match attempts.fetched.clone() {
@@ -581,10 +592,25 @@ impl HostedTokenState {
             .fetched
             .as_ref()
             .is_none_or(|token| needs_refresh(token, now));
-        let latest = if wanted && retry_allowed(attempts.failed_at, now) {
+        let forced = refresh
+            && !wanted
+            && window_passed(attempts.forced_at, now, FORCED_FETCH_INTERVAL_SECS);
+        let latest = if (wanted || forced) && retry_allowed(attempts.failed_at, now) {
+            if forced {
+                attempts.forced_at = Some(now);
+            }
             let verdict = fetch_and_store(settings, now).await;
             match &verdict {
-                Verdict::Valid(token) => attempts.fetched = Some(token.clone()),
+                Verdict::Valid(token) => {
+                    // An older file must not displace a newer token still held.
+                    let older = attempts
+                        .fetched
+                        .as_ref()
+                        .is_some_and(|held| held.exp > now && held.order() > token.order());
+                    if !older {
+                        attempts.fetched = Some(token.clone());
+                    }
+                }
                 Verdict::Expired | Verdict::Rejected => {
                     attempts.failed_at = Some((settings.clock)());
                 }
@@ -608,17 +634,27 @@ fn unix_now() -> u64 {
 /// Checks the signed minimum floor before serving the hosted token, including
 /// one already fetched or present in cache. An unavailable token is logged
 /// only in Debug Mode, by category only, and never with token material.
-pub async fn token(app: &AppHandle, state: &HostedTokenState) -> Result<String, TokenError> {
-    let minimum = crate::min_version::status(app).await;
+pub async fn token(
+    app: &AppHandle,
+    state: &HostedTokenState,
+    refresh: bool,
+) -> Result<String, TokenError> {
+    // Both requests run at once, so a stalled network costs one timeout.
+    let policy_app = app.clone();
+    let policy =
+        tauri::async_runtime::spawn(async move { crate::min_version::status(&policy_app).await });
+    let outcome = match settings_for_app(app) {
+        Ok(settings) => state.serve(&settings, refresh).await,
+        Err(_) => Err(ServeError::Unavailable),
+    };
+    let Ok(minimum) = policy.await else {
+        return Err(TokenError::from(ServeError::Unavailable));
+    };
     if minimum.required {
         if let Some(floor) = minimum.minimum {
             return Err(TokenError::update_required(minimum.current, floor));
         }
     }
-    let outcome = match settings_for_app(app) {
-        Ok(settings) => state.serve(&settings).await,
-        Err(_) => Err(ServeError::Unavailable),
-    };
     match outcome {
         Ok(verified) => Ok(verified.token),
         Err(error) => {
@@ -639,7 +675,7 @@ pub async fn prefetch(app: AppHandle) {
         return;
     }
     let state = app.state::<HostedTokenState>();
-    let _ = token(&app, &state).await;
+    let _ = token(&app, &state, false).await;
 }
 
 #[cfg(test)]
@@ -828,7 +864,7 @@ mod tests {
     }
 
     fn serve(settings: &Settings) -> Result<VerifiedToken, ServeError> {
-        tauri::async_runtime::block_on(HostedTokenState::default().serve(settings))
+        tauri::async_runtime::block_on(HostedTokenState::default().serve(settings, false))
     }
 
     /// A loopback host that counts each connection and never answers. Every
@@ -1240,7 +1276,7 @@ mod tests {
         let refresh_at = OLDER_EXP - REFRESH_BEFORE_EXPIRY_SECS;
         let at = |settings: &Settings, state: &HostedTokenState, now: u64| {
             REFRESH_NOW.store(now, Ordering::SeqCst);
-            tauri::async_runtime::block_on(state.serve(settings)).map(|token| token.token)
+            tauri::async_runtime::block_on(state.serve(settings, false)).map(|token| token.token)
         };
 
         let dir = TempDir::new("refresh");
@@ -1366,17 +1402,17 @@ mod tests {
         let state = HostedTokenState::default();
 
         FAKE_NOW.store(NOW, Ordering::SeqCst);
-        let prefetch = tauri::async_runtime::block_on(state.serve(&settings));
+        let prefetch = tauri::async_runtime::block_on(state.serve(&settings, false));
         assert_eq!(prefetch.unwrap().token, field(VALID, "token"));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         FAKE_NOW.store(NOW + FAILED_FETCH_RETRY_SECS - 1, Ordering::SeqCst);
-        let inside = tauri::async_runtime::block_on(state.serve(&settings));
+        let inside = tauri::async_runtime::block_on(state.serve(&settings, false));
         assert_eq!(inside.unwrap().token, field(VALID, "token"));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         FAKE_NOW.store(NOW + FAILED_FETCH_RETRY_SECS, Ordering::SeqCst);
-        let after = tauri::async_runtime::block_on(state.serve(&settings));
+        let after = tauri::async_runtime::block_on(state.serve(&settings, false));
         assert_eq!(after.unwrap().token, field(VALID, "token"));
         assert_eq!(requests.load(Ordering::SeqCst), 2);
 
@@ -1384,11 +1420,11 @@ mod tests {
         fs::remove_file(dir.cache()).unwrap();
         let bare = HostedTokenState::default();
         FAKE_NOW.store(NOW + 100, Ordering::SeqCst);
-        let first = tauri::async_runtime::block_on(bare.serve(&settings));
+        let first = tauri::async_runtime::block_on(bare.serve(&settings, false));
         assert_eq!(first.unwrap_err(), ServeError::Unavailable);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
         FAKE_NOW.store(NOW + 101, Ordering::SeqCst);
-        let second = tauri::async_runtime::block_on(bare.serve(&settings));
+        let second = tauri::async_runtime::block_on(bare.serve(&settings, false));
         assert_eq!(second.unwrap_err(), ServeError::Unavailable);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
     }

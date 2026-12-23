@@ -1,8 +1,8 @@
 # MusicKit Network Surface
 
-> **Status:** PENDING — the 2026-09-13 run has not yet exported its observed host list.
-> The table below remains the provisional Phase 0 surface from earlier testing;
-> update it after copying a fresh report from the diagnostics drawer.
+> **Status:** no observed host list was ever exported from the diagnostics
+> drawer. The tables below are what the code and the CSP allow, not a record of
+> observed traffic.
 
 ## Script Sources
 
@@ -42,10 +42,9 @@ because a reload cannot clear an update gate.
 
 ## Connect/API Endpoints
 
-| Domain                      | Purpose         |
-| --------------------------- | --------------- |
-| `api.music.apple.com`       | Apple Music API |
-| (add observed domains here) |                 |
+| Domain                | Purpose         |
+| --------------------- | --------------- |
+| `api.music.apple.com` | Apple Music API |
 
 ### Library and Ratings Endpoints
 
@@ -63,8 +62,8 @@ All calls go through MusicKit's `api.music` to `api.music.apple.com`. Mutations
 
 | Method | Path                                            | Purpose                                |
 | ------ | ----------------------------------------------- | -------------------------------------- |
-| GET    | `/v1/catalog/{sf}/songs/{id}?include=station`   | Song station for `Start Station`       |
-| GET    | `/v1/catalog/{sf}/artists/{id}?include=station` | Artist station for `Start Station`     |
+| GET    | `/v1/catalog/{sf}/songs/{id}?include=station`   | Song station for `Start station`       |
+| GET    | `/v1/catalog/{sf}/artists/{id}?include=station` | Artist station for `Start station`     |
 | GET    | `/v1/catalog/{sf}/artists/{id}/view/top-songs`  | Artist Top Songs                       |
 | GET    | `/v1/me/library/artists/{id}?include=catalog`   | Catalog artist behind a library artist |
 
@@ -85,7 +84,7 @@ music.apple.com in the default browser, through `open_subscribe_link`.
 | GET    | `/v1/me/music-summaries?filter[year]=latest&views=top-artists,top-albums,top-songs` | Replay shelves on Home. A 404, an empty `data` list, or three empty shelves shows nothing and no error.                                    |
 | GET    | `/v1/catalog/{sf}/record-labels/{id}?views=latest-releases,top-releases`            | Record label page                                                                                                                          |
 | GET    | `/v1/catalog/{sf}/albums/{id}?include=record-labels`                                | Catalog album: the record label link and copyright, with its views. A library album reads its label from this request on its catalog twin. |
-| GET    | `/v1/catalog/{sf}/songs/{id}?include=albums`                                        | Get Info: the song, then its album                                                                                                         |
+| GET    | `/v1/catalog/{sf}/songs/{id}?include=albums`                                        | Get info: the song, then its album                                                                                                         |
 | GET    | `/v1/catalog/{sf}/activities/{id}?include=playlists`                                | Activity page. At most 10 playlists are read.                                                                                              |
 | GET    | `/v1/catalog/{sf}/playlists?ids=…`                                                  | Activity playlists that Apple sends as bare references, in one batch                                                                       |
 | GET    | `/v1/catalog/{sf}/search?with=topResults&limit=10&types=…`                          | Overview search. Its `types` list includes `record-labels` and `activities`, which have no See all page.                                   |
@@ -109,21 +108,23 @@ undocumented by Apple.
 | `authorize.music.apple.com` | MusicKit `window.open` auth sheet     |
 | `appleid.apple.com`         | Apple ID sign-in (if a further popup) |
 | `idmsa.apple.com`           | Apple ID auth (if a further popup)    |
-| (add observed domains here) |                                       |
 
 ## Media/Artwork CDN
 
-| Domain                      | Purpose       |
-| --------------------------- | ------------- |
-| `*.mzstatic.com`            | Artwork/media |
-| (add observed domains here) |               |
+| Domain           | Purpose       |
+| ---------------- | ------------- |
+| `*.mzstatic.com` | Artwork/media |
+| `*.apple.com`    | Artwork/media |
 
 ## Native Token Download (Rust, Release Builds)
 
 Rust makes this request, not the webview, so it needs no CSP entry and the
-webview gets no access to it. Release builds start it at launch, and each
-`get_developer_token` call retries it until one download succeeds in the
-process. Debug builds make no request.
+webview gets no access to it. Release builds start it at launch. A later
+`get_developer_token` call tries a failed download again, at least 10 s after
+the failure. A downloaded token is fetched again once it is within 14 days of
+expiry. After Apple answers 401 the page can ask for a new download early, at
+most once a minute in Rust (once every five minutes from the page). Debug builds
+make no request.
 
 | Domain                         | Purpose                                                           |
 | ------------------------------ | ----------------------------------------------------------------- |
@@ -152,6 +153,21 @@ total timeout, the system proxy settings, and a 16 KiB body cap. The file is
 verified against the updater public key before it is used, and the last
 verified copy is cached locally and kept through outages.
 
+## Updater (Rust)
+
+The Tauri updater plugin makes these requests, so they need no CSP entry. A
+check runs after startup and every six hours unless automatic checks are off,
+and when the user selects `Check now` in Settings. Development builds make none.
+
+| Domain       | Purpose                                                                            |
+| ------------ | ---------------------------------------------------------------------------------- |
+| `github.com` | Update manifest, `releases/latest/download/latest-{target}-{arch}.json`            |
+| `github.com` | Installer download from the release assets. GitHub redirects it to its asset host. |
+
+If the first address fails, the plugin tries `latest-{target}.json`, then the
+same two names under `releases/download/v{current version}/`
+(`plugins.updater.endpoints` in `tauri.conf.json`).
+
 ## Notes
 
 - CSP in `tauri.conf.json` must be updated to match the actual observed domains.
@@ -161,8 +177,10 @@ verified copy is cached locally and kept through outages.
   main window still uses the table above.
 - Sign-in expiry probe: when a request or playback error suggests the user
   token was rejected, Arlet sends one `GET /v1/me/storefront` (cooldown 30 s,
-  one at a time). Only a 401 or 403 marks the sign-in expired; `/v1/me`
-  requests then stop until the user signs in again.
+  one at a time). On a 401 the developer token is downloaded again first, and
+  if it changed, the page reloads instead. Otherwise a 401, a 403, or
+  MusicKit's `UNAUTHORIZED_ERROR` or `ACCESS_DENIED` marks the sign-in expired;
+  `/v1/me` requests then stop until the user signs in again.
 - The 1-minute stream handoff sends the DRM lease `stop` through MusicKit's
   own `stop()`. Arlet makes no separate lease request.
 - Subscribe: MusicKit's `subscribeURL` opens in the default browser through

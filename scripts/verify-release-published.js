@@ -6,6 +6,8 @@
 // and matching Tauri updater signature sidecars. Full mode also downloads the
 // release checksums, requires complete coverage, verifies SHA256SUMS.asc, and
 // cryptographically checks every referenced updater artifact.
+// `--live-feed` is the scheduled health check: it needs no keys, ignores this
+// checkout's version, and reports every problem it finds.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -17,13 +19,22 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   REQUIRED_BETA_MANIFEST_NAMES,
   REQUIRED_MANIFEST_NAMES,
+  REQUIRED_STABLE_MANIFEST_NAMES,
 } from "./generate-updater-manifests.js";
 import {
   isSafeArtifactName,
   verifyChecksums,
   verifyDetachedGpgSignature,
 } from "./verify-release-draft.js";
-import { resolveUpdaterTargets } from "./gpg-sign.js";
+import {
+  compareReleaseVersions,
+  parseReleaseVersion,
+  resolveUpdaterTargets,
+} from "./gpg-sign.js";
+import {
+  MINIMUM_VERSION_PUBLIC_URL,
+  validateMinimumVersionPolicy,
+} from "./min-version-policy.js";
 import { verifyUpdaterSignatures } from "./updater-signature-verifier.js";
 import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
 import {
@@ -85,8 +96,8 @@ function normalizeUpdaterSignature(value) {
     : text;
 }
 
-async function getText(url, accept = "application/json") {
-  const response = await fetch(url, {
+async function getText(url, accept = "application/json", fetchFn = fetch) {
+  const response = await fetchFn(url, {
     headers: { Accept: accept, "User-Agent": "Arlet-release-verifier" },
     redirect: "follow",
   });
@@ -100,8 +111,9 @@ async function downloadToFile(
   url,
   destination,
   accept = "application/octet-stream",
+  fetchFn = fetch,
 ) {
-  const response = await fetch(url, {
+  const response = await fetchFn(url, {
     headers: { Accept: accept, "User-Agent": "Arlet-release-verifier" },
     redirect: "follow",
   });
@@ -249,43 +261,80 @@ function assertLiveManifestVersion(target, manifest) {
   }
 }
 
-async function verifyLiveArtifacts(manifestBodies) {
+async function verifyLiveArtifacts(
+  manifestBodies,
+  { fetchFn = fetch, verifySignatures = verifyUpdaterSignatures } = {},
+) {
   assertStableReleaseOverridesAllowed(process.env, EXPECTED_VERSION);
-  const artifacts = collectManifestArtifactRefs(manifestBodies);
-  if (artifacts.size === 0)
-    throw new Error("No updater artifacts referenced by manifests.");
-  const temporaryDirectory = fs.mkdtempSync(
-    path.join(os.tmpdir(), "arlet-live-verify-"),
-  );
-  try {
-    const byName = new Map();
-    const signatureByBaseName = new Map();
-    for (const [name, record] of artifacts) {
-      const artifactPath = path.join(temporaryDirectory, name);
-      await downloadToFile(record.url, artifactPath);
-      const signaturePath = `${artifactPath}.sig`;
-      const signature = await getText(
-        releaseAssetUrlFromRecord(record, `${name}.sig`),
-        "text/plain",
-      );
-      fs.writeFileSync(signaturePath, signature, { flag: "wx" });
-      if (normalizeUpdaterSignature(signature) !== record.signature) {
-        throw new Error(`Live manifest signature does not match ${name}.sig.`);
+  // Every release uses the same installer names, so each is checked on its own.
+  for (const artifacts of groupArtifactsByRelease(manifestBodies).values()) {
+    const temporaryDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "arlet-live-verify-"),
+    );
+    try {
+      const byName = new Map();
+      const signatureByBaseName = new Map();
+      for (const [name, record] of artifacts) {
+        const artifactPath = path.join(temporaryDirectory, name);
+        await downloadToFile(record.url, artifactPath, undefined, fetchFn);
+        const signaturePath = `${artifactPath}.sig`;
+        const signature = await getText(
+          releaseAssetUrlFromRecord(record, `${name}.sig`),
+          "text/plain",
+          fetchFn,
+        );
+        fs.writeFileSync(signaturePath, signature, { flag: "wx" });
+        if (normalizeUpdaterSignature(signature) !== record.signature) {
+          throw new Error(
+            `Live manifest signature does not match ${name}.sig.`,
+          );
+        }
+        byName.set(name, artifactPath);
+        signatureByBaseName.set(name, signaturePath);
+        console.log(`[verify-release-published] artifact downloaded: ${name}`);
       }
-      byName.set(name, artifactPath);
-      signatureByBaseName.set(name, signaturePath);
-      console.log(`[verify-release-published] artifact downloaded: ${name}`);
+      verifySignatures({
+        root,
+        releaseDir: temporaryDirectory,
+        byName,
+        signatureByBaseName,
+        resolveUpdaterTargets,
+      });
+    } finally {
+      fs.rmSync(temporaryDirectory, { recursive: true, force: true });
     }
-    verifyUpdaterSignatures({
-      root,
-      releaseDir: temporaryDirectory,
-      byName,
-      signatureByBaseName,
-      resolveUpdaterTargets,
-    });
-  } finally {
-    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
   }
+}
+
+/** Release download prefix to the artifacts manifests reference under it. */
+function groupArtifactsByRelease(manifestBodies) {
+  const groups = new Map();
+  for (const body of manifestBodies) {
+    const artifacts = collectManifestArtifactRefs([body]);
+    if (artifacts.size === 0) {
+      throw new Error("No updater artifacts referenced by a live manifest.");
+    }
+    // One manifest only ever references one release (checked above).
+    const releaseKey = releaseDownloadPrefix(
+      artifacts.values().next().value.url,
+    );
+    let group = groups.get(releaseKey);
+    if (!group) {
+      group = new Map();
+      groups.set(releaseKey, group);
+    }
+    for (const [name, record] of artifacts) {
+      const previous = group.get(name);
+      if (previous && previous.signature !== record.signature) {
+        throw new Error(`Conflicting updater signatures for ${name}.`);
+      }
+      group.set(name, record);
+    }
+  }
+  if (groups.size === 0) {
+    throw new Error("No updater artifacts referenced by manifests.");
+  }
+  return groups;
 }
 
 function releaseAssetUrlFromRecord(record, name) {
@@ -304,47 +353,13 @@ function releaseDownloadPrefix(url) {
 
 export async function verifyPublishedChecksums(manifestBodies) {
   assertStableReleaseOverridesAllowed(process.env, EXPECTED_VERSION);
-  const groups = new Map();
-  for (const body of manifestBodies) {
-    const artifacts = collectManifestArtifactRefs([body]);
-    if (artifacts.size === 0) {
-      throw new Error("No updater artifacts referenced by a live manifest.");
-    }
-    const releaseKeys = new Set(
-      [...artifacts.values()].map((record) =>
-        releaseDownloadPrefix(record.url),
-      ),
-    );
-    if (releaseKeys.size !== 1) {
-      throw new Error(
-        "A live updater manifest references artifacts from multiple releases.",
-      );
-    }
-    const [releaseKey] = releaseKeys;
-    let group = groups.get(releaseKey);
-    if (!group) {
-      group = {
-        representative: artifacts.values().next().value,
-        artifacts: new Map(),
-      };
-      groups.set(releaseKey, group);
-    }
-    for (const [name, record] of artifacts) {
-      const previous = group.artifacts.get(name);
-      if (previous && previous.signature !== record.signature) {
-        throw new Error(`Conflicting updater signatures for ${name}.`);
-      }
-      group.artifacts.set(name, record);
-    }
-  }
-  if (groups.size === 0) {
-    throw new Error("No updater artifacts referenced by manifests.");
-  }
+  const groups = groupArtifactsByRelease(manifestBodies);
 
-  for (const [releaseKey, group] of groups) {
+  for (const [releaseKey, artifacts] of groups) {
+    const representative = artifacts.values().next().value;
     const expectedNames = [
-      ...group.artifacts.keys(),
-      ...[...group.artifacts.keys()].map((name) => `${name}.sig`),
+      ...artifacts.keys(),
+      ...[...artifacts.keys()].map((name) => `${name}.sig`),
       ...REQUIRED_MANIFEST_NAMES,
     ];
     // Beta syncs replace a stable release's beta manifests after publishing,
@@ -358,7 +373,7 @@ export async function verifyPublishedChecksums(manifestBodies) {
     );
     try {
       const downloaded = new Map();
-      for (const [name, record] of group.artifacts) {
+      for (const [name, record] of artifacts) {
         const artifactPath = path.join(temporaryDirectory, name);
         await downloadToFile(record.url, artifactPath);
         downloaded.set(name, artifactPath);
@@ -375,7 +390,7 @@ export async function verifyPublishedChecksums(manifestBodies) {
         if (mutable.includes(name)) continue;
         const manifestPath = path.join(temporaryDirectory, name);
         await downloadToFile(
-          releaseAssetUrlFromRecord(group.representative, name),
+          releaseAssetUrlFromRecord(representative, name),
           manifestPath,
           "application/json",
         );
@@ -384,12 +399,12 @@ export async function verifyPublishedChecksums(manifestBodies) {
       const sumsPath = path.join(temporaryDirectory, "SHA256SUMS");
       const sumsSignaturePath = path.join(temporaryDirectory, "SHA256SUMS.asc");
       await downloadToFile(
-        releaseAssetUrlFromRecord(group.representative, "SHA256SUMS"),
+        releaseAssetUrlFromRecord(representative, "SHA256SUMS"),
         sumsPath,
         "text/plain",
       );
       await downloadToFile(
-        releaseAssetUrlFromRecord(group.representative, "SHA256SUMS.asc"),
+        releaseAssetUrlFromRecord(representative, "SHA256SUMS.asc"),
         sumsSignaturePath,
         "text/plain",
       );
@@ -413,7 +428,142 @@ export async function verifyPublishedChecksums(manifestBodies) {
   return true;
 }
 
+const FEED_TIMEOUT_MS = 30_000;
+
+/** GET for the scheduled check; a failure reads as a short reason. */
+async function fetchLive(fetchFn, url, headers = {}) {
+  let response;
+  try {
+    response = await fetchFn(url, {
+      headers: { "User-Agent": "Arlet-release-verifier", ...headers },
+      redirect: "follow",
+      cache: "no-store",
+      signal: AbortSignal.timeout(FEED_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`unreachable (${error?.name ?? "request failed"})`);
+  }
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response;
+}
+
+/**
+ * Health of the live stable and beta feeds, independent of this checkout. The
+ * minimum-version signature is left to min-version:check, which needs cargo.
+ *
+ * @param {{ fetchFn?: typeof fetch }} [options]
+ * @returns {Promise<{ problems: string[], versions: Map<string, string> }>}
+ */
+export async function checkLiveFeed({ fetchFn = fetch } = {}) {
+  const problems = [];
+  const report = (problem) =>
+    problems.push(String(problem).replace(/\s*\r?\n\s*/g, " "));
+  const reason = (error) =>
+    error instanceof Error ? error.message : String(error);
+  const versions = new Map();
+  const artifactUrls = new Map();
+
+  for (const name of REQUIRED_MANIFEST_NAMES) {
+    let text;
+    try {
+      text = await (await fetchLive(fetchFn, `${BASE}/${name}`)).text();
+    } catch (error) {
+      report(`${name}: ${reason(error)}`);
+      continue;
+    }
+    let manifest;
+    try {
+      manifest = JSON.parse(text);
+    } catch {
+      report(`${name}: not valid JSON`);
+      continue;
+    }
+    const errors = validateUpdaterManifest(manifest, name);
+    errors.forEach(report);
+    if (errors.length > 0) continue;
+    try {
+      assertManifestReleaseUrls(manifest, name);
+    } catch (error) {
+      report(reason(error));
+      continue;
+    }
+    if (!parseReleaseVersion(manifest.version)) {
+      report(`${name}: malformed version ${manifest.version}`);
+      continue;
+    }
+    versions.set(name, manifest.version);
+    for (const entry of Object.values(manifest.platforms)) {
+      artifactUrls.set(entry.url, name);
+    }
+  }
+
+  for (const [channel, names] of Object.entries({
+    stable: REQUIRED_STABLE_MANIFEST_NAMES,
+    beta: REQUIRED_BETA_MANIFEST_NAMES,
+  })) {
+    const found = names.filter((name) => versions.has(name));
+    if (new Set(found.map((name) => versions.get(name))).size > 1) {
+      report(
+        `${channel} feed: manifests disagree on the version (${found.map((name) => `${name}=${versions.get(name)}`).join(", ")})`,
+      );
+    }
+  }
+  for (const name of REQUIRED_STABLE_MANIFEST_NAMES) {
+    if (parseReleaseVersion(versions.get(name))?.beta != null) {
+      report(
+        `${name}: the stable feed serves beta version ${versions.get(name)}`,
+      );
+    }
+  }
+
+  for (const [url, name] of artifactUrls) {
+    try {
+      // One byte proves the download answers without fetching the installer.
+      const response = await fetchLive(fetchFn, url, { Range: "bytes=0-0" });
+      await response.body?.cancel();
+    } catch (error) {
+      report(`${url}: ${reason(error)} (referenced by ${name})`);
+    }
+  }
+
+  let floor;
+  try {
+    const response = await fetchLive(fetchFn, MINIMUM_VERSION_PUBLIC_URL);
+    floor = validateMinimumVersionPolicy(await response.json());
+  } catch (error) {
+    report(`min-version.json: ${reason(error)}`);
+  }
+  if (floor) {
+    for (const [name, version] of versions) {
+      const minimum = REQUIRED_BETA_MANIFEST_NAMES.includes(name)
+        ? floor.beta
+        : floor.stable;
+      if (minimum !== "0.0.0" && compareReleaseVersions(version, minimum) < 0) {
+        report(
+          `${name}: serves ${version}, below the minimum version ${minimum}, so locked installs cannot update`,
+        );
+      }
+    }
+  }
+  return { problems, versions };
+}
+
+async function checkLiveFeedCommand() {
+  const { problems, versions } = await checkLiveFeed();
+  for (const problem of problems) {
+    console.error(`[verify-release-published] live feed: ${problem}`);
+  }
+  if (problems.length > 0) {
+    process.exitCode = 1;
+    return;
+  }
+  console.log(
+    `[verify-release-published] live feed healthy: stable ${versions.get(REQUIRED_STABLE_MANIFEST_NAMES[0])}, beta ${versions.get(REQUIRED_BETA_MANIFEST_NAMES[0])}.`,
+  );
+}
+
 async function main() {
+  if (process.argv.includes("--live-feed")) return checkLiveFeedCommand();
   assertStableReleaseOverridesAllowed(process.env, EXPECTED_VERSION);
   const targets = requiredLiveTargets(EXPECTED_VERSION);
   const bodies = [];

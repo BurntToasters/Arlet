@@ -7,9 +7,10 @@
  * mode not restoring the start size (40 px); Escape or Ctrl+Shift+M not
  * toggling both ways; full screen not left on entering or not restored on
  * leaving; a layout switch pausing playback; the scenario ending in
- * mini mode; leaving it after its monitor is gone restoring off-screen
- * (docs/TESTING.md). Mini geometry is never persisted (window_state.rs owns
- * that). Keys go through CDP Input events so the real keydown listener runs.
+ * mini mode; leaving it after its monitor is gone restoring off-screen, by
+ * the button or by the recovery from a renderer crash (docs/TESTING.md). Mini
+ * geometry is never persisted (window_state.rs owns that). Keys go through CDP
+ * Input events so the real keydown listener runs.
  */
 
 import { spawnSync } from "node:child_process";
@@ -124,6 +125,69 @@ async function ipcCount(page, command) {
     `return window.__ARLET_E2E_TAURI_EVENTS__?.count(${JSON.stringify(command)}) ?? 0;`,
   );
 }
+
+/* More failure modes: WebView2's own menu opens; focus is lost on entering
+ * or leaving; progress is read in seconds; a toast covers a control or is lost
+ * on the switch; a click without a move starts a window drag. */
+/** The newest toast, and every mini player control it covers. */
+const TOAST_COVER = `
+  const toasts = [...document.querySelectorAll(".action-toast")].filter((node) => node.getClientRects().length);
+  const boxes = toasts.map((node) => node.getBoundingClientRect());
+  const controls = [...document.querySelectorAll(".mini-player button, .mini-player-progress")];
+  const covered = controls.filter((node) => {
+    const box = node.getBoundingClientRect();
+    return boxes.some((toast) => toast.left < box.right && box.left < toast.right && toast.top < box.bottom && box.top < toast.bottom);
+  }).map((node) => node.getAttribute("aria-label"));
+  const inside = boxes.every((box) => box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight);
+  return { shown: toasts.length, covered, inside, controls: controls.length };`;
+
+const LONG_TOAST =
+  "Toast cover check: a long message that needs more than two lines in the small window, so that it has to be cut short there.";
+
+/** Raises toasts in the mini player and measures them at both sizes. */
+async function checkMiniToasts(page, check) {
+  await page.evaluate(`
+    for (const detail of ["Toast cover check one", ${JSON.stringify(LONG_TOAST)}]) {
+      window.dispatchEvent(new CustomEvent("arlet:action-error", { detail }));
+    }
+    return true;`);
+  await waitFor(
+    page,
+    `document.querySelector(".action-toast") && document.getAnimations().every((item) => item.effect?.target?.classList?.contains("action-toast") !== true || item.playState === "finished")`,
+  );
+  const compact = await page.evaluate(TOAST_COVER);
+  await page.send("Emulation.setDeviceMetricsOverride", {
+    width: 300,
+    height: 120,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  let smallest;
+  try {
+    await waitFor(page, `window.innerWidth === 300`);
+    smallest = await page.evaluate(TOAST_COVER);
+  } finally {
+    await page.send("Emulation.clearDeviceMetricsOverride", {});
+    await waitFor(page, `window.innerWidth > 300`);
+  }
+  check(
+    "a toast covers no mini player control",
+    [compact, smallest].every(
+      (at) =>
+        at.shown === 1 &&
+        at.inside &&
+        at.controls >= 6 &&
+        at.covered.length === 0,
+    ),
+    { compact, smallest },
+  );
+}
+
+const dismissToasts = (page) =>
+  page.evaluate(`
+    for (const button of document.querySelectorAll(".action-toast button")) button.click();
+    return true;
+  `);
 
 /** Ends in the normal shell so later scenarios start from a clean window. */
 async function leaveMiniIfActive(page) {
@@ -242,13 +306,13 @@ export async function runMiniPlayer({ page, check, appPid }) {
   // Set inside the try once playback has started; the final check reads it.
   let start = null;
   try {
-    await clickButtonByText(page, "Play all");
+    await clickButtonByText(page, "Play");
     const started = await waitFor(
       page,
       `${BAR_TITLE} === "Album Track A" && ${PLAYING}`,
     );
     await page.evaluate(`document.activeElement?.blur(); return true;`);
-    check("Play all starts the album before the mini player opens", started);
+    check("Play starts the album before the mini player opens", started);
     if (!started) return;
 
     start = await windowSize(page);
@@ -260,7 +324,11 @@ export async function runMiniPlayer({ page, check, appPid }) {
       switchTransitions.push(...since(since_, await snapshot(page)));
     };
 
-    // Enter with the PlayerBar button.
+    // Enter with the PlayerBar button, with a toast up.
+    await page.evaluate(`
+      window.dispatchEvent(new CustomEvent("arlet:action-notice", { detail: "Toast switch check" }));
+      return true;`);
+    await waitFor(page, `document.querySelector(".action-toast")`);
     const beforeInvokes = await ipcCount(page, "set_mini_player");
     const enterMark = await snapshot(page);
     await clickSelector(page, "[data-mini-player-toggle]");
@@ -286,6 +354,51 @@ export async function runMiniPlayer({ page, check, appPid }) {
     );
     await settleSwitch(enterMark);
     if (!entered) return;
+
+    check(
+      "a visible toast survives the switch to the mini player",
+      await page.evaluate(
+        `return [...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent === "Toast switch check");`,
+      ),
+    );
+    await dismissToasts(page);
+    check(
+      "entering the mini player focuses its expand button",
+      await waitFor(
+        page,
+        `document.activeElement?.matches("[data-mini-expand]")`,
+      ),
+    );
+    const own = await page.evaluate(`
+      const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+      document.querySelector(".mini-player").dispatchEvent(event);
+      const progress = document.querySelector(".mini-player-progress");
+      return { cancelled: event.defaultPrevented, spoken: progress.getAttribute("aria-valuetext") };`);
+    check(
+      "the mini player cancels the browser's context menu",
+      own.cancelled,
+      own,
+    );
+    check(
+      "the mini player progress is spoken as times",
+      /^\d+:\d{2}(:\d{2})? of \d+:\d{2}(:\d{2})?$/u.test(own.spoken ?? ""),
+      own,
+    );
+    const dragsBefore = await ipcCount(page, "plugin:window|start_dragging");
+    await page.evaluate(`
+      const copy = document.querySelector(".mini-player-copy");
+      const press = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
+      copy.dispatchEvent(new MouseEvent("mousedown", press));
+      copy.dispatchEvent(new MouseEvent("mouseup", { ...press, buttons: 0 }));
+      return true;`);
+    await sleep(200);
+    const drags =
+      (await ipcCount(page, "plugin:window|start_dragging")) - dragsBefore;
+    check("a click on the mini player starts no window drag", drags === 0, {
+      drags,
+    });
+    await checkMiniToasts(page, check);
+    await dismissToasts(page);
 
     const titleShown = await waitFor(page, `${MINI_TITLE} === "Album Track A"`);
     check("the mini player shows the playing song", titleShown, {
@@ -382,7 +495,7 @@ export async function runMiniPlayer({ page, check, appPid }) {
     );
 
     const beforeNext = await snapshot(page);
-    await clickSelector(page, '.mini-player button[aria-label="Next track"]');
+    await clickSelector(page, '.mini-player button[aria-label="Next song"]');
     const nextShown = await waitFor(page, `${MINI_TITLE} === "Album Track B"`);
     const afterNext = await snapshot(page);
     check(
@@ -396,7 +509,7 @@ export async function runMiniPlayer({ page, check, appPid }) {
     const beforePrevious = await snapshot(page);
     await clickSelector(
       page,
-      '.mini-player button[aria-label="Previous track"]',
+      '.mini-player button[aria-label="Previous song"]',
     );
     const previousShown = await waitFor(
       page,
@@ -450,6 +563,14 @@ export async function runMiniPlayer({ page, check, appPid }) {
       expanded && expandedSize,
       { start, restored },
     );
+    check(
+      "leaving the mini player focuses the mini player button",
+      await waitFor(
+        page,
+        `document.activeElement?.matches("[data-mini-player-toggle]")`,
+      ),
+    );
+    await page.evaluate(`document.activeElement?.blur(); return true;`);
 
     // Ctrl+Shift+M enters, Escape exits.
     const keyEnterMark = await snapshot(page);
@@ -576,16 +697,33 @@ export async function runMiniPlayer({ page, check, appPid }) {
       );
     }
 
+    // The same missing monitor, left by renderer recovery instead of the
+    // button. The recovery check below does the crash.
+    const crashHome = nativeWindow(appPid);
+    const crashPrimary = crashHome.monitors?.find((monitor) => monitor.primary);
+
     // Runs last: a renderer recovery reload resets the frontend mini flag,
     // playback, and the IPC recorder. Enter mini here so the crash happens in
     // native mini mode, and measure the size to restore against at this point.
     const recoveryStart = await windowSize(page);
+    if (crashHome.found && crashPrimary) {
+      const right = Math.max(
+        ...crashHome.monitors.map((monitor) => monitor.x + monitor.width),
+      );
+      nativeWindow(appPid, { x: right + 4000, y: crashHome.rect.y });
+    }
     await clickSelector(page, "[data-mini-player-toggle]");
     const recoveryMini = await waitFor(
       page,
       `Boolean(${MINI}) && !${SHELL} && window.innerWidth <= 400 && window.innerHeight <= 200`,
       RESIZE_TIMEOUT_MS,
     );
+    if (crashHome.found && crashPrimary) {
+      nativeWindow(appPid, {
+        x: crashPrimary.x + 100,
+        y: crashPrimary.y + 100,
+      });
+    }
     void page.send("Page.crash").catch(() => undefined);
     const recoveredShell = await waitForRecoveredShell(page);
     const recoveredNearStart =
@@ -606,6 +744,18 @@ export async function runMiniPlayer({ page, check, appPid }) {
         recoveredSize,
       },
     );
+    const crashRescued = recoveredShell ? nativeWindow(appPid) : null;
+    check(
+      "a renderer crash after the monitor is gone opens on a monitor in use",
+      Boolean(crashPrimary) &&
+        recoveryMini &&
+        crashRescued?.found === true &&
+        insideArea(crashRescued.rect, crashPrimary),
+      { crashHome, crashRescued },
+    );
+    if (crashHome.found) {
+      nativeWindow(appPid, { x: crashHome.rect.x, y: crashHome.rect.y });
+    }
     if (!recoveredShell) return;
 
     await clickSelector(page, "[data-mini-player-toggle]");
@@ -633,6 +783,7 @@ export async function runMiniPlayer({ page, check, appPid }) {
       },
     );
   } finally {
+    await dismissToasts(page);
     await leaveMiniIfActive(page);
     if (await page.evaluate(`return ${FULLSCREEN};`)) {
       await press(page, KEY.f11);

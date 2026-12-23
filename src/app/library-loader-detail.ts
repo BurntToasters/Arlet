@@ -4,9 +4,12 @@ import {
 } from "../musickit/library.ts";
 import { LIBRARY_CACHE_SCOPE, type CachedPage } from "../library/cache.ts";
 import type { MusicSource } from "../domain/music.ts";
+import { httpStatusOf } from "../musickit/errors.ts";
 import {
   getState,
+  libraryDetailKey,
   setLibraryDetailState,
+  type LibraryDetailState,
   type LibraryEntity,
   type LibrarySection,
 } from "../state.ts";
@@ -22,6 +25,7 @@ import {
 import {
   OFFLINE_MESSAGE,
   cachedDetailPatch,
+  chunkedCachePages,
   detailChildren,
   detailLabels,
   followableCursor,
@@ -38,84 +42,34 @@ import {
  */
 const MAX_DETAIL_ITEMS = 100_000;
 
-/**
- * Detail cache pages stay well under the native page caps (10,000 items and
- * 16 MiB of item data) so one big detail can be split across chained pages.
- */
-const DETAIL_CACHE_PAGE_ITEMS = 4_000;
-const DETAIL_CACHE_PAGE_BYTES = 8 * 1024 * 1024;
-const DETAIL_CACHE_CURSOR_PREFIX = "arlet-detail-page-";
-
 /** Show every page up to this many items, then throttle publishes. */
 const DETAIL_PUBLISH_EVERY_PAGE_LIMIT = 1_000;
 /** Pages between intermediate publishes beyond the short-list limit. */
 const DETAIL_PUBLISH_PAGES = 10;
 
-const utf8 = new TextEncoder();
-
-function serializedItemBytes(item: unknown): number {
-  const text = JSON.stringify(item);
-  return text === undefined ? 0 : utf8.encode(text).length;
-}
-
 /**
- * Splits one detail's cached items into chained pages. Small details stay a
- * single page; big ones link chunks with internal cursors and only the last
- * chunk keeps the real remaining `next`.
+ * Apple's sign that a list changed, so an unchanged one is not paged again:
+ * when it was last edited, else how many songs it holds.
  */
-function detailCachePages(
-  entries: LibraryEntity[],
-  next: string | undefined,
-  updatedAt: number,
-): CachedPage<LibraryEntity>[] {
-  const chunks: LibraryEntity[][] = [];
-  let chunk: LibraryEntity[] = [];
-  let chunkBytes = 0;
-  for (const entry of entries) {
-    const size = serializedItemBytes(entry);
-    if (
-      chunk.length > 0 &&
-      (chunk.length >= DETAIL_CACHE_PAGE_ITEMS ||
-        chunkBytes + size > DETAIL_CACHE_PAGE_BYTES)
-    ) {
-      chunks.push(chunk);
-      chunk = [];
-      chunkBytes = 0;
-    }
-    chunk.push(entry);
-    chunkBytes += size;
-  }
-  if (chunk.length > 0) chunks.push(chunk);
-  if (chunks.length <= 1) {
-    return [
-      {
-        cursor: undefined,
-        items: chunks[0] ?? [],
-        next,
-        updatedAt,
-      },
-    ];
-  }
-  return chunks.map((items, index) => ({
-    cursor: index === 0 ? undefined : `${DETAIL_CACHE_CURSOR_PREFIX}${index}`,
-    items,
-    next:
-      index === chunks.length - 1
-        ? next
-        : `${DETAIL_CACHE_CURSOR_PREFIX}${index + 1}`,
-    updatedAt,
-  }));
+function changeMarker(item: LibraryEntity | undefined): string | undefined {
+  if (typeof item?.lastModifiedDate === "string") return item.lastModifiedDate;
+  return typeof item?.trackCount === "number"
+    ? `tracks:${item.trackCount}`
+    : undefined;
 }
 
 interface DetailResult {
   item?: LibraryEntity;
   items: LibraryEntity[];
   next?: string;
+  /** The header loaded and its list did not. */
+  error?: string;
 }
 
 export interface DetailLoaderDeps extends LibraryLoaderDeps {
   detailRequests: DetailRequests;
   loadLibrarySection: (section: LibrarySection) => Promise<void>;
+  showCachedSection: (section: LibrarySection) => Promise<void>;
 }
 
 export function createDetailLoader(deps: DetailLoaderDeps) {
@@ -128,6 +82,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
     getLibraryClient,
     detailRequests,
     loadLibrarySection,
+    showCachedSection,
   } = deps;
   const { now, log } = context;
   const {
@@ -205,7 +160,8 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
     source: MusicSource,
     artistName: unknown,
     first?: { items: unknown[]; next?: string },
-  ): Promise<LibraryEntity[]> => {
+  ): Promise<{ items: LibraryEntity[]; error?: string }> => {
+    let refused: string | undefined;
     const client = getLibraryClient();
     // Test and preview clients may not implement the relationship.
     if (client && typeof client.getArtistAlbums === "function") {
@@ -226,32 +182,41 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
           if (cursor && seen.has(cursor)) break;
           if (cursor) seen.add(cursor);
         } while (cursor && albums.length < MAX_DETAIL_ITEMS);
-        return albums;
+        return { items: albums };
       } catch (error) {
         const failed = cursor?.split("?", 1)[0] ?? `${source} artist albums`;
         log(
           `Artist albums request failed (${failed}): ${safeErrorMessage(error)}`,
         );
         // A later page failed: keep the albums already loaded.
-        if (albums.length > 0) return albums;
+        if (albums.length > 0) return { items: albums };
+        // Apple answers 404 where there is no such list.
+        if (httpStatusOf(error) !== 404) refused = safeErrorMessage(error);
         // Fall back to the loaded library so a failed relationship request
         // does not leave the artist with no albums.
       }
     }
     // A catalog artist is not in the library, so the library holds none of
     // its albums to fall back on.
-    if (source === "catalog") return [];
-    await loadLibrarySection("albums");
-    return getState().library.collections.albums.items.filter((album) => {
-      const candidate = album as LibraryEntity;
-      return (
-        typeof candidate.artistName === "string" &&
-        typeof artistName === "string" &&
-        candidate.artistName.localeCompare(artistName, undefined, {
-          sensitivity: "base",
-        }) === 0
-      );
-    });
+    if (source === "catalog") return { items: [], error: refused };
+    // The saved list will do; refreshing it could mean every page.
+    await showCachedSection("albums");
+    if (getState().library.collections.albums.items.length === 0) {
+      await loadLibrarySection("albums");
+    }
+    const owned = getState().library.collections.albums.items.filter(
+      (album) => {
+        const candidate = album as LibraryEntity;
+        return (
+          typeof candidate.artistName === "string" &&
+          typeof artistName === "string" &&
+          candidate.artistName.localeCompare(artistName, undefined, {
+            sensitivity: "base",
+          }) === 0
+        );
+      },
+    );
+    return { items: owned, error: owned.length ? undefined : refused };
   };
 
   /**
@@ -268,6 +233,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
       cursor: string,
     ) => Promise<{ items: LibraryEntity[]; next?: string }>,
     isCurrent: () => boolean,
+    hasLeft: () => boolean,
     onPage?: (items: LibraryEntity[], next: string | undefined) => void,
   ): Promise<
     { items: LibraryEntity[]; next?: string; failed?: string } | undefined
@@ -284,6 +250,8 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
       pagesSincePublish = 0;
     };
     while (cursor && items.length < MAX_DETAIL_ITEMS) {
+      // Nobody is waiting for the rest; the next visit starts again.
+      if (hasLeft()) return undefined;
       if (cursors.has(cursor)) {
         failure = `Apple Music repeated a ${kind} page.`;
         log(`Detail paging stopped: ${failure}`);
@@ -325,7 +293,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         libraryCache.replaceSection(
           LIBRARY_CACHE_SCOPE,
           cacheSection,
-          detailCachePages(entries, cursor, updatedAt),
+          chunkedCachePages(entries, cursor, updatedAt),
         ),
       );
     } catch (error) {
@@ -333,6 +301,53 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
     }
     if (!isCurrent()) return undefined;
     return { items, next: cursor };
+  };
+
+  /** A full list still held for this session, when the cache has none. */
+  const completeInMemory = (
+    kind: DetailKind,
+    id: string,
+    source: MusicSource,
+  ): CachedPage<LibraryEntity> | undefined => {
+    const entry = (
+      getState().library.details[kind] as unknown as Record<
+        string,
+        LibraryDetailState | undefined
+      >
+    )[libraryDetailKey(id, source)];
+    if (entry?.status !== "success" || entry.next || entry.error) {
+      return undefined;
+    }
+    return entry.item && entry.items.length > 0
+      ? {
+          items: [entry.item, ...entry.items],
+          updatedAt: entry.lastUpdatedAt ?? now(),
+        }
+      : undefined;
+  };
+
+  /**
+   * The saved songs after the first page, when the saved list is whole and
+   * neither that page nor Apple's change marker differs from it.
+   */
+  const unchangedRest = (
+    previous: CachedPage<LibraryEntity>,
+    fresh: DetailResult,
+    requestKey: string,
+  ): LibraryEntity[] | undefined => {
+    const [header, ...saved] = previous.items;
+    if (previous.next || saved.length <= fresh.items.length) return undefined;
+    if (fresh.items.some((item, index) => saved[index]?.id !== item.id)) {
+      return undefined;
+    }
+    const before = changeMarker(header);
+    const after = changeMarker(fresh.item);
+    // Without a marker, one full read a session has to do.
+    const unchanged =
+      before === undefined && after === undefined
+        ? detailRequests.wasComplete(requestKey)
+        : before === after;
+    return unchanged ? saved.slice(fresh.items.length) : undefined;
   };
 
   /**
@@ -382,6 +397,28 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         source,
       );
     const explicit = options.refresh === true;
+    if (explicit) detailRequests.forgetComplete(requestKey);
+    const isShown = (): boolean => {
+      const route = getState().navigation as {
+        kind: string;
+        id?: string;
+        source?: MusicSource;
+      };
+      return (
+        route.kind === kind &&
+        route.id === id &&
+        (route.source ?? "library") === source
+      );
+    };
+    // Loads started away from the page, such as after an edit, run to the end.
+    let wasShown = isShown();
+    const hasLeft = (): boolean => {
+      if (!isShown()) return wasShown;
+      wasShown = true;
+      return false;
+    };
+    // Read before the loading state below changes what it looks at.
+    const held = completeInMemory(kind, id, source);
     let stalePage: CachedPage<LibraryEntity> | undefined;
     if (!explicit) {
       try {
@@ -425,9 +462,31 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
       }
     }
     if (!isAccountCurrent()) return;
+    stalePage ??= held;
     try {
       const detail = await fetchDetail(client, isCurrent);
       if (!detail || !isCurrent()) return;
+      if (detail.error && detail.items.length === 0) {
+        // The header alone must not replace a saved list, here or on disk.
+        setLibraryDetailState(
+          kind,
+          stalePage && stalePage.items.length > 1
+            ? cachedDetailPatch(kind, stalePage, detail.error)
+            : {
+                status: "success",
+                source: "network",
+                item: detail.item,
+                resource: detail.item,
+                items: [],
+                ...detailChildren(kind, []),
+                stale: false,
+                error: detail.error,
+              },
+          id,
+          source,
+        );
+        return;
+      }
       const page: CachedPage<LibraryEntity> = {
         cursor: undefined,
         items: detail.item ? [detail.item, ...detail.items] : detail.items,
@@ -435,6 +494,30 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         updatedAt: now(),
       };
       const morePages = Boolean(fetchMore && page.next);
+      if (morePages && !explicit && stalePage) {
+        const saved = unchangedRest(stalePage, detail, requestKey);
+        if (saved) {
+          const items = [...detail.items, ...saved];
+          setLibraryDetailState(
+            kind,
+            {
+              status: "success",
+              source: "network",
+              item: detail.item,
+              resource: detail.item,
+              items,
+              ...detailChildren(kind, items),
+              next: undefined,
+              lastUpdatedAt: page.updatedAt,
+              stale: false,
+              error: undefined,
+            },
+            id,
+            source,
+          );
+          return;
+        }
+      }
       // A cached full list stays on screen while every page reloads, so a
       // revisit never collapses to the first page and jumps the scroll.
       const quiet = morePages && Boolean(stalePage?.items.length);
@@ -446,7 +529,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
             libraryCache.replaceSection(
               LIBRARY_CACHE_SCOPE,
               cacheSection,
-              detailCachePages(page.items, page.next, page.updatedAt),
+              chunkedCachePages(page.items, page.next, page.updatedAt),
             ),
           );
         } catch (error) {
@@ -484,9 +567,21 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
           { item: detail.item, items: detail.items, next: page.next },
           (cursor) => fetchMore(client, cursor),
           isCurrent,
+          hasLeft,
           quiet ? undefined : publish,
         );
-        if (!all) return;
+        if (!all) {
+          // Left part way: the saved list is still what the page holds.
+          if (quiet && stalePage && isCurrent()) {
+            setLibraryDetailState(
+              kind,
+              cachedDetailPatch(kind, stalePage, undefined),
+              id,
+              source,
+            );
+          }
+          return;
+        }
         if (all.failed) {
           // The pages already on screen stay; the error note explains why the
           // full refresh stopped and the cache keeps its last complete list.
@@ -501,6 +596,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
           return;
         }
         publish(all.items, all.next);
+        if (!all.next) detailRequests.markComplete(requestKey);
       }
     } catch (error) {
       if (!isCurrent()) return;
@@ -584,7 +680,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
                   `get${kind.charAt(0).toUpperCase()}${kind.slice(1)}`,
                 )(id, source);
         if (!isCurrent()) return undefined;
-        const detail = detailFromResponse(raw);
+        const detail: DetailResult = detailFromResponse(raw);
         if (!detail.item && detail.items.length > 0) {
           detail.item = detail.items[0];
           detail.items = detail.items.slice(1);
@@ -599,14 +695,17 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         }
         if (kind === "artist" && detail.items.length === 0) {
           try {
-            detail.items = await loadArtistAlbums(
+            const albums = await loadArtistAlbums(
               id,
               source,
               detail.item?.name,
               artist?.albums,
             );
+            detail.items = albums.items;
+            detail.error = albums.error;
           } catch (error) {
-            log(`Artist album expansion failed: ${safeErrorMessage(error)}`);
+            detail.error = safeErrorMessage(error);
+            log(`Artist album expansion failed: ${detail.error}`);
           }
           if (!isCurrent()) return undefined;
         }
@@ -635,22 +734,33 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
           source === "catalog"
             ? await client.getPlaylistDetail(id, source)
             : undefined;
-        const [playlistRaw, tracksRaw] = await Promise.all([
-          catalog
-            ? catalog.item
-            : libraryMethod(client, "getPlaylist")(id, source),
+        // Apple answers 404, not an empty page, for a playlist with no songs.
+        let noTracks: unknown;
+        const firstTracks = Promise.resolve(
           catalog?.firstTracks ??
             libraryMethod(client, "getPlaylistTracks")(
               id,
               { limit: LIBRARY_PAGE_LIMIT },
               source,
             ),
+        ).catch((error: unknown) => {
+          if (httpStatusOf(error) !== 404) throw error;
+          noTracks = error;
+          return undefined;
+        });
+        const [playlistRaw, tracksRaw] = await Promise.all([
+          catalog
+            ? catalog.item
+            : libraryMethod(client, "getPlaylist")(id, source),
+          firstTracks,
         ]);
         const detail = detailFromResponse(playlistRaw);
         const tracks = asLibraryEntities(tracksRaw);
         if (!detail.item && detail.items.length > 0) {
           detail.item = detail.items[0];
         }
+        // With no playlist either, the 404 is about the playlist itself.
+        if (noTracks && !detail.item) throw noTracks;
         return {
           item: detail.item,
           items: tracks.length > 0 ? tracks : detail.items.slice(1),

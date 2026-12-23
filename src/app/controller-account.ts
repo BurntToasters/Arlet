@@ -7,6 +7,7 @@ import {
   cancelAccountDataInvalidation,
   commitAccountDataInvalidation,
   completeAccountDataClear,
+  settlePendingAccountData,
   storedBlockedAccountData,
   type AccountDataCategory,
 } from "../platform/account-data.ts";
@@ -25,10 +26,13 @@ import {
   setSessionExpired,
 } from "../state.ts";
 import {
+  reloadAfterDownload,
   safeErrorMessage,
   type ControllerContext,
 } from "./controller-support.ts";
+import type { InvokeFunction } from "./pins.ts";
 import {
+  createDeveloperTokenRetry,
   createSessionHealth,
   isDeveloperTokenExpired,
 } from "./session-health.ts";
@@ -52,6 +56,7 @@ export function isSessionExpired(): boolean {
 }
 
 export interface ControllerAccountDependencies {
+  invokeFn: InvokeFunction;
   createLibraryClient(
     instance: MusicKit.MusicKitInstance,
   ): AppleMusicLibraryClient;
@@ -111,6 +116,11 @@ export interface ControllerAccount {
    * releases its fence only on success. Never rejects.
    */
   retryBlockedAccountData(): Promise<void>;
+  /**
+   * Startup, once MusicKit is configured: decides a fence left by a process
+   * that stopped with a sign-in window open. Never rejects.
+   */
+  settlePendingSignIn(instance: MusicKit.MusicKitInstance): Promise<void>;
 }
 
 interface SignInAttempt {
@@ -229,19 +239,49 @@ export function createControllerAccount(
     }
   };
 
+  /** Clears fenced categories at startup, before any account is loaded. */
+  const clearAtStartup = async (
+    categories: readonly AccountDataCategory[],
+  ): Promise<void> => {
+    const generation = accountGeneration;
+    // A sign-in or sign-out that starts during the clear installs its own
+    // fence, so this clear must not release it.
+    const ownsClear = (): boolean =>
+      accountGeneration === generation && !transitioning();
+    try {
+      await clearPersistedAccountData(ownsClear, categories);
+    } catch (error) {
+      log(`Startup account data retry failed: ${safeErrorMessage(error)}`);
+    }
+  };
+
   const retryBlockedAccountData = async (): Promise<void> => {
     const blocked = storedBlockedAccountData();
     if (blocked.length === 0) return;
     log(`Retrying account data clear at startup: ${blocked.join(", ")}.`);
-    const generation = accountGeneration;
-    // A sign-in or sign-out that starts during the retry installs its own
-    // fence, so this retry must not release it.
-    const ownsClear = (): boolean =>
-      accountGeneration === generation && !transitioning();
+    await clearAtStartup(blocked);
+  };
+
+  const settlePendingSignIn = async (
+    instance: MusicKit.MusicKitInstance,
+  ): Promise<void> => {
+    // MusicKit holds no token while its window is open, so none now means no
+    // window finished. Anything but a clear "no" counts as an account change.
+    const unchanged = instance.isAuthorized === false;
     try {
-      await clearPersistedAccountData(ownsClear, blocked);
+      const pending = settlePendingAccountData(unchanged);
+      if (pending.length === 0) return;
+      if (unchanged) {
+        log("The last sign-in window never finished; account data is kept.");
+        // Pins read as empty while they were fenced.
+        await pinning.reload();
+        return;
+      }
+      log("The last sign-in window finished; clearing the previous account.");
+      clearRecentSearches();
+      await clearAtStartup(pending);
     } catch (error) {
-      log(`Startup account data retry failed: ${safeErrorMessage(error)}`);
+      log(`Account data stays fenced: ${safeErrorMessage(error)}`);
     }
   };
 
@@ -325,6 +365,19 @@ export function createControllerAccount(
   const sessionHealth = createSessionHealth({
     probe: () => probeUserToken(requireMusic()),
     onExpired: handleSessionExpired,
+    retryDeveloperToken: createDeveloperTokenRetry({
+      current: () => requireMusic().developerToken,
+      fetch: async () => {
+        const token = await deps.invokeFn<string>("get_developer_token", {
+          refresh: true,
+        });
+        registerSensitiveValue(token);
+        return token;
+      },
+      apply: reloadAfterDownload,
+      now,
+      log,
+    }),
     developerTokenExpired,
     epoch: () => accountGeneration,
     active: () => {
@@ -395,11 +448,16 @@ export function createControllerAccount(
     // Checked before any state changes: the sign-in would fail anyway, and
     // clearing account data first would lose it.
     if (developerTokenExpired()) throw developerTokenExpiredError();
+    // A window left open across Sign out cannot be replaced until it closes.
+    if (
+      [...activeSignInAttempts].some((attempt) => attempt.invalidatedBySignOut)
+    ) {
+      throw new Error("Close the Apple Music sign-in window first.");
+    }
     if (
       getState().auth.pending ||
       signInAttempt !== undefined ||
-      accountTransitions > 0 ||
-      [...activeSignInAttempts].some((attempt) => attempt.invalidatedBySignOut)
+      accountTransitions > 0
     ) {
       return;
     }
@@ -449,7 +507,16 @@ export function createControllerAccount(
       authorized = true;
       // The popup authorized: keep the fence until the clears succeed, and
       // ignore late failures from overlapping popups.
-      commitAccountDataInvalidation();
+      try {
+        // Fence again, as an overlapping sign-in may already have cleared and
+        // unfenced everything. After Sign out nothing here will clear it.
+        if (!attempt.invalidatedBySignOut) beginAccountDataInvalidation();
+        commitAccountDataInvalidation();
+      } catch (error) {
+        log(
+          `Account data stays fenced after sign-in: ${safeErrorMessage(error)}`,
+        );
+      }
       registerSensitiveValue(userToken);
       if (await stopIfSignedOut()) return;
       // MusicKit may have switched accounts while the popup was open. Drop
@@ -687,5 +754,6 @@ export function createControllerAccount(
     refreshSubscription,
     generation: () => accountGeneration,
     retryBlockedAccountData,
+    settlePendingSignIn,
   };
 }

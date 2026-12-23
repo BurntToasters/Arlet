@@ -28,7 +28,6 @@ export function UpdateReadyModal(): JSX.Element | null {
   const state = useAppSlices("updates");
   const controller = useAppController();
   const dialogRef = useRef<HTMLElement>(null);
-  const restartButton = useRef<HTMLButtonElement>(null);
   const installing = state.updates.status === "installing";
   const showReleaseNotes = state.updates.status === "ready";
   const open =
@@ -36,10 +35,14 @@ export function UpdateReadyModal(): JSX.Element | null {
 
   useModalDialog(dialogRef, {
     active: open,
-    initialFocus: () => restartButton.current,
+    // The dialog, not a button: a Space or Enter meant for something else must
+    // never install.
+    initialFocus: () => dialogRef.current,
     deferFocus: true,
+    escapeAnywhere: true,
     onEscape: (event) => {
       event.preventDefault();
+      event.stopPropagation();
       controller.dismissUpdate();
     },
   });
@@ -74,8 +77,8 @@ export function UpdateReadyModal(): JSX.Element | null {
         </h2>
         {installing ? (
           <p id="update-modal-description">
-            Version <strong>{version}</strong> is being installed. Arlet will
-            restart automatically when installation finishes.
+            Arlet finishes any save in progress, then installs version{" "}
+            <strong>{version}</strong> and restarts.
           </p>
         ) : (
           <p id="update-modal-description">
@@ -88,6 +91,8 @@ export function UpdateReadyModal(): JSX.Element | null {
             className="update-modal-notes"
             role="region"
             aria-label="Release notes"
+            // Long notes are scrolled with the arrow keys.
+            tabIndex={0}
           >
             <ReleaseNotesView markdown={state.updates.releaseNotes} />
           </div>
@@ -107,7 +112,6 @@ export function UpdateReadyModal(): JSX.Element | null {
             Later
           </button>
           <button
-            ref={restartButton}
             className="primary-button"
             type="button"
             disabled={installing}

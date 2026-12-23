@@ -46,7 +46,7 @@ export function DetailMore({
           <dl className="library-detail-facts">
             {labelId || details?.recordLabel ? (
               <>
-                <dt>Label</dt>
+                <dt>Record label</dt>
                 <dd>
                   {labelId ? (
                     // The href is the label route; the click navigates in-app.

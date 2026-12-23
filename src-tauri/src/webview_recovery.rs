@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
     Reload,
+    ReloadIfStuck,
     Restart,
     Ignore,
 }
@@ -21,8 +22,10 @@ pub fn recovery_for_kind(kind: i32) -> Recovery {
     match kind {
         // BROWSER_PROCESS_EXITED: the webview is gone; only a restart helps.
         0 => Recovery::Restart,
-        // RENDER_PROCESS_EXITED, RENDER_PROCESS_UNRESPONSIVE.
-        1 | 2 => Recovery::Reload,
+        // RENDER_PROCESS_EXITED.
+        1 => Recovery::Reload,
+        // RENDER_PROCESS_UNRESPONSIVE: a busy system raises it too.
+        2 => Recovery::ReloadIfStuck,
         _ => Recovery::Ignore,
     }
 }
@@ -41,6 +44,100 @@ pub fn next_restart_count(previous: u32, uptime: Duration) -> Option<u32> {
         1
     };
     (count <= MAX_RESTARTS).then_some(count)
+}
+
+/// Unresponsive reports that must follow one another before a reload.
+pub const HANG_REPORTS: u32 = 3;
+/// WebView2 repeats the report while the page stays stuck, so a longer quiet
+/// means it recovered.
+pub const HANG_REPORT_GAP: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub struct HangWatch {
+    reports: u32,
+    last: Option<Instant>,
+}
+
+impl HangWatch {
+    /// True once the page has stayed stuck long enough to reload it.
+    pub fn report(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) > HANG_REPORT_GAP)
+        {
+            self.reports = 0;
+        }
+        self.last = Some(now);
+        self.reports += 1;
+        if self.reports < HANG_REPORTS {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
+/// How the main window comes up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartWindow {
+    Shown,
+    Minimized,
+    Hidden,
+}
+
+/// Carries the window's visibility into a crash restart.
+pub const RESTART_WINDOW_ENV: &str = "ARLET_RESTART_WINDOW";
+
+impl StartWindow {
+    pub fn from_env_value(value: &str) -> Option<Self> {
+        match value {
+            "shown" => Some(Self::Shown),
+            "minimized" => Some(Self::Minimized),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    fn env_value(self) -> &'static str {
+        match self {
+            Self::Shown => "shown",
+            Self::Minimized => "minimized",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    #[cfg(windows)]
+    fn of(window: &tauri::WebviewWindow) -> Self {
+        if !window.is_visible().unwrap_or(true) {
+            Self::Hidden
+        } else if window.is_minimized().unwrap_or(false) {
+            Self::Minimized
+        } else {
+            Self::Shown
+        }
+    }
+}
+
+/// Restarts Arlet, or gives up once WebView2 keeps dying soon after launch.
+#[cfg(windows)]
+fn restart_after_failure(window: &tauri::WebviewWindow, previous_restarts: u32, started: Instant) {
+    use tauri::Manager;
+    let app = window.app_handle();
+    match next_restart_count(previous_restarts, started.elapsed()) {
+        Some(count) => {
+            // The relaunched process inherits these.
+            std::env::set_var(RESTART_COUNT_ENV, count.to_string());
+            std::env::set_var(RESTART_WINDOW_ENV, StartWindow::of(window).env_value());
+            app.request_restart();
+        }
+        None => {
+            crate::commands::show_error_dialog(
+                "Arlet's web view keeps closing right after it starts. \
+                 Try reinstalling the Microsoft Edge WebView2 Runtime.",
+            );
+            app.exit(1);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -107,11 +204,9 @@ impl CrashGuard {
 #[cfg(windows)]
 pub fn install(window: &tauri::WebviewWindow) -> Result<(), String> {
     use std::sync::Mutex;
-    use tauri::Manager;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
     use webview2_com::ProcessFailedEventHandler;
 
-    let app = window.app_handle().clone();
     let started = Instant::now();
     let previous_restarts = std::env::var(RESTART_COUNT_ENV)
         .ok()
@@ -121,47 +216,48 @@ pub fn install(window: &tauri::WebviewWindow) -> Result<(), String> {
     window
         .with_webview(move |webview| {
             let guard = Mutex::new(CrashGuard::default());
+            let hang = Mutex::new(HangWatch::default());
             let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                 unsafe { args.ProcessFailedKind(&mut kind)? };
-                let action = recovery_for_kind(kind.0);
+                let mut action = recovery_for_kind(kind.0);
+                if action == Recovery::ReloadIfStuck
+                    && hang
+                        .lock()
+                        .is_ok_and(|mut hang| hang.report(Instant::now()))
+                {
+                    action = Recovery::Reload;
+                }
+                // A page that keeps crashing is not fixed by another reload.
+                if action == Recovery::Reload
+                    && !guard
+                        .lock()
+                        .is_ok_and(|mut guard| guard.allow_reload(Instant::now()))
+                {
+                    action = Recovery::Restart;
+                }
                 let message = format!("WebView2 process failed (kind {}): {action:?}", kind.0);
                 eprintln!("{message}");
                 // Written even with Debug Mode off when Arlet must recover:
                 // like a native crash, nothing else would record that
                 // WebView2 died. Failures WebView2 recovers itself (utility,
                 // GPU, frame) are routine and stay behind Debug Mode.
-                if action != Recovery::Ignore || crate::settings::debug_mode() {
+                if matches!(action, Recovery::Reload | Recovery::Restart)
+                    || crate::settings::debug_mode()
+                {
                     crate::logging::write_native_log(&message);
                 }
                 match action {
                     Recovery::Reload => {
-                        let allowed = guard
-                            .lock()
-                            .map(|mut guard| guard.allow_reload(Instant::now()))
-                            .unwrap_or(false);
-                        if allowed && sender.is_some() {
+                        if sender.is_some() {
                             reload_after_renderer_failure(recovery_window.clone());
                         }
                     }
                     Recovery::Restart => {
-                        match next_restart_count(previous_restarts, started.elapsed()) {
-                            Some(count) => {
-                                // The relaunched process inherits this.
-                                std::env::set_var(RESTART_COUNT_ENV, count.to_string());
-                                app.request_restart();
-                            }
-                            None => {
-                                crate::commands::show_error_dialog(
-                                    "Arlet's web view keeps closing right after it starts. \
-                                     Try reinstalling the Microsoft Edge WebView2 Runtime.",
-                                );
-                                app.exit(1);
-                            }
-                        }
+                        restart_after_failure(&recovery_window, previous_restarts, started);
                     }
-                    Recovery::Ignore => {}
+                    Recovery::ReloadIfStuck | Recovery::Ignore => {}
                 }
                 Ok(())
             }));
@@ -169,7 +265,9 @@ pub fn install(window: &tauri::WebviewWindow) -> Result<(), String> {
                 if let Ok(core) = webview.controller().CoreWebView2() {
                     let mut token = Default::default();
                     if let Err(error) = core.add_ProcessFailed(&handler, &mut token) {
-                        eprintln!("Unable to watch WebView2 process failures: {error}");
+                        crate::logging::write_native_log(&format!(
+                            "Unable to watch WebView2 process failures: {error}"
+                        ));
                     }
                 }
             }
@@ -194,11 +292,31 @@ mod tests {
     fn maps_process_failures_to_recovery() {
         assert_eq!(recovery_for_kind(0), Recovery::Restart); // browser exited
         assert_eq!(recovery_for_kind(1), Recovery::Reload); // render exited
-        assert_eq!(recovery_for_kind(2), Recovery::Reload); // unresponsive
+        assert_eq!(recovery_for_kind(2), Recovery::ReloadIfStuck); // unresponsive
         assert_eq!(recovery_for_kind(3), Recovery::Ignore); // frame renderer
         assert_eq!(recovery_for_kind(4), Recovery::Ignore); // utility
         assert_eq!(recovery_for_kind(6), Recovery::Ignore); // GPU
         assert_eq!(recovery_for_kind(99), Recovery::Ignore);
+    }
+
+    // Failure modes: one report after a sleep or a busy moment reloads the
+    // app and stops playback; separate stalls far apart add up to a reload; a
+    // page that stays stuck is never reloaded; the first report from the
+    // reloaded page reloads it again.
+    #[test]
+    fn only_a_page_that_stays_stuck_is_reloaded() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut watch = HangWatch::default();
+        assert!(!watch.report(at(0)));
+        assert!(!watch.report(at(15)));
+        assert!(watch.report(at(30)));
+        assert!(!watch.report(at(45)));
+
+        let mut watch = HangWatch::default();
+        for minute in 0..10 {
+            assert!(!watch.report(at(minute * 60)));
+        }
     }
 
     #[test]

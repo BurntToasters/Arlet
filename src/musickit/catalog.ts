@@ -111,6 +111,8 @@ export type MusicKitMusicRequest = (
 /** Backoff for HTTP 429 on reads; Retry-After wins, capped at 10 s. */
 export const RATE_LIMIT_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 const MAX_RETRY_AFTER_MS = 10_000;
+/** Pause before the one retry of a read that hit a 5xx or a lost connection. */
+const TRANSIENT_RETRY_DELAY_MS = 500;
 
 export interface MusicRequestOptions {
   sleep?: (ms: number) => Promise<void>;
@@ -120,12 +122,12 @@ export interface MusicRequestOptions {
 
 // MKError keeps the HTTP status and Response on `data`, and reports a 429
 // as errorCode QUOTA_EXCEEDED; httpStatusOf reads all of these.
-function isRateLimited(error: unknown): boolean {
+export function isRateLimited(error: unknown): boolean {
   if (httpStatusOf(error) === 429) return true;
   return mapErrorToCode(error) === "RATE_LIMITED";
 }
 
-function retryAfterMs(error: unknown): number | undefined {
+export function retryAfterMs(error: unknown): number | undefined {
   const record = asRecord(error);
   const header = [record?.data, record?.response]
     .map(
@@ -143,28 +145,68 @@ function retryAfterMs(error: unknown): number | undefined {
     : undefined;
 }
 
-/** Best supported tag for the user's languages, exact match first. */
+/** A 5xx, or no answer at all; a refusal is never one of these. */
+function isTransientFailure(error: unknown): boolean {
+  const status = httpStatusOf(error);
+  if (status !== undefined) return status >= 500;
+  return mapErrorToCode(error) === "NETWORK";
+}
+
+const isOffline = (): boolean =>
+  typeof navigator !== "undefined" && navigator.onLine === false;
+
+/** Windows names Chinese by region; Apple's storefronts name the script. */
+const CHINESE_SCRIPTS: Record<string, string> = {
+  tw: "hant",
+  hk: "hant",
+  mo: "hant",
+  cn: "hans",
+  sg: "hans",
+};
+
+/**
+ * Best supported tag for the user's languages, in their order of preference:
+ * each one is tried exactly, then by base language, before the next.
+ */
 function pickLanguage(
   preferred: readonly string[],
   supported: readonly string[],
 ): string | undefined {
   const lower = supported.map((tag) => tag.toLowerCase());
   for (const language of preferred) {
-    const exact = lower.indexOf(language.toLowerCase());
+    const wanted = language.toLowerCase();
+    const exact = lower.indexOf(wanted);
     if (exact >= 0) return supported[exact];
-  }
-  for (const language of preferred) {
-    const primary = language.split("-")[0]?.toLowerCase();
-    const index = lower.findIndex((tag) => tag.split("-")[0] === primary);
+    const [primary, ...rest] = wanted.split("-");
+    const script =
+      primary === "zh"
+        ? (rest.find((part) => part === "hans" || part === "hant") ??
+          CHINESE_SCRIPTS[rest[0] ?? ""])
+        : undefined;
+    const index = lower.findIndex((tag) => {
+      const parts = tag.split("-");
+      return (
+        parts[0] === primary && (script === undefined || parts.includes(script))
+      );
+    });
     if (index >= 0) return supported[index];
   }
   return undefined;
 }
 
 /**
+ * The reads Apple takes `l` on: the catalog, and Home recommendations among
+ * the user's own. Writes never carry it.
+ */
+const isLocalizedPath = (path: string): boolean =>
+  path.startsWith("/v1/catalog/") ||
+  /^\/v1\/me\/recommendations(?:[/?]|$)/u.test(path);
+
+/**
  * Wraps MusicKit's request function: rate-limited reads are retried with
- * bounded backoff, and catalog reads carry `l` for the user's language when
- * the storefront supports it (otherwise Apple's default applies).
+ * bounded backoff, a read that failed with a 5xx or a lost connection is tried
+ * once more, and localized reads carry `l` for the user's language when the
+ * storefront supports it (otherwise Apple's default applies).
  */
 export function createMusicRequest(
   instance: MusicKit.MusicKitInstance,
@@ -191,7 +233,7 @@ export function createMusicRequest(
         : navigator.languages?.length
           ? navigator.languages
           : [navigator.language]);
-  let language: Promise<string | undefined> | undefined;
+  let storefrontLanguages: Promise<readonly string[]> | undefined;
   // The instance outlives sign-out; another account can have another storefront.
   let languageStorefront = "";
 
@@ -200,60 +242,73 @@ export function createMusicRequest(
     query?: Record<string, unknown>,
     requestOptions?: Record<string, unknown>,
   ): Promise<unknown> => {
-    const method = String(requestOptions?.method ?? "GET").toUpperCase();
+    const method = String(
+      requestOptions?.method ??
+        asRecord(requestOptions?.fetchOptions)?.method ??
+        "GET",
+    ).toUpperCase();
     const call = (): Promise<unknown> => raw(path, query, requestOptions);
-    for (let attempt = 0; ; attempt += 1) {
+    let rateLimited = 0;
+    let retriedFailure = false;
+    for (;;) {
       try {
         return await call();
       } catch (error) {
-        const delay = RATE_LIMIT_RETRY_DELAYS_MS[attempt];
-        if (method !== "GET" || delay === undefined || !isRateLimited(error)) {
-          throw error;
+        // A write may already have been applied, so it is never sent again.
+        if (method !== "GET") throw error;
+        if (isRateLimited(error)) {
+          const delay = RATE_LIMIT_RETRY_DELAYS_MS[rateLimited];
+          if (delay === undefined) throw error;
+          rateLimited += 1;
+          await sleep(retryAfterMs(error) ?? delay);
+        } else {
+          if (retriedFailure || !isTransientFailure(error) || isOffline()) {
+            throw error;
+          }
+          retriedFailure = true;
+          await sleep(TRANSIENT_RETRY_DELAY_MS);
         }
-        await sleep(retryAfterMs(error) ?? delay);
       }
     }
   };
 
-  const resolveLanguage = (): Promise<string | undefined> => {
+  const resolveLanguage = async (): Promise<string | undefined> => {
     const storefront = String(instance.storefrontId ?? "").trim();
     // Before sign-in there is no storefront yet; nothing is cached, so the
     // language is looked up once one exists.
-    if (!storefront) return Promise.resolve(undefined);
+    if (!storefront) return undefined;
     if (storefront !== languageStorefront) {
       languageStorefront = storefront;
-      language = undefined;
+      storefrontLanguages = undefined;
     }
-    language ??= (async () => {
+    // Only the storefront's tags are kept: the preferred languages can change
+    // while the app runs.
+    storefrontLanguages ??= (async () => {
       try {
         const resource = asRecord(
-          (
-            asRecord(
-              await withRetry(
-                `/v1/storefronts/${encodeURIComponent(storefront)}`,
-              ),
-            )?.data as unknown[] | undefined
-          )?.[0],
+          dataArray(
+            await withRetry(
+              `/v1/storefronts/${encodeURIComponent(storefront)}`,
+            ),
+          )[0],
         );
         const supported = asRecord(resource?.attributes)?.supportedLanguageTags;
         return Array.isArray(supported)
-          ? pickLanguage(
-              languages(),
-              supported.filter((tag): tag is string => typeof tag === "string"),
-            )
-          : undefined;
+          ? supported.filter((tag): tag is string => typeof tag === "string")
+          : [];
       } catch {
-        language = undefined;
-        return undefined;
+        storefrontLanguages = undefined;
+        return [];
       }
     })();
-    return language;
+    return pickLanguage(languages(), await storefrontLanguages);
   };
 
   const request: MusicKitMusicRequest = async (path, query, requestOptions) => {
     // Apple's next-page paths can already carry `l`; never send it twice.
     if (
-      path.startsWith("/v1/catalog/") &&
+      isLocalizedPath(path) &&
+      (requestOptions?.method ?? "GET") === "GET" &&
       query?.l === undefined &&
       !/[?&]l=/u.test(path)
     ) {
@@ -280,19 +335,43 @@ export function createMusicRequest(
 }
 
 /**
+ * The sentence for a status. mapErrorToCode reads words in messages, so each
+ * one must keep its status's code: 404 "unavailable", 429 "too many requests",
+ * and none of those words for a server error.
+ */
+function refusalMessage(
+  status: number | undefined,
+  userPath: boolean,
+): string | undefined {
+  if (status === 401 || status === 403) {
+    return userPath
+      ? "Apple Music didn't accept your sign-in. Sign in again from Settings."
+      : "Apple Music refused the request. Try again later.";
+  }
+  if (status === 404) {
+    return "Apple Music couldn't find this. It may have been removed or is unavailable.";
+  }
+  if (status === 429) {
+    return "Apple Music is getting too many requests. Wait a minute and try again.";
+  }
+  if (status !== undefined && status >= 500) {
+    return "Apple Music is having a problem right now. Try again later.";
+  }
+  return undefined;
+}
+
+/**
  * MusicKit reports a refused request as its bare status ("403"). The status
  * and reason stay on the error; only the message the views show is replaced.
  */
 function readableRefusal(error: unknown, userPath: boolean): unknown {
-  const status = httpStatusOf(error);
-  if (status !== 401 && status !== 403) return error;
+  const message = refusalMessage(httpStatusOf(error), userPath);
+  if (message === undefined) return error;
   if (!(error instanceof Error) || !/^\s*\d*\s*$/u.test(error.message)) {
     return error;
   }
   try {
-    error.message = userPath
-      ? "Apple Music didn't accept your sign-in. Sign in again from Settings."
-      : "Apple Music refused the request. Try again later.";
+    error.message = message;
   } catch {
     // A read-only message keeps the original text.
   }
@@ -361,7 +440,7 @@ function rawMusicKitMusicRequest(
       }
     }
   }
-  throw new Error("MusicKit v3 catalog API is not available.");
+  throw new Error("Apple Music is not available right now.");
 }
 
 export function storefrontFromMeResponse(raw: unknown): string | null {
@@ -393,7 +472,7 @@ async function fetchStorefrontFromMe(
   const fromMe = storefrontFromMeResponse(await request("/v1/me/storefront"));
   if (fromMe) return fromMe;
   throw new Error(
-    "MusicKit storefront is not available. Sign in and try again.",
+    "Apple Music couldn't tell your account's country. Sign in and try again.",
   );
 }
 
@@ -505,6 +584,39 @@ function cleanRatedTrack(
   };
 }
 
+/** Most ids Apple takes in one songs lookup. */
+const CLEAN_LOOKUP_BATCH_IDS = 300;
+/**
+ * Most characters of joined ids in one lookup, to bound the URL. 300 ids of
+ * ten digits are 3,299 characters, or 3,897 with each comma sent as %2C, so
+ * only longer ids split a batch early.
+ */
+const CLEAN_LOOKUP_ID_CHARS = 4_000;
+/** Lookups sent at a time. */
+const CLEAN_LOOKUP_CONCURRENCY = 3;
+
+function cleanLookupBatches(ids: readonly string[]): string[][] {
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let chars = 0;
+  for (const id of ids) {
+    // Three more for the comma, as it is when encoded.
+    const size = id.length + 3;
+    if (
+      batch.length >= CLEAN_LOOKUP_BATCH_IDS ||
+      (batch.length > 0 && chars + size > CLEAN_LOOKUP_ID_CHARS)
+    ) {
+      batches.push(batch);
+      batch = [];
+      chars = 0;
+    }
+    batch.push(id);
+    chars += size;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
+}
+
 /**
  * Resolves tracks for Clean playback. Known clean tracks pass through; every
  * other track needs an exact catalog `clean` rating. Explicit tracks are
@@ -558,21 +670,34 @@ export async function resolveCleanTracks(
     } else {
       const base = `/v1/catalog/${encodeURIComponent(storefront)}/songs`;
       const originalResources = new Map<string, AppleMusicResource>();
-      const ids = [...unknownIds.keys()];
-      for (let offset = 0; offset < ids.length; offset += 25) {
-        const batch = ids.slice(offset, offset + 25);
-        try {
-          const resources = resourcesById(
-            await request(base, { ids: batch.join(",") }),
-          );
-          for (const [id, resource] of resources) {
-            originalResources.set(id, resource);
+      const batches = cleanLookupBatches([...unknownIds.keys()]);
+      const lookup = request;
+      let nextBatch = 0;
+      const lookUpBatches = async (): Promise<void> => {
+        for (
+          let batch = batches[nextBatch++];
+          batch;
+          batch = batches[nextBatch++]
+        ) {
+          try {
+            const resources = resourcesById(
+              await lookup(base, { ids: batch.join(",") }),
+            );
+            for (const [id, resource] of resources) {
+              originalResources.set(id, resource);
+            }
+          } catch {
+            // Missing resources below count each song whose rating could not
+            // be obtained; a failed batch does not add another failure count.
           }
-        } catch {
-          // Missing resources below count each song whose rating could not
-          // be obtained; a failed batch does not add another failure count.
         }
-      }
+      };
+      await Promise.all(
+        Array.from(
+          { length: Math.min(CLEAN_LOOKUP_CONCURRENCY, batches.length) },
+          lookUpBatches,
+        ),
+      );
 
       for (const [id, positions] of unknownIds) {
         const resource = originalResources.get(id);

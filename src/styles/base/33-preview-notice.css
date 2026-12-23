@@ -16,7 +16,7 @@
 .preview-notice > svg {
   flex: none;
   margin-top: 1px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .preview-notice-copy {
   display: grid;
@@ -35,8 +35,8 @@
 }
 .preview-notice-dismiss {
   display: grid;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-xs);

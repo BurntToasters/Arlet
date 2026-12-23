@@ -26,8 +26,8 @@ export function setActiveSelection(
 }
 
 /**
- * The selected songs, in list order, when `trackId` is one of 2 or more
- * selected songs and `from` (a row) sits in the selecting list. Undefined
+ * The selected songs, in list order, when `from` is a selected row of the
+ * selecting list and holds `trackId`, with 2 or more rows selected. Undefined
  * otherwise, so a single row keeps its menu.
  */
 export function activeSelectionFor(
@@ -36,6 +36,8 @@ export function activeSelectionFor(
 ): Track[] | undefined {
   const active = activeSelection;
   if (!active || !from || !active.owner?.contains(from)) return undefined;
+  // Another copy of a selected song is a different row.
+  if (!from.closest("li")?.classList.contains("is-selected")) return undefined;
   if (!active.tracks.some((track) => track.id === trackId)) return undefined;
   return [...active.tracks];
 }
@@ -70,13 +72,14 @@ export function isTrackDrag(
 export interface TrackSelection {
   /** The selected songs, in list order. */
   tracks: Track[];
-  isSelected: (trackId: string) => boolean;
+  /** `index` is the row's position in `tracks`. */
+  isSelected: (index: number) => boolean;
   /**
    * Ctrl or Meta toggles a row, Shift selects the range from the anchor. A
    * plain click only moves the anchor. Returns true when the click was a
    * selection gesture, so the row must not play.
    */
-  handleClick: (event: MouseEvent, track: Track) => boolean;
+  handleClick: (event: MouseEvent, index: number) => boolean;
   selectAll: () => void;
   clear: () => void;
   /** Ctrl+A selects the loaded rows; Escape clears a selection. */
@@ -86,7 +89,20 @@ export interface TrackSelection {
 }
 
 /**
- * Multi-select for one song list. The selection is kept by track id, so it
+ * One key per row: the song id and which copy of it this is, so two copies
+ * select separately and a selection survives a sort or a reload.
+ */
+function rowKeys(tracks: readonly Track[]): string[] {
+  const copies = new Map<string, number>();
+  return tracks.map((track) => {
+    const copy = copies.get(track.id) ?? 0;
+    copies.set(track.id, copy + 1);
+    return `${copy}:${track.id}`;
+  });
+}
+
+/**
+ * Multi-select for one song list. The selection is kept by row key, so it
  * survives rows leaving the DOM. `scope` names the list (section or album
  * or playlist); a change of scope clears the selection.
  */
@@ -94,32 +110,33 @@ export function useTrackSelection(
   tracks: readonly Track[],
   scope: string,
 ): TrackSelection {
-  const [ids, setIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [keys, setKeys] = useState<ReadonlySet<string>>(() => new Set());
   const anchorRef = useRef<string | undefined>(undefined);
   const panelRef = useRef<HTMLElement | null>(null);
   const setPanel = useCallback((node: HTMLElement | null) => {
     panelRef.current = node;
   }, []);
+  const rows = useMemo(() => rowKeys(tracks), [tracks]);
   const selected = useMemo(
-    () => tracks.filter((track) => ids.has(track.id)),
-    [tracks, ids],
+    () => tracks.filter((_, index) => keys.has(rows[index] as string)),
+    [tracks, rows, keys],
   );
 
   useLayoutEffect(() => {
     anchorRef.current = undefined;
-    setIds((current) => (current.size ? new Set() : current));
+    setKeys((current) => (current.size ? new Set() : current));
   }, [scope]);
 
-  // Drops selected songs that a filter or a new sort has hidden.
+  // Drops selected rows that a filter or a new sort has hidden.
   useLayoutEffect(() => {
     if (!tracks.length) return;
-    setIds((current) => {
+    setKeys((current) => {
       if (current.size === 0) return current;
-      const loaded = new Set(tracks.map((track) => track.id));
-      const kept = new Set([...current].filter((id) => loaded.has(id)));
+      const loaded = new Set(rows);
+      const kept = new Set([...current].filter((key) => loaded.has(key)));
       return kept.size === current.size ? current : kept;
     });
-  }, [tracks]);
+  }, [tracks, rows]);
 
   // Read by the context menu and by dragstart, so it follows every change.
   useLayoutEffect(() => {
@@ -129,43 +146,44 @@ export function useTrackSelection(
 
   const selectAll = (): void => {
     if (!tracks.length) return;
-    anchorRef.current = tracks[0]?.id;
-    setIds(new Set(tracks.map((track) => track.id)));
+    anchorRef.current = rows[0];
+    setKeys(new Set(rows));
   };
 
   const clear = (): void => {
     anchorRef.current = undefined;
-    setIds((current) => (current.size ? new Set() : current));
+    setKeys((current) => (current.size ? new Set() : current));
   };
 
-  const handleClick = (event: MouseEvent, track: Track): boolean => {
+  const handleClick = (event: MouseEvent, index: number): boolean => {
+    const key = rows[index];
+    if (key === undefined) return false;
     const toggle = event.ctrlKey || event.metaKey;
     if (!toggle && !event.shiftKey) {
-      anchorRef.current = track.id;
+      anchorRef.current = key;
       return false;
     }
-    const anchorIndex = tracks.findIndex(
-      (item) => item.id === anchorRef.current,
-    );
-    const targetIndex = tracks.findIndex((item) => item.id === track.id);
     if (event.shiftKey) {
+      const anchorIndex = anchorRef.current
+        ? rows.indexOf(anchorRef.current)
+        : -1;
       // Without a usable anchor, Shift starts a selection at this row.
-      if (anchorIndex < 0 || targetIndex < 0) {
-        anchorRef.current = track.id;
-        setIds(new Set([track.id]));
+      if (anchorIndex < 0) {
+        anchorRef.current = key;
+        setKeys(new Set([key]));
         return true;
       }
-      const from = Math.min(anchorIndex, targetIndex);
-      const to = Math.max(anchorIndex, targetIndex);
-      const range = tracks.slice(from, to + 1).map((item) => item.id);
-      setIds(toggle ? new Set([...ids, ...range]) : new Set(range));
+      const from = Math.min(anchorIndex, index);
+      const to = Math.max(anchorIndex, index);
+      const range = rows.slice(from, to + 1);
+      setKeys(toggle ? new Set([...keys, ...range]) : new Set(range));
       return true;
     }
-    anchorRef.current = track.id;
-    setIds((current) => {
+    anchorRef.current = key;
+    setKeys((current) => {
       const next = new Set(current);
-      if (next.has(track.id)) next.delete(track.id);
-      else next.add(track.id);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
     return true;
@@ -182,7 +200,7 @@ export function useTrackSelection(
       selectAll();
       return;
     }
-    if (event.key === "Escape" && ids.size > 0) {
+    if (event.key === "Escape" && keys.size > 0) {
       event.preventDefault();
       clear();
     }
@@ -190,7 +208,7 @@ export function useTrackSelection(
 
   return {
     tracks: selected,
-    isSelected: (trackId) => ids.has(trackId),
+    isSelected: (index) => keys.has(rows[index] ?? ""),
     handleClick,
     selectAll,
     clear,

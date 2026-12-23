@@ -46,7 +46,6 @@ fn main() {
         "set_mini_player_on_top",
         "quit_ready",
         "quit_app",
-        "restart_app",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

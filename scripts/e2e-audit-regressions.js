@@ -718,10 +718,14 @@ async function settingsSave(page, check, dataDir, logDir, artifactDir) {
     ) {
       await sleep(50);
     }
-    await required(
+    // A refused save puts the earlier theme back: the select shows the store's
+    // value, and the page drops the theme the change applied at once.
+    const earlierPageTheme =
+      before.theme === "system" ? null : String(before.theme);
+    const restored = await waitFor(
       page,
-      `document.querySelector(${q(`${SETTINGS_SECTION} select`)})?.value === ${q(rejectedTheme)}`,
-      "Requested theme was not reflected in Settings",
+      `document.querySelector(${q(`${SETTINGS_SECTION} select`)})?.value === ${q(before.theme)} && (document.documentElement.dataset.theme ?? null) === ${q(earlierPageTheme)}`,
+      3000,
     );
     const nativeFailureObserved =
       settingsSaveFailureCount(logPath) > failureCountBefore;
@@ -733,6 +737,7 @@ async function settingsSave(page, check, dataDir, logDir, artifactDir) {
     const saved = readSettings(settingsPath);
     const ui = await page.evaluate(`
       return {
+        selected: document.querySelector(${q(`${SETTINGS_SECTION} select`)})?.value ?? null,
         theme: document.documentElement.dataset.theme ?? null,
         errors: [...document.querySelectorAll(".action-toast:not(.action-toast-success) .action-toast-message")]
           .map((node) => node.textContent),
@@ -743,12 +748,14 @@ async function settingsSave(page, check, dataDir, logDir, artifactDir) {
       beforeTheme: before.theme,
       requestedTheme: rejectedTheme,
       savedTheme: saved.theme,
+      restored,
       visibleError,
       ui,
     };
     check(
-      "failed native settings saves keep the persisted value and show visible error feedback",
+      "a refused settings save puts the earlier theme back and shows an error",
       nativeFailureObserved &&
+        restored &&
         saved.theme === before.theme &&
         visibleError &&
         ui.errors.length > 0,

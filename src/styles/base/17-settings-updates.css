@@ -41,3 +41,18 @@
   flex: 0 0 auto;
   margin-top: 0;
 }
+
+/* The reset dialog's list scrolls in a short window; its buttons stay put. */
+.reset-settings-details {
+  min-height: 0;
+  overflow-y: auto;
+}
+.reset-settings-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 2px 20px;
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--text-muted);
+  font-size: 13px;
+}

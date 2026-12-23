@@ -2,9 +2,9 @@
 
 Arlet releases are built on a Windows release VM and orchestrated by Node.js
 scripts (`scripts/`), following the same architecture as postal-snap (Windows
-scope only). The pipeline is an explicit state machine: preflight → version
-sync → licenses → quality gate → session → builds → signing → draft → verify
-→ publish → verify.
+scope only). The pipeline is an explicit state machine: preflight → licenses →
+version sync → quality gate → session → draft → builds → signing and upload →
+mirror → draft verification → publish → published verification.
 
 The quality gate includes the offline built-frontend smoke in
 [`docs/TESTING.md`](TESTING.md). Apple authorization, signed canary installers,
@@ -27,11 +27,13 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
    `.env` (see `.env.example`). Only the exact value `SKIP_WIN_CODESIGN=1`
    permits unsigned beta/local-development builds; the centralized release
    policy rejects it for stable versions, and CI/release VMs never set it.
-3. **GPG.** Set `GPG_KEY_ID` in `.env` for detached `.asc` signatures.
+3. **GPG.** Set `GPG_KEY_ID` or `GPG_RELEASE_FINGERPRINT` in `.env` for
+   detached `.asc` signatures.
 4. **Archive mirror.** Set `AFTER_PACK_LOC` in `.env` to an absolute archive
    directory **outside** the repository. Stable releases refuse to finalize
    without it: after verification, cleaned artifacts are mirrored there with
-   hash checks, because `release:finalize` then resets the checkout.
+   hash checks, because `release:finalize` then resets the checkout to the
+   released commit.
    Betas skip the mirror unless `OVERRIDE_BETA_MIRROR_SKIP=1`.
 5. **MusicKit developer token (hosted).** Release builds embed no token. Each
    launch downloads a signed copy from
@@ -156,9 +158,9 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
 
    The publish refuses, before any upload, when:
 
-   - the live file is unreachable, answers other than 403 or 404, is not a
-     valid policy, or does not verify. A 403 or 404 means nothing is published
-     yet (the first publish);
+   - the live file is unreachable, answers other than 200 or 404 (a 403 is an
+     error), is not a valid policy, or does not verify;
+   - the live file answers 404 and `--first-publish` was not passed;
    - `--issued-at` (default: now) is not newer than the live `issuedAt`;
    - a floor is lower than the live floor, unless `--allow-lower` is passed.
      `0.0.0` counts as lower;
@@ -171,10 +173,13 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
    A beta floor above the stable feed version prints a warning and still
    publishes (see the beta floor note above).
 
-   **First publish.** Before the first publish, confirm that the beta floor is
-   a released, installable beta: the beta feed manifests must already serve that
-   version or higher. Until the first successful publish, `min-version:check`
-   fails with "is not published" (HTTP 403 or 404); that is expected.
+   **First publish.** Add `--first-publish` to the publish command (and its dry
+   run). Use it only when no policy was ever published: it accepts a 404, so
+   there is no live file to compare floors against. Before the first publish,
+   confirm that the beta floor is a released, installable beta: the beta feed
+   manifests must already serve that version or higher. Until the first
+   successful publish, `min-version:check` fails with "is not published"
+   (HTTP 404); that is expected.
 
    `npm run min-version:check` is read-only and needs no secrets. It requires
    the live file to answer 200, be a valid policy, and verify against the pinned
@@ -218,7 +223,7 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
 7. **GitHub CLI.** `gh auth login` with rights to create/edit releases in
    `BurntToasters/Arlet`. `GH_REPO_OWNER`/`GH_REPO_NAME` retargeting is
    available only for beta/local recovery; stable runs require the canonical
-   repository.
+   repository. `release:preflight` requires `gh auth status` to pass.
 
 ## License notices
 
@@ -234,14 +239,18 @@ canonical text in `scripts/license-texts/`. Add the missing text there.
 - `release:preflight` enforces the branch, a clean tree pushed to its
   upstream, synchronized versions (`package.json`, `tauri.conf.json`,
   `Cargo.toml`), updater pubkey presence, NSIS target config, and credential
-  hygiene (no `.p8` in the worktree, `.env` never staged, no Vite-exposed
-  MusicKit developer token), and the live hosted MusicKit token (step 5).
-- Stable release boundaries reject recovery overrides such as
-  `SKIP_WIN_CODESIGN`, `FORCE_UPLOAD`, `SKIP_RELEASE_MIRROR`,
-  `ALLOW_ASSET_REPLACE`, `SKIP_E2E`, `SKIP_WIN_CONTEXT_MENU`, and
-  `SKIP_CARGO_INTEGRATION`; they also reject disabled
-  `ENFORCE_LINUX_X64_PACKAGE_SET` and non-canonical GitHub/download/feed
-  targets.
+  hygiene (no `.p8` in the worktree, no tracked private key or `.env*` file
+  other than `.env.example`, no Vite-exposed MusicKit developer token), and the
+  live hosted MusicKit token (step 5).
+- Before any build it also requires the settings the later steps need, and
+  lists every missing one at once: `GPG_KEY_ID` or `GPG_RELEASE_FINGERPRINT`,
+  `TAURI_SIGNING_PRIVATE_KEY`, the `AZURE_*` signing values (unless
+  `SKIP_WIN_CODESIGN=1`), `AFTER_PACK_LOC` for a stable, and a working
+  `gh auth status`. It reads them from the environment, so run it on its own as
+  `npx dotenv -e .env -- npm run release:preflight`.
+- Stable release boundaries reject the recovery overrides `SKIP_WIN_CODESIGN`,
+  `FORCE_UPLOAD`, and `SKIP_RELEASE_MIRROR`, and non-canonical GitHub or updater
+  feed targets (`GH_REPO_OWNER`, `GH_REPO_NAME`, `UPDATER_LIVE_BASE_URL`).
   These switches remain available only for intentional beta or local
   development flows.
 
@@ -284,6 +293,10 @@ discard tracked, staged, and untracked changes without asking, keeping only
 ignored files such as `.env`, `node_modules`, and build output. A missing remote
 target fails before anything is discarded.
 
+Run the whole flow inside the Visual Studio developer shell: open it with
+`npm run wc`, then type the commands below in that shell. The ARM64 build needs
+`clang`, which is only on that shell's `PATH`; preflight stops without it.
+
 ```text
 npm run r                        # sync the VM to origin/main
 npm run release:win              # prerelease:prepare (warning + token renewal when due + preflight + licenses), then release:prepare steps (bootstrap + full test:all + clean artifacts + build session), then release:win:continue
@@ -306,14 +319,41 @@ evidence, and reports from dirty or different commits do not count. Non-Windows
 hosts still fail.
 
 `release:win:continue` runs: session verify → licenses → draft (single
-creator) → Rust targets → x64 + ARM64 NSIS builds (in-build Authenticode via
+creator, made before the builds) → Rust targets → x64 + ARM64 NSIS builds (in-build Authenticode via
 `bundle.windows.signCommand`, then a skip-if-signed safety pass) → updater
 manifest generation → GPG sign + upload → mirror cleaned artifacts to
-`AFTER_PACK_LOC` + reset the checkout (`release:finalize`; `finalize-reset.js`
-refuses when anything besides release by-products is uncommitted or local
-commits are unpushed) → draft verification
+`AFTER_PACK_LOC` + reset the checkout to the released commit
+(`release:finalize`; `finalize-reset.js` refuses when anything besides release
+by-products is uncommitted or local commits are unpushed) → draft verification
 (installers, checksums, signatures, updater manifests, and
 manifest-to-sidecar references).
+
+### When the mirror or a later step fails
+
+The builds are done and uploaded, and `release/` is intact, so do not rebuild.
+Fix the cause, then run:
+
+```text
+npm run release:finalize         # mirror and reset; safe to repeat
+npm run release:verify:draft
+```
+
+`release:win:resume` also works after a failed copy, because the build session
+is kept until the copy is verified, but it repeats both builds. After a verified
+copy the session is gone and only the two commands above apply.
+
+### Unsigned betas
+
+A beta built with `SKIP_WIN_CODESIGN=1` needs `--allow-unsigned-beta` at both
+gates. `release:win` runs draft verification without it, so that last step
+fails; run it again with the flag:
+
+```text
+npm run release:verify:draft -- --allow-unsigned-beta
+npm run release:publish -- --allow-unsigned-beta
+```
+
+Stable releases are always signed.
 
 After every platform job finishes:
 
@@ -365,10 +405,20 @@ latest stable release only after the prerelease is published (the recovery
 command does the same after verifying the beta is published). A GitHub asset
 lock, staging names, adjacent rename swap, rollback, and orphan cleanup
 protect the live beta feed while multiple release VMs are active. If
-publication or the post-publish sync loses connectivity, run:
+publication, the post-publish sync, or the feed swap itself is interrupted
+(lost connection, killed process), run this from the beta's checkout:
 
 ```text
 npm run release:sync-beta-manifests
+```
+
+An interrupted run can leave the lock asset `arlet-beta-manifest-sync-lock` on
+the latest stable release. The next sync then waits and gives up with "Timed out
+waiting for another beta-manifest synchronization". After confirming that no
+release VM is syncing, delete that one asset and run the sync again:
+
+```powershell
+gh release delete-asset <latest stable tag> arlet-beta-manifest-sync-lock --repo BurntToasters/Arlet
 ```
 
 The recovery command requires the beta tag to be published, cryptographically
@@ -386,9 +436,13 @@ accident.
   every Tauri updater artifact against the public key pinned in
   `src-tauri/tauri.conf.json`, checks that every manifest signature matches the
   corresponding `.sig` sidecar, and validates complete `SHA256SUMS` coverage
-  plus the detached `SHA256SUMS.asc` signature.
+  plus the detached `SHA256SUMS.asc` signature. Draft verification also
+  verifies the `.asc` signature of every installer, `.sig`, and manifest.
 - Never put `.p8` keys, Apple credentials, Authenticode credentials, or the
   updater private key in routine CI. CI builds unsigned smoke artifacts only.
+- Release steps run with `.env` loaded. Children that run cargo or third-party
+  code get an environment without release secrets
+  (`scripts/safe-child-env.cjs`), except for what a signing step needs.
 - Release sessions expire after 24h and are bound to the exact
   commit/toolchain/lockfiles; stale sessions must not be resumed.
 
@@ -409,6 +463,15 @@ written down here.
 - **Watch for MusicKit changes.** Apple updates MusicKit JS in place. The same
   workflow runs the native E2E weekly; its "live MusicKit keeps every API
   Arlet relies on" check lists anything Apple removed.
+- **Watch the live updater feed.** The `Weekly checks` workflow
+  (`.github/workflows/weekly-checks.yml`) runs `npm run release:check-feed` and
+  fails when the published feed is incomplete, an installer cannot be
+  downloaded, or a feed serves a version below the minimum-version floor. It
+  needs no keys, so run it by hand after any manual change to release assets.
+  The same workflow runs the npm and cargo audits.
+- **Watch the hosted signed files.** The `signed-files` job in the `Canary`
+  workflow checks weekly that the hosted token and the minimum-version policy
+  still have valid signatures.
 - **Keep the updater key backed up.** If `TAURI_SIGNING_PRIVATE_KEY` is lost,
   existing installs can never auto-update again. The same key signs the hosted
   MusicKit token and minimum-version policy, so losing it also prevents token

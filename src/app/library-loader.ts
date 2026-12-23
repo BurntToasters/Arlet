@@ -6,6 +6,7 @@ import {
   clearLibraryState,
   getState,
   setLibraryOffline,
+  type LibrarySection,
 } from "../state.ts";
 import {
   safeErrorMessage,
@@ -13,6 +14,7 @@ import {
 } from "./controller-support.ts";
 import {
   createDetailRequests,
+  notReadyMessage,
   type LibraryLoaderDeps,
 } from "./library-loader-helpers.ts";
 import { createSectionLoader } from "./library-loader-sections.ts";
@@ -68,7 +70,7 @@ export function createLibraryLoader(
       throw new Error("Sign in to access your Apple Music library.");
     }
     if (!libraryClient) {
-      throw new Error("Apple Music library is still initializing.");
+      throw new Error(notReadyMessage());
     }
     return libraryClient;
   };
@@ -76,7 +78,7 @@ export function createLibraryLoader(
   const requireMusicClient = (): AppleMusicLibraryClient => {
     requireMusic();
     if (!libraryClient) {
-      throw new Error("Apple Music catalog is still initializing.");
+      throw new Error(notReadyMessage());
     }
     return libraryClient;
   };
@@ -95,14 +97,30 @@ export function createLibraryLoader(
     ...deps,
     detailRequests,
     loadLibrarySection: sections.loadLibrarySection,
+    showCachedSection: sections.showCachedSection,
   });
   const folders = createPlaylistFolderLoader({
     ...deps,
     detailRequests,
     loadOfflineDetail: details.loadOfflineDetail,
     refreshLibrarySection: sections.refreshLibrarySection,
-    refreshedSections: sections.refreshedSections,
   });
+
+  /** Refresh of the playlists section reloads their folders too. */
+  const refreshLibrarySection = async (
+    section: LibrarySection,
+  ): Promise<void> => {
+    if (section !== "playlists") {
+      return sections.refreshLibrarySection(section);
+    }
+    const results = await Promise.allSettled([
+      sections.refreshLibrarySection(section),
+      folders.loadPlaylistFolder(),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  };
 
   const clearLibraryCache = (): Promise<void> =>
     cache.clearLibraryCache(() => {
@@ -126,7 +144,7 @@ export function createLibraryLoader(
     loadLibrarySection: sections.loadLibrarySection,
     loadMoreLibrarySection: sections.loadMoreLibrarySection,
     loadAllLibrarySection: sections.loadAllLibrarySection,
-    refreshLibrarySection: sections.refreshLibrarySection,
+    refreshLibrarySection,
     loadHome: home.loadHome,
     loadDetail: details.loadDetail,
     loadPlaylist: details.loadPlaylist,

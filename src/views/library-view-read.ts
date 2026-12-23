@@ -92,3 +92,16 @@ export function readPlaylistFolderItems(
   const folder = objectValue(details?.playlistFolder);
   return Array.isArray(folder?.items) ? folder.items : NO_ITEMS;
 }
+
+/** What went wrong reading the playlist folders, when something did. */
+export function readPlaylistFolderStatus(
+  state: Pick<RuntimeAppState, "library">,
+): { error?: string; failed: boolean; stale: boolean } {
+  const details = objectValue(readLibrary(state).details);
+  const folder = objectValue(details?.playlistFolder);
+  return {
+    error: stringValue(folder?.error),
+    failed: folder?.status === "error",
+    stale: folder?.stale === true,
+  };
+}

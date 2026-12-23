@@ -18,7 +18,11 @@ import type { Track } from "../domain/music.ts";
 function formatDuration(durationMs?: number): string {
   if (!durationMs || durationMs <= 0) return "—";
   const seconds = Math.floor(durationMs / 1000);
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = String(seconds % 60).padStart(2, "0");
+  if (minutes < 60) return `${minutes}:${rest}`;
+  const pastHour = String(minutes % 60).padStart(2, "0");
+  return `${Math.floor(minutes / 60)}:${pastHour}:${rest}`;
 }
 
 export interface SongRowProps {
@@ -85,6 +89,15 @@ export function SongRow({
     ...(favorite ? ["favorite"] : []),
     ...(track.explicit ? ["explicit"] : []),
   ];
+  const duration = formatDuration(track.durationMs);
+  // The row shows these too, so its name carries them.
+  const shownLabel = [
+    trackLabel,
+    track.albumTitle,
+    track.durationMs && track.durationMs > 0 ? duration : undefined,
+  ]
+    .filter(Boolean)
+    .join(", ");
   const playFlags = [
     ...(current ? [nowPlaying === "playing" ? "now playing" : "paused"] : []),
     // Selection is part of the play button's name; a plain list has no aria-selected.
@@ -103,6 +116,7 @@ export function SongRow({
           .join(" ")}
         title={unavailable ? "Not available on Apple Music" : undefined}
         {...contextData}
+        data-context-playable={unavailable ? "false" : undefined}
         data-context-explicit={
           track.explicit === undefined ? undefined : String(track.explicit)
         }
@@ -136,10 +150,10 @@ export function SongRow({
           disabled={disabled || unavailable}
           aria-label={
             unavailable
-              ? `${trackLabel} (${["not available on Apple Music", ...extras].join(", ")})`
+              ? `${shownLabel} (${["not available on Apple Music", ...extras].join(", ")})`
               : playFlags.length
-                ? `Play ${trackLabel} (${playFlags.join(", ")})`
-                : `Play ${trackLabel}`
+                ? `Play ${shownLabel} (${playFlags.join(", ")})`
+                : `Play ${shownLabel}`
           }
           aria-current={current ? "true" : undefined}
           onClick={(event) => {
@@ -195,14 +209,9 @@ export function SongRow({
               E
             </span>
           ) : null}
-          <span className={durationClassName}>
-            {formatDuration(track.durationMs)}
-          </span>
+          <span className={durationClassName}>{duration}</span>
         </button>
-        <div
-          className="song-row-actions"
-          aria-label={`Actions for ${trackLabel}`}
-        >
+        <div className="song-row-actions">
           <button
             className="song-row-action song-row-next"
             type="button"

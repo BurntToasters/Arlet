@@ -34,7 +34,7 @@ export function LibraryTrackRow({
   discTrackNumbers?: boolean;
   /** Multi-select; see SongRow. */
   selected?: boolean;
-  onSelect?: (event: MouseEvent, track: Track) => boolean;
+  onSelect?: (event: MouseEvent, index: number) => boolean;
 }): JSX.Element {
   const appController = useAppController();
   const track = toTrack(resource);
@@ -58,22 +58,31 @@ export function LibraryTrackRow({
       contextData={{ ...contextData(resource, "track"), ...collectionContext }}
       discTrackNumbers={discTrackNumbers}
       selected={selected}
-      onSelect={onSelect ? (event) => onSelect(event, track) : undefined}
+      onSelect={onSelect ? (event) => onSelect(event, index) : undefined}
     />
   );
 }
+
+const KIND_LABELS = {
+  album: "Album",
+  artist: "Artist",
+  playlist: "Playlist",
+} as const;
 
 export function ResourceCard({
   resource,
   kind,
   onOpen,
   editInAppleMusic = false,
+  listItem,
 }: {
   resource: ResourceLike;
   kind: "album" | "artist" | "playlist";
   onOpen: () => void;
   /** Opt-in for the playlist area; adds "Edit in Apple Music" to editable library playlists. */
   editInAppleMusic?: boolean;
+  /** For a card in a grid with role="list". */
+  listItem?: boolean;
 }): JSX.Element {
   const appController = useAppController();
   const Icon =
@@ -83,6 +92,7 @@ export function ResourceCard({
   const collectionKind = kind === "artist" ? undefined : kind;
   return (
     <CardShell
+      listItem={listItem}
       contextData={{
         ...contextData(resource, kind),
         ...(kind === "playlist" && editInAppleMusic
@@ -113,7 +123,7 @@ export function ResourceCard({
         <span className="library-card-copy">
           <strong title={resource.title}>{resource.title}</strong>
           <small title={resource.artistName}>
-            {resource.artistName ?? kind}
+            {resource.artistName ?? KIND_LABELS[kind]}
           </small>
         </span>
       </button>

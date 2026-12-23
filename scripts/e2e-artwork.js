@@ -329,9 +329,8 @@ async function runView(page, check, view, artifactDir) {
   }
 }
 
-// The discovery suite signs the fixture back in, but the app stays signed out
-// until its own sign-in runs (a sign-in from elsewhere is left to the sign-in
-// flow). So this suite signs in through Settings, as the other suites do.
+// The app only takes up a sign-in made through its own flow (one made elsewhere
+// is left to that flow), so this suite signs in through Settings.
 const AUTH_BUTTON = `[...document.querySelectorAll("button")].find((node) => ["Sign in", "Sign out"].includes(node.textContent.trim()))`;
 
 async function signedInNow(page) {
@@ -472,9 +471,8 @@ export async function runArtwork({ page, check, artifactDir }) {
     await fixtureCall(page, "configure", [
       { artworkGrid: true, artworkTemplate: artworkTemplate(icon) },
     ]);
-    // Home and the library load once per session. Discovery, before this in
-    // the full suite, leaves the app signed out; on its own the app is still
-    // signed in with them loaded, so sign out the same way first.
+    // Home and the library load once per session, and the app is signed in with
+    // them loaded by now, so sign out first to make them load again.
     if (await signedInNow(page)) await leaveSignedOut(page);
     await ensureSignedIn(page, check);
     for (const view of VIEWS) {

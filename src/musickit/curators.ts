@@ -1,6 +1,7 @@
 import { asRecord, dataArray, responseBody, safeNextPath } from "./response.ts";
 import type { Artwork, Playlist } from "../domain/music.ts";
 import type { CuratorKind } from "../routing/router.ts";
+import { httpStatusOf } from "./errors.ts";
 import {
   resolveMusicKitMusicRequest,
   resolveStorefront,
@@ -34,11 +35,14 @@ export interface CuratorPage {
   playlists: Playlist[];
   /** Apple's path to the next page of `playlists`, when there is one. */
   next?: string;
+  /** Some playlist lookups failed, so the page should be read again later. */
+  partial?: true;
 }
 
 export interface CuratorPlaylistsPage {
   playlists: Playlist[];
   next?: string;
+  partial?: true;
 }
 
 /** The curator of a catalog playlist, from its curator relationship. */
@@ -96,12 +100,14 @@ const PLAYLIST_BATCH_SIZE = 25;
 /**
  * Full playlists for the references Apple sent. A reference with attributes
  * is used as it is; bare ids are read in batches. Ids Apple does not return
- * are left out, and the order of the references is kept by the caller.
+ * are left out, and the order of the references is kept by the caller. A
+ * failed batch leaves the others in place; the call rejects only when that
+ * leaves no playlist at all.
  */
 async function resolvePlaylists(
   context: CatalogContext,
   refs: readonly AppleMusicResource[],
-): Promise<Map<string, Playlist>> {
+): Promise<{ playlists: Map<string, Playlist>; partial: boolean }> {
   const unique = new Map<string, AppleMusicResource>();
   for (const ref of refs) {
     const id = stringValue(asRecord(ref)?.id);
@@ -117,17 +123,23 @@ async function resolvePlaylists(
     else bare.push(id);
   }
   // One `ids=` read per chunk, not one read per playlist.
+  let failure: { error: unknown } | undefined;
   for (let start = 0; start < bare.length; start += PLAYLIST_BATCH_SIZE) {
     const chunk = bare.slice(start, start + PLAYLIST_BATCH_SIZE);
-    const raw = await context.request(catalogPath(context, "playlists"), {
-      ids: chunk.join(","),
-    });
-    for (const resource of resourcesOf(raw)) {
-      const playlist = normalizePlaylistResource(resource);
-      if (playlist) playlists.set(playlist.id, playlist);
+    try {
+      const raw = await context.request(catalogPath(context, "playlists"), {
+        ids: chunk.join(","),
+      });
+      for (const resource of resourcesOf(raw)) {
+        const playlist = normalizePlaylistResource(resource);
+        if (playlist) playlists.set(playlist.id, playlist);
+      }
+    } catch (error) {
+      failure ??= { error };
     }
   }
-  return playlists;
+  if (failure && playlists.size === 0) throw failure.error;
+  return { playlists, partial: failure !== undefined };
 }
 
 function playlistsFor(
@@ -158,6 +170,27 @@ function notesOf(value: unknown): string | undefined {
 }
 
 /**
+ * An Apple curator with its grouped playlists. The view is not documented, so
+ * a refusal of it reads the curator with its plain playlists instead.
+ */
+async function readAppleCurator(
+  context: CatalogContext,
+  path: string,
+): Promise<unknown> {
+  const plain = { include: "playlists" };
+  try {
+    return await context.request(path, {
+      ...plain,
+      views: "grouped-playlists",
+    });
+  } catch (error) {
+    const status = httpStatusOf(error);
+    if (status !== 400 && status !== 404) throw error;
+    return context.request(path, plain);
+  }
+}
+
+/**
  * A curator with its playlists. Apple curators are read with their grouped
  * playlists; other curators with the flat `playlists` relationship.
  */
@@ -168,12 +201,11 @@ export async function loadCuratorPage(
 ): Promise<CuratorPage> {
   const context = await catalogContext(instance);
   const segments = `${kind === "apple" ? "apple-curators" : "curators"}/${encodeURIComponent(id)}`;
-  const query =
-    kind === "apple"
-      ? { include: "playlists", views: "grouped-playlists" }
-      : { include: "playlists" };
+  const path = catalogPath(context, segments);
   const resource = resourcesOf(
-    await context.request(catalogPath(context, segments), query),
+    kind === "apple"
+      ? await readAppleCurator(context, path)
+      : await context.request(path, { include: "playlists" }),
   )[0];
   if (!resource) throw new Error("This curator could not be found.");
 
@@ -193,7 +225,7 @@ export async function loadCuratorPage(
   const shownRefs = groupBlocks.length
     ? groupBlocks.flatMap((group) => group.refs)
     : flatRefs;
-  const playlists = await resolvePlaylists(context, shownRefs);
+  const { playlists, partial } = await resolvePlaylists(context, shownRefs);
 
   return {
     id: stringValue(resource.id) ?? id,
@@ -210,6 +242,7 @@ export async function loadCuratorPage(
     next: groupBlocks.length
       ? undefined
       : safeNextPath(flat?.next, ["/v1/catalog/"]),
+    ...(partial ? { partial } : {}),
   };
 }
 
@@ -225,10 +258,11 @@ export async function loadCuratorPlaylistsPage(
   const context = await catalogContext(instance);
   const raw = await context.request(cursor);
   const refs = resourcesOf(raw);
-  const playlists = await resolvePlaylists(context, refs);
+  const { playlists, partial } = await resolvePlaylists(context, refs);
   return {
     playlists: playlistsFor(refs, playlists),
     next: safeNextPath(responseBody(raw)?.next, ["/v1/catalog/"]),
+    ...(partial ? { partial } : {}),
   };
 }
 

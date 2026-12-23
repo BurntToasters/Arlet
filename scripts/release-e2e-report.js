@@ -108,9 +108,10 @@ function validateReleaseE2eReport(
   ) {
     throw new Error("Release E2E report has missing or failed checks.");
   }
+  // Only the runner marks its checks, so a scenario reusing the name does not count.
   const passedCheckNames = new Set(
     report.checks
-      .filter((check) => typeof check?.name === "string")
+      .filter((check) => check?.runnerIsolation === true)
       .map((check) => check.name),
   );
   const missingIsolation = SCENARIO_NAMES.filter(

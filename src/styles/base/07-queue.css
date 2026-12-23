@@ -92,12 +92,12 @@
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
 }
 .queue-toolbar button:hover:not(:disabled),
 .queue-toolbar button:focus-visible:not(:disabled) {
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 .queue-toolbar button:disabled {
   color: var(--text-faint);
@@ -125,7 +125,7 @@
 .queue-row-action:hover:not(:disabled),
 .queue-row-action:focus-visible:not(:disabled) {
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 .queue-row-action:disabled {
   color: var(--text-faint);
@@ -166,14 +166,14 @@
 .queue-index {
   color: var(--text-faint);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   text-align: center;
 }
 .queue-index svg {
   display: block;
 }
 .queue-row.is-active .queue-index {
-  color: var(--accent-strong);
+  color: var(--accent-text);
   font-size: 15px;
 }
 .queue-row .artwork-sm {
@@ -186,11 +186,11 @@
 }
 .queue-copy small {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .now-playing-label {
-  color: var(--accent-strong);
-  font-size: 11px;
+  color: var(--accent-text);
+  font-size: 12px;
   font-weight: 700;
 }
 
@@ -203,7 +203,7 @@
   padding-left: 26px;
 }
 .queue-empty p {
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .queue-rest-note {
@@ -246,12 +246,12 @@
 .queue-autoplay-toggle:hover:not(:disabled),
 .queue-autoplay-toggle:focus-visible:not(:disabled) {
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 .queue-autoplay-toggle.is-active {
   border-color: var(--accent-strong);
   background: var(--surface-active);
-  color: var(--accent-strong);
+  color: var(--accent-text);
 }
 .queue-autoplay-toggle:disabled {
   color: var(--text-faint);

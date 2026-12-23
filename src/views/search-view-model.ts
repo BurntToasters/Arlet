@@ -146,7 +146,7 @@ export function displayFor(item: SearchItem): {
       return {
         title: item.station.name,
         subtitle: item.station.isLive ? "Live radio" : "Station",
-        kindLabel: "Station",
+        kindLabel: item.station.isLive ? "Live radio" : "Station",
         artwork: item.station.artwork,
         contextData: {},
       };
@@ -162,7 +162,7 @@ export function displayFor(item: SearchItem): {
       return {
         title: item.recordLabel.name,
         subtitle: "Record label",
-        kindLabel: "Record Label",
+        kindLabel: "Record label",
         artwork: item.recordLabel.artwork,
         contextData: {},
       };

@@ -1,5 +1,6 @@
 import { ArrowLeft, LoaderCircle } from "lucide-preact";
 import type { JSX } from "preact";
+import { useLayoutEffect, useRef } from "preact/hooks";
 import {
   SEARCH_OVERVIEW_LIMIT,
   type PagedSearchGroupKind,
@@ -82,16 +83,47 @@ export function groupSection(
   );
 }
 
-export function seeAllView(
-  ctx: SearchGroupsContext,
-  kind: PagedSearchGroupKind,
-  onBack: () => void,
-): JSX.Element {
+export function SeeAllView({
+  ctx,
+  kind,
+  onBack,
+}: {
+  ctx: SearchGroupsContext;
+  kind: PagedSearchGroupKind;
+  onBack: () => void;
+}): JSX.Element {
   const { groups, controller } = ctx;
   const paging = groups.paging[kind];
   const count = groups[kind].length;
+  const busy = paging?.status === "loading";
+  const more = paging !== undefined && paging.status !== "done";
+  const section = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const shownCount = useRef(0);
+  // Read during render, while a focused "Load more" is still in the page.
+  const moreLeaving =
+    !more &&
+    moreButton.current !== null &&
+    document.activeElement === moreButton.current;
+  useLayoutEffect(() => {
+    const items = Array.from(
+      section.current?.querySelectorAll<HTMLButtonElement>(
+        "button.search-row, button.home-discovery-card, button.search-tile",
+      ) ?? [],
+    );
+    if (moreLeaving) {
+      // The first item the last page added, else the heading.
+      const added = items
+        .slice(shownCount.current)
+        .find((item) => !item.disabled);
+      (added ?? heading.current)?.focus();
+    }
+    shownCount.current = items.length;
+  });
   return (
     <section
+      ref={section}
       className="search-see-all-view"
       aria-labelledby="search-see-all-heading"
     >
@@ -103,10 +135,12 @@ export function seeAllView(
         >
           <ArrowLeft aria-hidden="true" size={16} /> Back to results
         </button>
-        <h2 id="search-see-all-heading">{GROUP_TITLES[kind]}</h2>
+        <h2 id="search-see-all-heading" ref={heading} tabIndex={-1}>
+          {GROUP_TITLES[kind]}
+        </h2>
       </div>
       {count ? searchGroupItems(ctx, kind) : null}
-      {paging?.status === "loading" ? (
+      {busy ? (
         <div className="search-feedback" role="status">
           <LoaderCircle className="spin" size={22} /> Loading more…
         </div>
@@ -117,12 +151,16 @@ export function seeAllView(
           {paging.error ?? "Try again in a moment."}
         </p>
       ) : null}
-      {paging && (paging.status === "idle" || paging.status === "error") ? (
+      {more ? (
         <div className="search-see-all-more">
           <button
+            ref={moreButton}
             className="secondary-button"
             type="button"
-            onClick={() => void controller.loadMoreSearch(kind)}
+            aria-disabled={busy || undefined}
+            onClick={() => {
+              if (!busy) void controller.loadMoreSearch(kind);
+            }}
           >
             Load more
           </button>
@@ -130,7 +168,10 @@ export function seeAllView(
       ) : null}
       {paging?.status === "done" ? (
         <p className="search-see-all-end">
-          All {count} {GROUP_TITLES[kind].toLowerCase()} are shown.
+          {count === 1
+            ? // "Activities" and "Record Labels" have their own singulars.
+              `1 ${GROUP_TITLES[kind].toLowerCase().replace(/ies$/u, "y").replace(/s$/u, "")} is shown.`
+            : `All ${count} ${GROUP_TITLES[kind].toLowerCase()} are shown.`}
         </p>
       ) : null}
     </section>

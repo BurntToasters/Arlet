@@ -228,7 +228,7 @@ export function createHomeMethods(request: MusicRequest) {
      */
     async getRecentlyPlayed(limit = 20): Promise<Page<HomeResource>> {
       const query = {
-        types: "albums,playlists,library-playlists,stations",
+        types: "albums,library-albums,playlists,library-playlists,stations",
         limit: RECENT_PLAYED_PAGE_LIMIT,
       };
       const first = await getPage(
