@@ -4,12 +4,10 @@
 //
 // Normal mode stages/signs the two Windows installers, their Tauri updater
 // sidecars, the stable+beta manifests, and checksums, then uploads them to
-// the exact-version draft. For a beta it then syncs the four beta manifests
-// onto the latest stable release (/releases/latest), where beta clients poll,
-// as Zinnia does: every release:win run publishes the beta feed as soon as it
-// signs. Until the draft is published, its installer URLs return 404; the
-// app's beta updater retries that window. release:publish syncs again after
-// publication, and `--sync-beta-manifests` remains the recovery path.
+// the exact-version draft. Signing never updates the live beta feed: beta
+// clients poll /releases/latest, and release:publish syncs the four beta
+// manifests there only after GitHub confirms the published prerelease.
+// `--sync-beta-manifests` remains the recovery path for a published beta.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -388,10 +386,7 @@ export function normalizeUpdaterSignature(value) {
   return trimmed;
 }
 
-function validateBetaManifestFiles(
-  filePaths,
-  { signatureDir = null, version = VERSION } = {},
-) {
+function validateBetaManifestFiles(filePaths, { version = VERSION } = {}) {
   const names = filePaths.map((filePath) => path.basename(filePath));
   const expected = [...REQUIRED_BETA_MANIFEST_NAMES].sort();
   const actual = [...new Set(names)].sort();
@@ -433,20 +428,6 @@ function validateBetaManifestFiles(
         throw new Error(
           `${name} has an invalid updater signature for ${target}.`,
         );
-      }
-      if (signatureDir) {
-        const sidecarPath = path.join(signatureDir, `${artifactName}.sig`);
-        if (!fs.existsSync(sidecarPath)) {
-          throw new Error(`${name} references missing ${artifactName}.sig.`);
-        }
-        if (
-          normalizeUpdaterSignature(fs.readFileSync(sidecarPath, "utf8")) !==
-          String(entry.signature).trim()
-        ) {
-          throw new Error(
-            `${name} signature does not match ${artifactName}.sig.`,
-          );
-        }
       }
     }
   }
@@ -913,16 +894,15 @@ async function loadLiveBetaManifestVersions(release) {
   }
 }
 
-export async function syncBetaManifestsToLatestStable(
+async function syncBetaManifestsToLatestStable(
   uploadedFiles,
   currentReleaseId,
-  { signatureDir = releaseDir } = {},
 ) {
   assertStableReleaseOverridesAllowed(process.env, VERSION);
   const betaManifests = uploadedFiles.filter((filePath) =>
     REQUIRED_BETA_MANIFEST_NAMES.includes(path.basename(filePath)),
   );
-  validateBetaManifestFiles(betaManifests, { signatureDir });
+  validateBetaManifestFiles(betaManifests);
 
   let latestStable;
   try {
@@ -1099,9 +1079,7 @@ export async function syncBetaManifestsAfterPublish() {
   assertReleaseTargetsCommit(release, commit);
   const loaded = await loadPublishedBetaManifests(release);
   try {
-    await syncBetaManifestsToLatestStable(loaded.files, release.id, {
-      signatureDir: null,
-    });
+    await syncBetaManifestsToLatestStable(loaded.files, release.id);
   } finally {
     fs.rmSync(loaded.temporaryDirectory, { recursive: true, force: true });
   }
@@ -1139,10 +1117,10 @@ async function main() {
     staged.push(`${filePath}.asc`);
   }
   await uploadAll(release, staged);
-  // Beta clients poll /releases/latest for latest-windows-beta-*.json; sync
-  // them now so the beta feed updates without a separate step.
   if (IS_PRERELEASE) {
-    await syncBetaManifestsToLatestStable(staged, release.id);
+    console.log(
+      "[gpg-sign] Beta feed updates when the draft is published (npm run release:publish).",
+    );
   }
   console.log(`[gpg-sign] Done: ${TAG_NAME} uploaded as draft.`);
 }

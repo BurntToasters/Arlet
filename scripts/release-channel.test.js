@@ -421,7 +421,7 @@ test("beta synchronization helpers use Arlet staging names and commit fence", ()
   );
 });
 
-test("beta manifests sync to /latest at signing and again after publishing", () => {
+test("beta manifests sync to /latest only after publishing confirms the prerelease", () => {
   const signer = fs.readFileSync(
     path.join(path.dirname(fileURLToPath(import.meta.url)), "gpg-sign.js"),
     "utf8",
@@ -437,12 +437,28 @@ test("beta manifests sync to /latest at signing and again after publishing", () 
     /async function main\(\)[\s\S]*?await uploadAll\(release, staged\);([\s\S]*?)console\.log\(\`\[gpg-sign\] Done:/,
   );
   assert.ok(draftUpload, "draft signing flow should upload its staged files");
-  assert.match(
+  assert.doesNotMatch(
     draftUpload[1],
-    /if \(IS_PRERELEASE\) \{\s*await syncBetaManifestsToLatestStable\(staged, release\.id\);/,
+    /syncBetaManifestsToLatestStable|syncBetaManifestsAfterPublish/,
   );
-  assert.match(signer, /async function syncBetaManifestsAfterPublish\(/);
-  assert.match(publisher, /await syncBetaManifestsAfterPublish\(\)/);
+  assert.match(draftUpload[1], /if \(IS_PRERELEASE\) \{/);
+  assert.match(draftUpload[1], /Beta feed updates when the draft is published/);
+  const syncAfterPublish = signer.match(
+    /export async function syncBetaManifestsAfterPublish\(\) \{([\s\S]*?)\n\}/,
+  );
+  assert.ok(syncAfterPublish, "published-beta recovery sync should remain");
+  assert.match(
+    syncAfterPublish[1],
+    /release\.draft \|\| !release\.published_at/,
+  );
+  assert.match(syncAfterPublish[1], /if \(!release\.prerelease\)/);
+  const publishConfirm = publisher.match(
+    /const published = githubApi\("PATCH"[\s\S]*?if \(published\.prerelease\) \{\s*try \{\s*const \{ syncBetaManifestsAfterPublish \} = await import\("\.\/gpg-sign\.js"\);\s*await syncBetaManifestsAfterPublish\(\);/,
+  );
+  assert.ok(
+    publishConfirm,
+    "publish flow should sync beta manifests after confirming the published prerelease",
+  );
 });
 
 test("draft manifest references require matching artifact and updater sidecar", () => {

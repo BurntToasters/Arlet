@@ -35,6 +35,7 @@ Arlet! An Apple Music client for Windows built on Tauri V2!
 - **Fix:** A failed library refresh or cache write keeps the last saved list, and a page that Apple Music repeats stops loading with a message instead of requesting it over and over.
 - **Fix:** Settings saved by a newer Arlet are read the same way at startup and in Settings.
 - **UI:** Saving large libraries to the local cache is faster.
+- **Codebase:** The beta update feed changes only after GitHub confirms the beta release is public, so beta users are no longer offered an update that cannot be downloaded yet.
 - **Codebase:** Publishing now requires proof that every registered E2E scenario ran, finished, and left the app ready for the next one.
 - **Testing:** Extended the E2E scenarios for account changes during saves, overlapping sign-ins, duplicate songs, Clean playback, the inactivity pause, restored queues, and library paging and caching.
 
