@@ -799,10 +799,10 @@ async function checkCleanDuringShuffleOrder(page, check) {
       const after = await snapshot(page);
       const ids = after.queue.items.map((item) => item.id);
       const title = await page.evaluate(
-        `document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null`,
+        `return document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null;`,
       );
       const pressed = await page.evaluate(
-        `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed")`,
+        `return document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed");`,
       );
       return {
         ratings,
@@ -815,8 +815,9 @@ async function checkCleanDuringShuffleOrder(page, check) {
         cleaned,
         filtered,
         shuffledOff,
-        title,
-        pressed,
+        title: typeof title === "string" ? title : `missing(${String(title)})`,
+        pressed:
+          typeof pressed === "string" ? pressed : `missing(${String(pressed)})`,
         ids,
         ordered,
         sameOrder:

@@ -816,9 +816,10 @@ async function settingsSave(page, check, dataDir, logDir, artifactDir) {
   return { before, volume, failedSave, recoveredTheme, afterRecovery };
 }
 
-async function copyDiagnostics(page) {
-  const clipboard = await borrowClipboard(page);
-  if (!clipboard.writable) return null;
+/** Clicks Copy diagnostics report and returns it through the app's paste
+ * command. The caller owns the borrow, so it can record why a copy it spared
+ * the clipboard never ran. */
+async function copyDiagnostics(page, clipboard) {
   let report;
   try {
     const clicked = await page.evaluate(`
@@ -878,6 +879,7 @@ async function survivesReload(page, expression, timeoutMs) {
 }
 
 async function fatalRender(page, check) {
+  const clipboard = await borrowClipboard(page);
   await fresh(page);
   await route(
     page,
@@ -928,7 +930,9 @@ async function fatalRender(page, check) {
       copy: [...(node?.querySelectorAll("button") ?? [])].some((button) => button.textContent.includes("Copy diagnostics report")),
       reload: [...(node?.querySelectorAll("button") ?? [])].some((button) => button.textContent.trim() === "Reload Arlet"),
     };`);
-  const reportBefore = await copyDiagnostics(page);
+  const reportBefore = clipboard.writable
+    ? await copyDiagnostics(page, clipboard)
+    : null;
   const beforeOk =
     typeof reportBefore === "string" &&
     reportBefore.includes("Arlet failed to render") &&
@@ -949,7 +953,9 @@ async function fatalRender(page, check) {
     `[...document.querySelectorAll("button")].some((node) => node.textContent.includes("Copy diagnostics report"))`,
     15_000,
   );
-  const reportAfter = await copyDiagnostics(page);
+  const reportAfter = clipboard.writable
+    ? await copyDiagnostics(page, clipboard)
+    : null;
   const persisted =
     typeof reportAfter === "string" &&
     reportAfter.includes("Arlet failed to render") &&
@@ -962,9 +968,8 @@ async function fatalRender(page, check) {
       screen.copy &&
       screen.reload &&
       truthful &&
-      beforeOk &&
       reloaded &&
-      persisted,
+      (clipboard.writable ? beforeOk && persisted : true),
     {
       shown,
       refreshShown,
@@ -973,6 +978,9 @@ async function fatalRender(page, check) {
       reloaded,
       persisted,
       reportBefore: reportBefore?.slice(0, 400) ?? null,
+      ...(clipboard.writable
+        ? {}
+        : { skipped: clipboard.reason, kind: clipboard.kind }),
     },
   );
   return { shown, refreshShown, screen, beforeOk, reloaded, persisted };
@@ -1067,6 +1075,7 @@ async function errorPages(page, check, logDir) {
 }
 
 async function privatePaths(page, check, logDir) {
+  const clipboard = await borrowClipboard(page);
   await fresh(page);
   await route(
     page,
@@ -1095,7 +1104,9 @@ async function privatePaths(page, check, logDir) {
       `[...document.querySelectorAll("button")].some((node) => node.textContent.includes("Copy diagnostics report"))`,
       15_000,
     );
-    const report = await copyDiagnostics(page);
+    const report = clipboard.writable
+      ? await copyDiagnostics(page, clipboard)
+      : null;
     const redacted =
       typeof report === "string" &&
       report.includes(redactedSinglePath) &&
@@ -1125,10 +1136,16 @@ async function privatePaths(page, check, logDir) {
       logRedacted,
       logLeaks,
       report: report?.slice(0, 500) ?? null,
+      ...(clipboard.writable
+        ? {}
+        : { skipped: clipboard.reason, kind: clipboard.kind }),
     };
     check(
       "a Windows profile path is replaced with %USERPROFILE% in the report and the local log",
-      failed && redacted && logRedacted && !logLeaks,
+      failed &&
+        logRedacted &&
+        !logLeaks &&
+        (clipboard.writable ? redacted : true),
       detail,
     );
   } finally {
@@ -1138,6 +1155,7 @@ async function privatePaths(page, check, logDir) {
 }
 
 async function supportReportState(page, check, dataDir) {
+  const clipboard = await borrowClipboard(page);
   await fresh(page);
   await settings(page);
   const settingsPath = path.join(dataDir, "settings.json");
@@ -1145,7 +1163,9 @@ async function supportReportState(page, check, dataDir) {
   const targetTheme = before.theme === "dark" ? "light" : "dark";
   await selectTheme(page, targetTheme);
   const saved = await waitForSettingsValue(settingsPath, "theme", targetTheme);
-  const report = await copyDiagnostics(page);
+  const report = clipboard.writable
+    ? await copyDiagnostics(page, clipboard)
+    : null;
   const stateBlock =
     typeof report === "string"
       ? (report.split("## Recent failures")[0].split("## State")[1] ?? "")
@@ -1163,11 +1183,18 @@ async function supportReportState(page, check, dataDir) {
     musicKit: stateBlock.includes("MusicKit: v3"),
     private: !/storefront|Track A|Info Track|eyJ/iu.test(stateBlock),
   };
-  const passed = saved && Object.values(checks).every(Boolean);
+  const passed =
+    saved && (clipboard.writable ? Object.values(checks).every(Boolean) : true);
   check(
     "the support report has a redacted State block without storefront, song names or account data",
     passed,
-    { ...checks, stateBlock },
+    {
+      ...checks,
+      stateBlock,
+      ...(clipboard.writable
+        ? {}
+        : { skipped: clipboard.reason, kind: clipboard.kind }),
+    },
   );
   return { ...checks, stateBlock };
 }

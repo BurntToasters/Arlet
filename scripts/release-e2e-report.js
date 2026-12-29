@@ -22,6 +22,9 @@ const OPTIONAL_SKIPS = new Set([
   "the copy check is skipped to keep what the owner copied",
   "the support report copy is skipped to keep the clipboard",
   "the copy-link click is skipped to keep the clipboard",
+  "the fatal error screen tells the truth and its Copy diagnostics report keeps the failure across Reload Arlet",
+  "a Windows profile path is replaced with %USERPROFILE% in the report and the local log",
+  "the support report has a redacted State block without storefront, song names or account data",
 ]);
 
 // Older scenarios give only the reason in the detail, without the runner's mark.
