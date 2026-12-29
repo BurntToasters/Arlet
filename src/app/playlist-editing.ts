@@ -1,12 +1,11 @@
 import type { Track } from "../domain/music.ts";
 import { foldText } from "../library/view-options.ts";
-import { isRateLimited, retryAfterMs } from "../musickit/catalog.ts";
+import { sendWhenAllowed } from "../musickit/rate-limit.ts";
 import { getState, type LibraryEntity } from "../state.ts";
 import {
   asLibraryEntities,
   asRecord,
   libraryMethod,
-  safeErrorMessage,
   trackIds,
   trackRefs,
   type ControllerContext,
@@ -33,32 +32,6 @@ export interface PlaylistEditingDependencies {
  * rest one batch at a time.
  */
 export const PLAYLIST_TRACK_CHUNK_SIZE = 100;
-
-/** Waits between tries of a rate-limited write when Apple names none. */
-const RATE_LIMIT_WAITS_MS = [2_000, 5_000, 10_000];
-
-/**
- * Sends a write again only after a 429: Apple rejected it, so nothing can be
- * duplicated. Any other failure may have been applied and is not retried.
- */
-async function sendWhenAllowed<T>(
-  send: () => Promise<T>,
-  stillWanted: () => boolean,
-): Promise<T> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await send();
-    } catch (error) {
-      const wait = RATE_LIMIT_WAITS_MS[attempt];
-      if (wait === undefined || !isRateLimited(error)) throw error;
-      await new Promise((resolve) =>
-        setTimeout(resolve, retryAfterMs(error) ?? wait),
-      );
-      // The account may have changed during the wait.
-      if (!stillWanted()) throw error;
-    }
-  }
-}
 
 /** A save that created its playlist but stopped partway through its tracks. */
 export class PlaylistPartialSaveError extends Error {
@@ -96,14 +69,16 @@ export class PlaylistAccountChangedError extends PlaylistPartialSaveError {
  * the playlist list or the edited playlist so the library shows it.
  */
 export function createPlaylistEditing(
-  context: Pick<ControllerContext, "log">,
+  _context: Pick<ControllerContext, "log">,
   library: Pick<
     LibraryLoader,
-    "requireLibrary" | "refreshPlaylistsAfterMutation" | "loadPlaylist"
+    | "requireLibrary"
+    | "refreshPlaylistsAfterMutation"
+    | "refreshPlaylistAfterAdd"
+    | "notePlaylistCreated"
   >,
   deps: PlaylistEditingDependencies,
 ) {
-  const { log } = context;
   const { requireLibrary } = library;
   const { accountGeneration } = deps;
 
@@ -142,15 +117,12 @@ export function createPlaylistEditing(
       () => isCurrentAccount(generation),
     );
 
-  /** Reloads the edited playlist after a write; a failed reload only logs. */
-  const refreshEditedPlaylist = async (playlistId: string): Promise<void> => {
-    try {
-      await library.loadPlaylist(playlistId, "library", { refresh: true });
-    } catch (error) {
-      log(
-        `Playlist refresh failed after adding tracks: ${safeErrorMessage(error)}`,
-      );
-    }
+  /** Reloads the edited playlist after a write without holding the save. */
+  const refreshEditedPlaylist = (
+    playlistId: string,
+    trackId: string | undefined,
+  ): void => {
+    void library.refreshPlaylistAfterAdd(playlistId, trackId);
   };
 
   /**
@@ -226,9 +198,12 @@ export function createPlaylistEditing(
       );
       const items = asLibraryEntities(raw);
       const playlist = items[0];
+      if (playlist && isCurrentAccount(generation)) {
+        library.notePlaylistCreated(playlist);
+      }
       if (!playlist || refs.length <= PLAYLIST_TRACK_CHUNK_SIZE) {
         if (isCurrentAccount(generation)) {
-          await library.refreshPlaylistsAfterMutation(
+          void library.refreshPlaylistsAfterMutation(
             "Playlist list refresh failed after create",
           );
         }
@@ -262,13 +237,13 @@ export function createPlaylistEditing(
         }
         // The playlist stays with the batches that did arrive. No retry:
         // retrying the save would create a second playlist.
-        await library.refreshPlaylistsAfterMutation(
+        void library.refreshPlaylistsAfterMutation(
           "Playlist list refresh failed after partial create",
         );
         throw new PlaylistPartialSaveError(saved, refs.length, playlist.id);
       }
       if (isCurrentAccount(generation)) {
-        await library.refreshPlaylistsAfterMutation(
+        void library.refreshPlaylistsAfterMutation(
           "Playlist list refresh failed after create",
         );
       }
@@ -292,7 +267,7 @@ export function createPlaylistEditing(
       );
       const items = asLibraryEntities(raw);
       if (isCurrentAccount(generation)) {
-        await library.refreshPlaylistsAfterMutation(
+        void library.refreshPlaylistsAfterMutation(
           "Playlist list refresh failed after folder create",
         );
       }
@@ -351,11 +326,11 @@ export function createPlaylistEditing(
             : new PlaylistAccountChangedError(saved, refs.length, playlistId);
         }
         if (saved === 0) throw error;
-        await refreshEditedPlaylist(playlistId);
+        refreshEditedPlaylist(playlistId, refs.at(-1)?.id);
         throw new PlaylistPartialSaveError(saved, refs.length, playlistId);
       }
       if (isCurrentAccount(generation)) {
-        await refreshEditedPlaylist(playlistId);
+        refreshEditedPlaylist(playlistId, refs.at(-1)?.id);
       }
     },
   };

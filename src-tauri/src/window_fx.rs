@@ -356,25 +356,9 @@ pub fn set_window_fx(
     apply_preference(&window, requested, theme)
 }
 
-pub fn supports_native_fx() -> bool {
-    cfg!(target_os = "windows")
-}
-
-#[tauri::command]
-pub fn supports_window_fx() -> bool {
-    supports_native_fx()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn supports_native_fx_matches_platform() {
-        let expected = cfg!(target_os = "windows");
-        assert_eq!(supports_native_fx(), expected);
-        assert_eq!(supports_window_fx(), expected);
-    }
 
     #[test]
     fn settings_parser_defaults_unknown_values_to_acrylic() {

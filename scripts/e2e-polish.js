@@ -13,7 +13,10 @@ import {
   readCopiedText,
   restoreClipboard,
 } from "./e2e-clipboard.js";
-import { reloadWithFixtureOptions } from "./e2e-account-session.js";
+import {
+  confirmSignOut,
+  reloadWithFixtureOptions,
+} from "./e2e-account-session.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -869,6 +872,21 @@ async function searchSuggestions(page, check) {
       terms.every((row) => row.art === false),
     { rows, media, terms },
   );
+  const suggestionStatus = await waitFor(
+    page,
+    `document.querySelector("[data-search-suggestion-status]")?.textContent === "3 suggestions"`,
+    5000,
+  );
+  const suggestionStatusText = await page.evaluate(
+    `return document.querySelector("[data-search-suggestion-status]")?.textContent ?? null;`,
+  );
+  check(
+    "the suggestion count is spoken once the reply settles, never as updating",
+    suggestionStatus &&
+      suggestionStatusText === "3 suggestions" &&
+      !document.body.textContent.includes("Updating suggestions"),
+    { suggestionStatus, suggestionStatusText },
+  );
   const suggestionsGlass = await page.evaluate(
     GLASS_STATE(".search-suggestions"),
   );
@@ -1129,7 +1147,7 @@ async function searchTabs(page, check) {
 const SEARCH_INPUT = `document.querySelector('.search-form input[role="combobox"]')`;
 const SCROLLER = `document.querySelector(".content-scroll")`;
 const ACTIVE = `return { tag: document.activeElement?.tagName ?? null, label: document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent?.trim().slice(0, 40) ?? null };`;
-const SEARCH_DONE = `!document.querySelector(".search-feedback")`;
+const SEARCH_DONE = `!document.querySelector('#search-source-panel[aria-busy="true"]') && !document.querySelector(".search-feedback")`;
 const COUNT_TEXT = `(document.querySelector(".search-count")?.textContent ?? null)`;
 const ANNOUNCED = `(document.querySelector("[data-search-count-status]")?.textContent ?? null)`;
 const PANEL_TITLE = `(document.querySelector("main .empty-state h2")?.textContent ?? null)`;
@@ -1285,7 +1303,7 @@ async function searchHistory(page, check) {
   await page.evaluate(typeAndSubmit(SEARCH_INPUT, "polka"));
   const submitted = await waitFor(
     page,
-    `location.hash === "#/search?q=polka" && ${SEARCH_DONE}`,
+    `location.hash === "#/search?q=polka" && ${SEARCH_DONE} && window.__ARLET_E2E_MUSIC__.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "polka" && item.completedAt !== undefined)`,
     10_000,
   );
   await sleep(NO_REQUEST_MS);
@@ -1441,7 +1459,7 @@ async function searchStates(page, check) {
     await page.evaluate(`
       const seen = [];
       const read = () => {
-        const state = document.querySelector(".search-feedback") ? "loading" : ${PANEL_TITLE};
+        const state = (document.querySelector('#search-source-panel[aria-busy="true"]') || document.querySelector(".search-feedback")) ? "loading" : ${PANEL_TITLE};
         if (state !== seen.at(-1)) seen.push(state);
       };
       const observer = new MutationObserver(read);
@@ -1450,7 +1468,11 @@ async function searchStates(page, check) {
       ${typeValue(SEARCH_INPUT, "polished")}
       return true;
     `);
-    await waitFor(page, `document.querySelector(".search-feedback")`, 5000);
+    await waitFor(
+      page,
+      `document.querySelector('#search-source-panel[aria-busy="true"]')`,
+      5000,
+    );
     await waitFor(page, SEARCH_DONE, 10_000);
     states = await page.evaluate(
       `const { seen, observer } = window.__ARLET_E2E_STATES__; observer.disconnect(); delete window.__ARLET_E2E_STATES__; return seen;`,
@@ -1676,6 +1698,7 @@ async function offlineSearch(page, check) {
     await page.evaluate(
       `[...document.querySelectorAll(".session-expired-notice button")].find((node) => node.textContent.trim() === "Sign out")?.click(); return true;`,
     );
+    await confirmSignOut(page);
     const signedOut = await openRoute(
       page,
       "#/search",
@@ -3028,7 +3051,28 @@ async function fullscreen(page, check) {
   );
 }
 
+/** Puts the player and saved setting back at the volume every scenario starts with. */
+async function restoreVolume(page) {
+  await fixtureCall(page, "emitPlaybackVolume", [1]);
+  const applied = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().volume === 1`,
+    4000,
+  );
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const saved = await page.evaluate(`
+      const raw = await window.__TAURI_INTERNALS__.invoke("load_settings");
+      const value = typeof raw === "string" ? JSON.parse(raw) : raw;
+      return value?.volume ?? null;`);
+    if (Math.abs(Number(saved) - 1) < 0.01) return applied;
+    await sleep(100);
+  }
+  return false;
+}
+
 async function cleanup(page) {
+  await restoreVolume(page);
   await page.evaluate(`
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     document.querySelector('aside.queue-drawer button[aria-label="Close Playing Next"]')?.click();

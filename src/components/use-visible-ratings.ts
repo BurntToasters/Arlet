@@ -2,6 +2,7 @@ import type { RefObject } from "preact";
 import { useEffect, useRef } from "preact/hooks";
 import { useAppSelector } from "../app/context.tsx";
 import {
+  ratingIsStale,
   ratingKeyOf,
   requestRatings,
   type RatingTarget,
@@ -29,8 +30,8 @@ function flushWaiting(): void {
 }
 
 function queueRating(target: RatingTarget, key: string): void {
-  // A stored value needs no request, and a waiting id is already queued.
-  if (getState().ratings[key] !== undefined) return;
+  // A fresh stored value needs no request, and a waiting id is already queued.
+  if (getState().ratings[key] !== undefined && !ratingIsStale(key)) return;
   waiting.set(key, target);
   if (flushTimer !== undefined) window.clearTimeout(flushTimer);
   if (waiting.size >= BATCH_SIZE) {

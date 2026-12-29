@@ -1,6 +1,7 @@
 import { RotateCcw } from "lucide-preact";
-import { useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
+import { safeErrorMessage } from "../app/controller-support.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
 
 export interface ResetSettingsDialogProps {
@@ -22,20 +23,25 @@ export function ResetSettingsDialog({
     // Cancel gets focus so Enter never resets by accident.
     initialFocus: () => cancelButton.current,
     deferFocus: true,
+    escapeAnywhere: true,
     onEscape: (event) => {
       event.preventDefault();
       if (!resetting) onCancel();
     },
   });
 
+  // Both buttons are disabled while resetting; after a failure Cancel is
+  // enabled again and takes focus back.
+  useEffect(() => {
+    if (error && !resetting) cancelButton.current?.focus();
+  }, [error, resetting]);
+
   const confirm = (): void => {
     setResetting(true);
     setError(null);
     void onConfirm().catch((reason: unknown) => {
       setResetting(false);
-      setError(
-        `Could not reset settings. ${reason instanceof Error ? reason.message : String(reason)}`,
-      );
+      setError(`Could not reset settings. ${safeErrorMessage(reason)}`);
     });
   };
 
@@ -49,13 +55,20 @@ export function ResetSettingsDialog({
         aria-busy={resetting}
         aria-labelledby="reset-settings-title"
         aria-describedby="reset-settings-description"
+        tabIndex={-1}
       >
         <div className="update-modal-icon" aria-hidden="true">
           <RotateCcw size={20} strokeWidth={1.8} />
         </div>
         <p className="eyebrow">Settings</p>
         <h2 id="reset-settings-title">Reset settings and restart?</h2>
-        <div id="reset-settings-description" className="reset-settings-details">
+        <div
+          id="reset-settings-description"
+          className="reset-settings-details"
+          role="group"
+          aria-label="What reset changes"
+          tabIndex={0}
+        >
           <p>These go back to their defaults, then Arlet restarts.</p>
           <ul className="reset-settings-list">
             <li>Theme and window material</li>

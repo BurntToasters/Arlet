@@ -11,6 +11,7 @@ import {
 
 /** Gap between cards and rows; matches `.library-card-grid` in CSS. */
 const GAP = 12;
+const GRID_CONTROL = "button, a[href], summary, [tabindex]";
 /** Card height until one is rendered and measured. */
 const FALLBACK_CARD_HEIGHT = 240;
 const OVERSCAN_ROWS = 4;
@@ -57,7 +58,11 @@ export function VirtualGrid<T>({
   // Null until a card is in the DOM. A width change clears it, because the
   // artwork is square and card height follows card width.
   const measuredHeight = useRef<number | null>(null);
+  const renderedColumns = useRef(1);
   const updateRef = useRef<() => void>(() => undefined);
+  const pendingFocus = useRef<
+    { key: string; control?: number; attempts: number } | undefined
+  >(undefined);
   const virtual = items.length > VIRTUALIZE_THRESHOLD;
   const [view, setView] = useState<GridWindow>({
     columns: 1,
@@ -65,6 +70,25 @@ export function VirtualGrid<T>({
     startRow: 0,
     endRow: 0,
   });
+  const root = rootRef.current;
+  const active = document.activeElement;
+  if (root && active instanceof HTMLElement && root.contains(active)) {
+    const item = active.closest<HTMLElement>("[aria-posinset]");
+    const index = item ? Number(item.getAttribute("aria-posinset")) - 1 : -1;
+    const value = index >= 0 ? items[index] : undefined;
+    if (item && value !== undefined) {
+      const control = active.closest<HTMLElement>(GRID_CONTROL);
+      const controls = control
+        ? Array.from(item.querySelectorAll<HTMLElement>(GRID_CONTROL))
+        : [];
+      const at = control ? controls.indexOf(control) : -1;
+      pendingFocus.current = {
+        key: getKey(value, index),
+        ...(at >= 0 ? { control: at } : {}),
+        attempts: 0,
+      };
+    }
+  }
 
   useLayoutEffect(() => {
     if (!virtual) return undefined;
@@ -73,14 +97,16 @@ export function VirtualGrid<T>({
     const scroller = scrollParent(root, scrollParentSelector);
     const scrollTarget: EventTarget = scroller ?? window;
     const update = (): void => {
-      if (measuredHeight.current === null) {
+      const columns = columnCount(root.clientWidth, minCardWidth);
+      if (renderedColumns.current !== columns) {
+        measuredHeight.current = null;
+      } else if (measuredHeight.current === null) {
         const card = root.querySelector<HTMLElement>(".virtual-grid-row > *");
         if (card && card.offsetHeight > 0) {
           measuredHeight.current = card.offsetHeight;
         }
       }
       const cardHeight = measuredHeight.current ?? FALLBACK_CARD_HEIGHT;
-      const columns = columnCount(root.clientWidth, minCardWidth);
       const rows = Math.ceil(items.length / columns);
       const stride = cardHeight + GAP;
       const viewport =
@@ -147,6 +173,40 @@ export function VirtualGrid<T>({
       items.length,
     );
   });
+  // A remounted card can drop focus to the body; put it back on the same
+  // control, and only there.
+  useLayoutEffect(() => {
+    const pending = pendingFocus.current;
+    if (!pending) return;
+    const active = document.activeElement;
+    if (active !== document.body && active !== document.documentElement) {
+      pendingFocus.current = undefined;
+      return;
+    }
+    const root = rootRef.current;
+    if (!root) {
+      pendingFocus.current = undefined;
+      return;
+    }
+    const index = items.findIndex(
+      (item, at) => getKey(item, at) === pending.key,
+    );
+    const item =
+      index < 0
+        ? null
+        : root.querySelector<HTMLElement>(`[aria-posinset="${index + 1}"]`);
+    if (!item) {
+      pending.attempts += 1;
+      if (pending.attempts >= 3) pendingFocus.current = undefined;
+      return;
+    }
+    const controls = Array.from(
+      item.querySelectorAll<HTMLElement>(GRID_CONTROL),
+    );
+    const control = controls[pending.control ?? 0] ?? controls[0];
+    if (control) control.focus({ preventScroll: true });
+    pendingFocus.current = undefined;
+  });
   // The card height carries over when the grid grows past the threshold, so its
   // first virtual window is already in place.
   useLayoutEffect(() => {
@@ -175,6 +235,7 @@ export function VirtualGrid<T>({
     );
   }
   const { columns, cardHeight, startRow, endRow } = view;
+  renderedColumns.current = columns;
   const rows = Math.ceil(items.length / columns);
   const first = Math.min(startRow, rows);
   const last = Math.min(Math.max(endRow, first), rows);

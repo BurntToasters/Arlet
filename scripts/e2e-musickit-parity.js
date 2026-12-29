@@ -27,8 +27,10 @@ import {
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const PLAYLIST_ID = "playlist-1";
 const PLAYLIST_FIRST_TITLE = "Track A";
-// Songs MusicKit queues: its setQueue keeps one copy of an ID, and the fixture
-// playlist has one song twice.
+// The playlist has six rows, with one song twice. Each copy goes out in its
+// own call now, so an in-order Play queues all six; a setQueue rebuild or
+// shuffle off keeps one copy of an ID, leaving five unique songs.
+const PLAYLIST_ROWS = 6;
 const PLAYLIST_SIZE = 5;
 // Live MusicKit ignores a play() within 250 ms of the one before, which
 // only a script manages between two unrelated clicks.
@@ -47,8 +49,8 @@ const DRAWER_ROWS = ".queue-drawer .queue-list > li:not([aria-hidden])";
 // Shuffle model: the playlist row picked for the Play check, and the album a
 // parked queue plays from (the same album scripts/e2e-audit-fixes.js parks).
 const CHOSEN_INDEX = 2;
-// Its index in MusicKit's queue, where the earlier duplicate copy is gone.
-const CHOSEN_QUEUE_INDEX = 1;
+// Its index in MusicKit's queue once every copy is queued.
+const CHOSEN_QUEUE_INDEX = 2;
 const CHOSEN_TITLE = "Track C";
 const CHOSEN_ID = "song-c";
 const ALBUM_ID = "album-1";
@@ -154,7 +156,11 @@ async function startPlaylist(page) {
   );
   return waitFor(
     page,
-    `${FIXTURE}.snapshot().queue.items.length === ${PLAYLIST_SIZE} && ${TITLE} === ${q(PLAYLIST_FIRST_TITLE)} && ${PLAY_LABEL} === "Pause"`,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      const user = s.queue.items.filter((item) => !String(item.id).startsWith("autoplay-")).length;
+      return user === ${PLAYLIST_ROWS} && ${TITLE} === ${q(PLAYLIST_FIRST_TITLE)} && ${PLAY_LABEL} === "Pause";
+    })()`,
   );
 }
 
@@ -288,10 +294,10 @@ async function checkRepeatAllWraps(page, check, modesEnum) {
   await openQueueDrawer(page);
   const drawerReady = await waitFor(
     page,
-    `document.querySelectorAll(".queue-drawer .queue-list li").length >= ${PLAYLIST_SIZE}`,
+    `document.querySelectorAll(".queue-drawer .queue-list li").length >= ${PLAYLIST_ROWS}`,
   );
   await page.evaluate(
-    `document.querySelector(".queue-drawer .queue-list li:nth-child(${PLAYLIST_SIZE}) .queue-row")?.click(); return true;`,
+    `document.querySelector(".queue-drawer .queue-list li:nth-child(${PLAYLIST_ROWS}) .queue-row")?.click(); return true;`,
   );
   const lastSelected = await waitFor(page, `${TITLE} === "Track F"`);
   await clickSelector(page, PLAYING_NEXT_SELECTOR);
@@ -308,7 +314,7 @@ async function checkRepeatAllWraps(page, check, modesEnum) {
     REPEAT_CHECKS.wraps,
     drawerReady &&
       lastSelected &&
-      before.index === PLAYLIST_SIZE - 1 &&
+      before.index === PLAYLIST_ROWS - 1 &&
       finished &&
       transitions.some((item) => item.type === "finishWrap") &&
       after.index === 0 &&
@@ -369,10 +375,16 @@ async function openPlaylistRow(page, index, { waiting = false } = {}) {
     `document.querySelectorAll(".library-track-row")[${index}]?.click(); return true;`,
   );
   // Songs added by hand are still ahead, so this Play asks first.
-  if (waiting) await answerQueueQuestion(page);
+  const answered = !waiting || (await answerQueueQuestion(page));
   const queued = await typeSince(page, at, "setQueue");
   const playing = await waitFor(page, `${PLAY_LABEL} === "Pause"`);
-  return queued && playing;
+  const filled =
+    index !== 0 ||
+    (await waitFor(
+      page,
+      `${FIXTURE}.snapshot().queue.items.filter((item) => !String(item.id).startsWith("autoplay-")).length === ${PLAYLIST_ROWS}`,
+    ));
+  return answered && queued && playing && filled;
 }
 
 async function openAlbum(page) {
@@ -424,7 +436,7 @@ async function parkThroughHandoff(page) {
 }
 
 /** Opens Playing Next and waits until it is open with `rows` song rows. */
-async function openDrawer(page, rows = PLAYLIST_SIZE) {
+async function openDrawer(page, rows = PLAYLIST_ROWS) {
   return (
     (await openQueueDrawer(page)) &&
     waitFor(
@@ -639,7 +651,7 @@ async function checkRebuildKeepsEditedOrder(page, check) {
       (await openQueueDrawer(page)) &&
       (await waitFor(
         page,
-        `document.querySelectorAll(${q(DRAWER_ROWS)}).length >= ${PLAYLIST_SIZE}`,
+        `document.querySelectorAll(${q(DRAWER_ROWS)}).length >= ${PLAYLIST_ROWS}`,
       ));
     const displayed = await page.evaluate(
       `return [...document.querySelectorAll(${q(DRAWER_ROWS)})].map((row) => row.querySelector(".queue-copy strong")?.textContent ?? null);`,
@@ -683,7 +695,7 @@ async function checkRebuildKeepsEditedOrder(page, check) {
       },
     );
   } finally {
-    await fixtureCall(page, "configure", [{ nativeQueueEdit: false }]);
+    await fixtureCall(page, "configure", [{ nativeQueueEdit: true }]);
     await closeDrawer(page);
   }
 }
@@ -1066,6 +1078,10 @@ const AUTOPLAY_CHECKS = {
     "the playlist refill ignores autoplay songs when counting what is left",
   refused:
     "an autoplay station Apple refuses is logged once and shows no Autoplay heading",
+  playLaterAutoplay:
+    "Play later during an autoplay song adds the songs next, in order added",
+  playLaterMove:
+    "Play later during an autoplay song moves the right rows after the song changes",
 };
 const AUTOPLAY_SECTION = ".queue-drawer section.queue-autoplay";
 const AUTOPLAY_TOGGLE_SELECTOR = 'button[aria-label="Autoplay"]';
@@ -1351,7 +1367,7 @@ async function checkPlayLaterOrder(page, check) {
   const queued = await typeSince(page, at, "playLater");
   const rowsReady = await waitFor(
     page,
-    `document.querySelectorAll(${q(DRAWER_ROWS)}).length === ${PLAYLIST_SIZE + 1}`,
+    `document.querySelectorAll(${q(DRAWER_ROWS)}).length === ${PLAYLIST_ROWS + 1}`,
   );
   const after = await snapshot(page);
   const ui = await readDrawerAutoplay(page);
@@ -1362,7 +1378,7 @@ async function checkPlayLaterOrder(page, check) {
       menuReady &&
       queued &&
       rowsReady &&
-      appendAt === PLAYLIST_SIZE &&
+      appendAt === PLAYLIST_ROWS &&
       before.queue.autoplay?.appendTargetIndex === appendAt &&
       after.queue.items[appendAt]?.id === PLAY_NEXT_CONTEXT_ID &&
       after.queue.items
@@ -1448,7 +1464,7 @@ async function checkRepeatRemovesAutoplay(page, check, modesEnum) {
       removed &&
       autoplayIdsOf(afterOn).length === 0 &&
       autoplayItems(afterOn).length === 0 &&
-      userItems(afterOn).length === PLAYLIST_SIZE &&
+      userItems(afterOn).length === PLAYLIST_ROWS &&
       afterOn.modes.repeat === modesEnum.all &&
       off &&
       topped &&
@@ -1511,7 +1527,7 @@ async function checkAutoplayToggle(page, check) {
       saved &&
       after !== null &&
       autoplayItems(after).length === 0 &&
-      userItems(after).length === PLAYLIST_SIZE &&
+      userItems(after).length === PLAYLIST_ROWS &&
       shownAfter?.toggle?.disabled === false &&
       reenabled,
     {
@@ -1531,7 +1547,7 @@ async function checkModesDisabledOnAutoplay(page, check) {
   const started = await startAutoplayPlaylist(page);
   const shuffleOff = await setShuffleTo(page, false);
   const repeatOff = await cycleRepeatTo(page, "Repeat off");
-  for (let step = 0; step <= PLAYLIST_SIZE; step += 1) {
+  for (let step = 0; step <= PLAYLIST_ROWS; step += 1) {
     const trace = await snapshot(page);
     if (isAutoplayId(currentId(trace))) break;
     await fixtureCall(page, "finishCurrentTrack");
@@ -1739,7 +1755,7 @@ async function checkRefusedStation(page, check, logDir) {
   await sleep(AUTOPLAY_LOG_WAIT_MS);
   const logged = await logGrew(logDir, AUTOPLAY_UNAVAILABLE_LINE, logBefore);
   const afterPlay = logCount(logDir, AUTOPLAY_UNAVAILABLE_LINE);
-  for (let song = 0; song < PLAYLIST_SIZE; song += 1) {
+  for (let song = 0; song < PLAYLIST_ROWS; song += 1) {
     await fixtureCall(page, "finishCurrentTrack");
     await sleep(250);
   }
@@ -1765,7 +1781,7 @@ async function checkRefusedStation(page, check, logDir) {
       drawer &&
       !ui.present &&
       ui.toggle === null &&
-      ui.userTitles.length === PLAYLIST_SIZE &&
+      ui.userTitles.length === PLAYLIST_ROWS &&
       autoplayItems(trace).length === 0,
     {
       logLines: { before: logBefore, afterPlay, afterSongEnds },
@@ -1789,6 +1805,18 @@ const COLLECTION_CHECKS = {
     "shuffle off in a playlist with a song twice continues after the playing occurrence",
   bigList:
     "shuffle on for a list over 500 songs still includes the songs before the start",
+  offAfterPlayNext:
+    "shuffle off after Play next keeps the added song next and album order",
+  offAfterEditLong:
+    "shuffle off after an edit on a long playlist restores playlist order",
+  offAfterKeep:
+    "shuffle off after Keep keeps the kept song next and album order",
+  offAfterPlayNextAsks:
+    "shuffle off keeps an added song waiting for the next Play question",
+  onAfterRemove:
+    "shuffle on after a removal keeps the removed song and its copy out",
+  onAfterClear:
+    "shuffle on after Clear keeps cleared songs out and brings back earlier songs",
 };
 // The fixture album album-long: six songs, started from its third.
 const LONG_ALBUM_ID = "album-long";
@@ -2031,6 +2059,748 @@ async function checkShuffleOffDuplicate(page, check) {
       transitions: await transitionsSince(page, at),
     },
   );
+}
+
+/** Clears hand-added songs by starting a new album Play and answering Clear. */
+async function clearAddedSongs(page) {
+  await openAlbum(page);
+  await sleep(PLAY_SETTLE_MS);
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+  );
+  const answered = await answerQueueQuestion(page, "Clear");
+  const played = await waitFor(
+    page,
+    `${TITLE} === "Album Track A" && ${PLAY_LABEL} === "Pause"`,
+  );
+  return answered && played;
+}
+
+/** Shuffle off after Play next keeps the added song next and the album order. */
+async function checkShuffleOffAfterPlayNext(page, check) {
+  const shuffleOff = await setShuffleTo(page, false);
+  const opened = await openLongAlbum(page);
+  const at = await transitionCount(page);
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[${LONG_ALBUM_START}]?.click(); return true;`,
+  );
+  const queued = await typeSince(page, at, "setQueue");
+  const playing = await waitFor(
+    page,
+    `${PLAY_LABEL} === "Pause" && ${TITLE} === ${q(LONG_START_TITLE)}`,
+  );
+  const turnedOn = await setShuffleTo(page, true);
+  const allQueued = await waitFor(
+    page,
+    `(() => {
+      const ids = ${FIXTURE}.snapshot().queue.items.map((item) => item.id);
+      return ${q(LONG_ALBUM_IDS)}.every((id) => ids.includes(id));
+    })()`,
+  );
+  await fixtureCall(page, "selectContext", ["extra-1"]);
+  const nextItem = `document.querySelector('.context-menu [data-menu-item="play-next"]:not(:disabled)')`;
+  await waitFor(page, nextItem);
+  await page.evaluate(`${nextItem}?.click(); return true;`);
+  const added = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.queue.items[s.queue.index + 1]?.id === "extra-1";
+    })()`,
+  );
+  const beforeOff = await nowPlaying(page);
+  const turnedOff = await setShuffleTo(page, false);
+  const restored = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      if (s.modes.shuffle) return false;
+      const ids = s.queue.items.map((item) => item.id);
+      const extra = ids.indexOf("extra-1");
+      if (extra < 0 || extra !== s.queue.index + 1) return false;
+      return JSON.stringify(ids.filter((id) => id !== "extra-1")) === ${q(JSON.stringify(LONG_ALBUM_IDS))};
+    })()`,
+  );
+  const after = await snapshot(page);
+  const now = await nowPlaying(page);
+  const pressed = await shufflePressed(page);
+  const cleaned = await clearAddedSongs(page);
+  check(
+    COLLECTION_CHECKS.offAfterPlayNext,
+    shuffleOff &&
+      opened &&
+      queued &&
+      playing &&
+      turnedOn &&
+      allQueued &&
+      added &&
+      turnedOff &&
+      restored &&
+      now.title === beforeOff.title &&
+      now.playing &&
+      after.queue.activeId === beforeOff.activeId &&
+      after.queue.index === LONG_ALBUM_IDS.indexOf(beforeOff.activeId) &&
+      pressed === "false" &&
+      cleaned,
+    {
+      beforeOff,
+      afterIds: idsOf(after),
+      afterIndex: after.queue.index,
+      now,
+      pressed,
+      cleaned,
+      transitions: await transitionsSince(page, at),
+    },
+  );
+}
+
+/** Shuffle off after editing a long playlist restores its order and keeps the edit. */
+async function checkShuffleOffLongAfterEdit(page, check) {
+  const shuffleOff = await setShuffleTo(page, false);
+  const repeatOff = await cycleRepeatTo(page, "Repeat off");
+  await page.evaluate(
+    `location.hash = ${q(`#/playlist/${BIG_PLAYLIST_ID}`)}; return true;`,
+  );
+  const rowsReady = await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-row").length >= 3`,
+    15_000,
+  );
+  const at = await transitionCount(page);
+  await page.evaluate(
+    `document.querySelector(".library-track-row")?.click(); return true;`,
+  );
+  const queued = await typeSince(page, at, "setQueue");
+  const playing = await waitFor(
+    page,
+    `${PLAY_LABEL} === "Pause" && ${TITLE} === "Big Track 0"`,
+    15_000,
+  );
+  const drawer = await openQueueDrawer(page);
+  const restReady = await waitFor(
+    page,
+    `(document.querySelector(".queue-rest-note")?.textContent ?? "").includes("1,084 more songs")`,
+    20_000,
+  );
+  await closeDrawer(page);
+  const shuffleAt = await transitionCount(page);
+  const turnedOn = await setShuffleTo(page, true);
+  const refilled = await typeSince(page, shuffleAt, "playLater");
+  await fixtureCall(page, "selectContext", ["extra-1"]);
+  const nextItem = `document.querySelector('.context-menu [data-menu-item="play-next"]:not(:disabled)')`;
+  await waitFor(page, nextItem);
+  await page.evaluate(`${nextItem}?.click(); return true;`);
+  const added = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.queue.items[s.queue.index + 1]?.id === "extra-1";
+    })()`,
+  );
+  const beforeOff = await nowPlaying(page);
+  const turnedOff = await setShuffleTo(page, false);
+  const restored = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      if (s.modes.shuffle) return false;
+      const ids = s.queue.items.map((item) => item.id);
+      return ids[0] === "big-0000" && ids[1] === "extra-1" &&
+        ids[2] === "big-0002" && ids[3] === "big-0003" &&
+        ids[4] === "big-0004" && s.queue.index === 0 &&
+        s.queue.activeId === "big-0000";
+    })()`,
+    15_000,
+  );
+  const after = await snapshot(page);
+  const pressed = await shufflePressed(page);
+  const cleaned = await clearAddedSongs(page);
+  check(
+    COLLECTION_CHECKS.offAfterEditLong,
+    shuffleOff &&
+      repeatOff &&
+      rowsReady &&
+      queued &&
+      playing &&
+      drawer &&
+      restReady &&
+      turnedOn &&
+      refilled &&
+      added &&
+      turnedOff &&
+      restored &&
+      beforeOff.title === "Big Track 0" &&
+      idsOf(after)[1] === "extra-1" &&
+      pressed === "false" &&
+      cleaned,
+    {
+      beforeOff,
+      after: idsOf(after).slice(0, 8),
+      index: after.queue.index,
+      pressed,
+      cleaned,
+    },
+  );
+}
+
+/** Shuffle off after Keep keeps the kept song next and the album order. */
+async function checkShuffleOffAfterKeep(page, check) {
+  await setShuffleTo(page, false);
+  const started = await startPlaylist(page);
+  await fixtureCall(page, "selectContext", ["extra-1"]);
+  const nextItem = `document.querySelector('.context-menu [data-menu-item="play-next"]:not(:disabled)')`;
+  await waitFor(page, nextItem);
+  await page.evaluate(`${nextItem}?.click(); return true;`);
+  const added = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.queue.items[s.queue.index + 1]?.id === "extra-1";
+    })()`,
+  );
+  const shuffleOn = await setShuffleTo(page, true);
+  await openAlbum(page);
+  await sleep(PLAY_SETTLE_MS);
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+  );
+  const answered = await answerQueueQuestion(page, "Keep");
+  const keptNext = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.queue.items[s.queue.index + 1]?.id === "extra-1";
+    })()`,
+  );
+  const playing = await nowPlaying(page);
+  const turnedOff = await setShuffleTo(page, false);
+  const restored = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      if (s.modes.shuffle) return false;
+      const ids = s.queue.items.map((item) => item.id);
+      const extra = ids.indexOf("extra-1");
+      if (extra !== s.queue.index + 1) return false;
+      return JSON.stringify(ids.filter((id) => id !== "extra-1")) === ${q(JSON.stringify(ALBUM_QUEUE))};
+    })()`,
+  );
+  const after = await snapshot(page);
+  const now = await nowPlaying(page);
+  const pressed = await shufflePressed(page);
+  const cleaned = await clearAddedSongs(page);
+  check(
+    COLLECTION_CHECKS.offAfterKeep,
+    started &&
+      added &&
+      shuffleOn &&
+      answered &&
+      keptNext &&
+      playing.title === "Album Track A" &&
+      turnedOff &&
+      restored &&
+      now.title === playing.title &&
+      now.playing &&
+      idsOf(after)
+        .filter((id) => id !== "extra-1")
+        .join(",") === ALBUM_QUEUE.join(",") &&
+      after.queue.index === 0 &&
+      pressed === "false" &&
+      cleaned,
+    {
+      added,
+      answered,
+      keptNext,
+      playing,
+      afterIds: idsOf(after),
+      index: after.queue.index,
+      now,
+      pressed,
+      cleaned,
+    },
+  );
+}
+
+/** Shuffle on after removing one copy does not bring it back or add a double. */
+async function checkShuffleOnAfterRemoval(page, check) {
+  await fixtureCall(page, "reset");
+  const shuffleOff = await setShuffleTo(page, false);
+  const repeatOff = await cycleRepeatTo(page, "Repeat off");
+  const started = await openPlaylistRow(page, 0);
+  const drawer = await openDrawer(page, PLAYLIST_ROWS);
+  const removed = await page.evaluate(`
+    const rows = [...document.querySelectorAll(${q(DRAWER_ROWS)})];
+    const control = rows[1]?.querySelector('[data-queue-action="remove"]');
+    if (!control || control.disabled) return false;
+    control.click();
+    return true;`);
+  const expected = ["song-a", "song-c", "song-duplicate", "song-e", "song-f"];
+  const removedSettled = await waitFor(
+    page,
+    `JSON.stringify(${FIXTURE}.snapshot().queue.items.map((item) => item.id)) === ${q(JSON.stringify(expected))}`,
+  );
+  await closeDrawer(page);
+  await waitFor(
+    page,
+    `document.querySelector('.queue-drawer[data-state="open"]') === null`,
+    4000,
+  );
+  const turnedOn = await setShuffleTo(page, true);
+  await sleep(300);
+  const onIds = idsOf(await snapshot(page));
+  const keptOn =
+    onIds.length === expected.length &&
+    sameList([...onIds].sort(), [...expected].sort());
+  const turnedOff = await setShuffleTo(page, false);
+  const restored = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.modes.shuffle === false &&
+        JSON.stringify(s.queue.items.map((item) => item.id)) === ${q(JSON.stringify(expected))} &&
+        s.queue.activeId === "song-a";
+    })()`,
+    15_000,
+  );
+  const turnedOnAgain = await setShuffleTo(page, true);
+  await sleep(300);
+  const againIds = idsOf(await snapshot(page));
+  const keptAgain =
+    againIds.length === expected.length &&
+    sameList([...againIds].sort(), [...expected].sort());
+  check(
+    COLLECTION_CHECKS.onAfterRemove,
+    shuffleOff &&
+      repeatOff &&
+      started &&
+      drawer &&
+      removed &&
+      removedSettled &&
+      turnedOn &&
+      keptOn &&
+      turnedOff &&
+      restored &&
+      turnedOnAgain &&
+      keptAgain,
+    {
+      shuffleOff,
+      repeatOff,
+      started,
+      drawer,
+      removed,
+      removedSettled,
+      turnedOn,
+      onIds,
+      turnedOff,
+      restored,
+      turnedOnAgain,
+      againIds,
+    },
+  );
+  await setShuffleTo(page, false);
+  await fixtureCall(page, "reset");
+}
+
+/** Shuffle on after Clear keeps cleared songs out but brings back earlier songs. */
+async function checkShuffleOnAfterClear(page, check) {
+  await fixtureCall(page, "reset");
+  const shuffleOff = await setShuffleTo(page, false);
+  const repeatOff = await cycleRepeatTo(page, "Repeat off");
+  const opened = await openAlbum(page);
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[2]?.click(); return true;`,
+  );
+  const started = await waitFor(
+    page,
+    `${PLAY_LABEL} === "Pause" && ${TITLE} === "Album Track C"`,
+    15_000,
+  );
+  const queued = await waitFor(
+    page,
+    `JSON.stringify(${FIXTURE}.snapshot().queue.items.map((item) => item.id)) === ${q(JSON.stringify(["album-c", "album-d"]))}`,
+  );
+  const drawer = await openDrawer(page, 2);
+  const clearReady = await waitFor(
+    page,
+    `(() => { const button = document.querySelector(${q(CLEAR_UP_NEXT_SELECTOR)}); return Boolean(button) && !button.disabled; })()`,
+  );
+  if (clearReady) await clickSelector(page, CLEAR_UP_NEXT_SELECTOR);
+  const cleared = await waitFor(
+    page,
+    `JSON.stringify(${FIXTURE}.snapshot().queue.items.map((item) => item.id)) === ${q(JSON.stringify(["album-c"]))}`,
+  );
+  await closeDrawer(page);
+  await waitFor(
+    page,
+    `document.querySelector('.queue-drawer[data-state="open"]') === null`,
+    4000,
+  );
+  const turnedOn = await setShuffleTo(page, true);
+  await sleep(300);
+  const onIds = idsOf(await snapshot(page));
+  const earlierBack =
+    onIds.length === 3 &&
+    onIds.includes("album-a") &&
+    onIds.includes("album-b") &&
+    !onIds.includes("album-d");
+  const turnedOff = await setShuffleTo(page, false);
+  const expected = ["album-a", "album-b", "album-c"];
+  const restored = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.modes.shuffle === false &&
+        JSON.stringify(s.queue.items.map((item) => item.id)) === ${q(JSON.stringify(expected))} &&
+        s.queue.activeId === "album-c";
+    })()`,
+    15_000,
+  );
+  check(
+    COLLECTION_CHECKS.onAfterClear,
+    shuffleOff &&
+      repeatOff &&
+      opened &&
+      started &&
+      queued &&
+      drawer &&
+      clearReady &&
+      cleared &&
+      turnedOn &&
+      earlierBack &&
+      turnedOff &&
+      restored,
+    {
+      shuffleOff,
+      repeatOff,
+      opened,
+      started,
+      queued,
+      drawer,
+      clearReady,
+      cleared,
+      turnedOn,
+      onIds,
+      earlierBack,
+      turnedOff,
+      restored,
+    },
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** Shuffle off after Play next keeps a still-ahead added song for the next question. */
+async function checkShuffleOffKeepsAddedSong(page, check) {
+  await fixtureCall(page, "reset");
+  const shuffleOff = await setShuffleTo(page, false);
+  const repeatOff = await cycleRepeatTo(page, "Repeat off");
+  const opened = await openLongAlbum(page);
+  const at = await transitionCount(page);
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[5]?.click(); return true;`,
+  );
+  const queued = await typeSince(page, at, "setQueue");
+  const playing = await waitFor(
+    page,
+    `${PLAY_LABEL} === "Pause" && ${TITLE} === "Long Track 6"`,
+    15_000,
+  );
+  await fixtureCall(page, "selectContext", ["extra-1"]);
+  const nextItem = `document.querySelector('.context-menu [data-menu-item="play-next"]:not(:disabled)')`;
+  const menu = await waitFor(page, nextItem);
+  await page.evaluate(`${nextItem}?.click(); return true;`);
+  const added = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.queue.items[s.queue.index + 1]?.id === "extra-1";
+    })()`,
+  );
+  const expected = [
+    "long-1",
+    "long-2",
+    "long-3",
+    "long-4",
+    "long-5",
+    "long-6",
+    "extra-1",
+  ];
+  const turnedOn = await setShuffleTo(page, true);
+  const allQueued = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().queue.items.length === 7`,
+  );
+  const turnedOff = await setShuffleTo(page, false);
+  const restored = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.modes.shuffle === false &&
+        JSON.stringify(s.queue.items.map((item) => item.id)) === ${q(JSON.stringify(expected))} &&
+        s.queue.index === 5;
+    })()`,
+    15_000,
+  );
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+  );
+  const asked = await waitFor(
+    page,
+    `Boolean(document.querySelector(".queue-choice-dialog"))`,
+    3000,
+  );
+  const cancelled = asked ? await answerQueueQuestion(page, "Cancel") : false;
+  const afterIds = idsOf(await snapshot(page));
+  const cleaned = asked ? await clearAddedSongs(page) : true;
+  check(
+    COLLECTION_CHECKS.offAfterPlayNextAsks,
+    shuffleOff &&
+      repeatOff &&
+      opened &&
+      queued &&
+      playing &&
+      menu &&
+      added &&
+      turnedOn &&
+      allQueued &&
+      turnedOff &&
+      restored &&
+      asked &&
+      cancelled &&
+      sameList(afterIds, expected) &&
+      cleaned,
+    {
+      shuffleOff,
+      repeatOff,
+      opened,
+      queued,
+      playing,
+      menu,
+      added,
+      turnedOn,
+      allQueued,
+      turnedOff,
+      restored,
+      asked,
+      cancelled,
+      afterIds,
+      cleaned,
+    },
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** Play later during an autoplay song adds the songs next, in order added. */
+async function checkPlayLaterDuringAutoplay(page, check) {
+  const started = await startAutoplayPlaylist(page);
+  const shuffleOff = await setShuffleTo(page, false);
+  const repeatOff = await cycleRepeatTo(page, "Repeat off");
+  for (let step = 0; step <= PLAYLIST_ROWS; step += 1) {
+    const trace = await snapshot(page);
+    if (isAutoplayId(currentId(trace))) break;
+    await fixtureCall(page, "finishCurrentTrack");
+    await waitFor(
+      page,
+      `${FIXTURE}.snapshot().queue.index !== ${trace.queue.index}`,
+    );
+  }
+  const onAutoplay = await waitFor(page, CURRENT_IS_AUTOPLAY);
+  await openDrawer(page);
+  const before = await snapshot(page);
+  const add = async (id) => {
+    await fixtureCall(page, "selectContext", [id]);
+    const item = `document.querySelector('.context-menu [data-menu-item="play-later"]:not(:disabled)')`;
+    const ready = await waitFor(page, item);
+    if (!ready) return false;
+    await page.evaluate(`${item}?.click(); return true;`);
+    return waitFor(
+      page,
+      `${FIXTURE}.snapshot().queue.items.some((item) => item.id === ${q(id)})`,
+    );
+  };
+  const at = await transitionCount(page);
+  const first = await add("extra-1");
+  const second = await add("extra-2");
+  await sleep(300);
+  const after = await snapshot(page);
+  const index = after.queue.index;
+  const nextIds = after.queue.items
+    .slice(index + 1, index + 4)
+    .map((item) => item.id);
+  const transitions = await transitionsSince(page, at);
+  await clickSelector(page, CLEAR_UP_NEXT_SELECTOR);
+  const cleared = await waitFor(
+    page,
+    `!${FIXTURE}.snapshot().queue.items.some((item) => item.id === "extra-1" || item.id === "extra-2")`,
+  );
+  await closeDrawer(page);
+  check(
+    AUTOPLAY_CHECKS.playLaterAutoplay,
+    started &&
+      shuffleOff &&
+      repeatOff &&
+      onAutoplay &&
+      first &&
+      second &&
+      after.queue.index === before.queue.index &&
+      isAutoplayId(after.queue.items[index]?.id) &&
+      nextIds[0] === "extra-1" &&
+      nextIds[1] === "extra-2" &&
+      isAutoplayId(nextIds[2]) &&
+      cleared,
+    {
+      beforeIndex: before.queue.index,
+      index,
+      nextIds,
+      cleared,
+      transitions,
+    },
+  );
+}
+
+/** Play later during an autoplay song finds its inserted rows after a song change. */
+async function checkPlayLaterMoveWhenSongChanges(page, check) {
+  const started = await startAutoplayPlaylist(page);
+  const shuffleOff = await setShuffleTo(page, false);
+  const repeatOff = await cycleRepeatTo(page, "Repeat off");
+  for (let step = 0; step <= PLAYLIST_ROWS; step += 1) {
+    const trace = await snapshot(page);
+    if (isAutoplayId(currentId(trace))) break;
+    await fixtureCall(page, "finishCurrentTrack");
+    await waitFor(
+      page,
+      `${FIXTURE}.snapshot().queue.index !== ${trace.queue.index}`,
+    );
+  }
+  const onAutoplay = await waitFor(page, CURRENT_IS_AUTOPLAY);
+  const drawer = await openDrawer(page);
+  const addLater = async (id) => {
+    await fixtureCall(page, "selectContext", [id]);
+    const item = `document.querySelector('.context-menu [data-menu-item="play-later"]:not(:disabled)')`;
+    const ready = await waitFor(page, item);
+    if (!ready) return false;
+    await page.evaluate(`${item}?.click(); return true;`);
+    return true;
+  };
+  const first = await addLater("extra-1");
+  const firstAdded = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().queue.items.some((item) => item.id === "extra-1")`,
+  );
+  const beforeTrace = await snapshot(page);
+  const nextAutoplay =
+    beforeTrace.queue.items
+      .slice(beforeTrace.queue.index + 1)
+      .find((item) => isAutoplayId(item.id))?.id ?? null;
+  const nextAutoplayIndex = beforeTrace.queue.items.findIndex(
+    (item) => item.id === nextAutoplay,
+  );
+  const expected = beforeTrace.queue.items.map((item) => item.id);
+  if (nextAutoplayIndex >= 0) {
+    expected.splice(nextAutoplayIndex + 1, 0, "extra-2");
+  }
+  let secondMenu = false;
+  let waiting = false;
+  let changedSong = false;
+  let released = false;
+  let settled = false;
+  let after = null;
+  let afterIds = [];
+  try {
+    await page.evaluate(`
+      const music = window.MusicKit.getInstance();
+      const original = music.playNext.bind(music);
+      window.__ARLET_PARITY_PLAY_NEXT__ = { original, ready: false, release: null };
+      music.playNext = async (options) => {
+        const state = window.__ARLET_PARITY_PLAY_NEXT__;
+        state.ready = true;
+        await new Promise((resolve) => { state.release = resolve; });
+        music.playNext = original;
+        return original(options);
+      };
+      return true;`);
+    secondMenu = await addLater("extra-2");
+    waiting =
+      secondMenu &&
+      (await waitFor(
+        page,
+        `window.__ARLET_PARITY_PLAY_NEXT__?.ready === true`,
+        8000,
+      ));
+    if (waiting && nextAutoplayIndex >= 0) {
+      await page.evaluate(
+        `await window.MusicKit.getInstance().changeToMediaAtIndex(${nextAutoplayIndex}); return true;`,
+      );
+      changedSong = await waitFor(
+        page,
+        `${FIXTURE}.snapshot().queue.activeId === ${q(nextAutoplay)}`,
+        8000,
+      );
+      await page.evaluate(
+        `window.__ARLET_PARITY_PLAY_NEXT__?.release?.(); return true;`,
+      );
+      released = true;
+      settled = await waitFor(
+        page,
+        `JSON.stringify(${FIXTURE}.snapshot().queue.items.map((item) => item.id)) === ${q(JSON.stringify(expected))}`,
+        5000,
+      );
+    }
+  } finally {
+    await page.evaluate(`
+      const state = window.__ARLET_PARITY_PLAY_NEXT__;
+      const music = window.MusicKit.getInstance();
+      if (state) {
+        if (state.release) state.release();
+        music.playNext = state.original;
+        delete window.__ARLET_PARITY_PLAY_NEXT__;
+      }
+      return true;`);
+  }
+  after = await snapshot(page);
+  afterIds = idsOf(after);
+  await clickSelector(page, CLEAR_UP_NEXT_SELECTOR);
+  const cleared = await waitFor(
+    page,
+    `!${FIXTURE}.snapshot().queue.items.some((item) => item.id === "extra-2")`,
+    5000,
+  );
+  await closeDrawer(page);
+  check(
+    AUTOPLAY_CHECKS.playLaterMove,
+    started &&
+      shuffleOff &&
+      repeatOff &&
+      onAutoplay &&
+      drawer &&
+      first &&
+      firstAdded &&
+      nextAutoplay !== null &&
+      secondMenu &&
+      waiting &&
+      changedSong &&
+      released &&
+      settled &&
+      after.queue.activeId === nextAutoplay &&
+      sameList(afterIds, expected) &&
+      cleared,
+    {
+      started,
+      onAutoplay,
+      first,
+      firstAdded,
+      nextAutoplay,
+      secondMenu,
+      waiting,
+      changedSong,
+      released,
+      settled,
+      active: after.queue.activeId,
+      afterIds,
+      expected,
+      cleared,
+    },
+  );
+  await fixtureCall(page, "reset");
 }
 
 /**
@@ -2876,6 +3646,12 @@ export async function runMusicKitParity({ page, check, logDir, artifactDir }) {
       await guarded(check, AUTOPLAY_CHECKS.modes, () =>
         checkModesDisabledOnAutoplay(page, check),
       );
+      await guarded(check, AUTOPLAY_CHECKS.playLaterAutoplay, () =>
+        checkPlayLaterDuringAutoplay(page, check),
+      );
+      await guarded(check, AUTOPLAY_CHECKS.playLaterMove, () =>
+        checkPlayLaterMoveWhenSongChanges(page, check),
+      );
       await guarded(check, AUTOPLAY_CHECKS.saved, () =>
         checkSavedPaths(page, check),
       );
@@ -2939,6 +3715,24 @@ export async function runMusicKitParity({ page, check, logDir, artifactDir }) {
       );
       await guarded(check, COLLECTION_CHECKS.offDuplicate, () =>
         checkShuffleOffDuplicate(page, check),
+      );
+      await guarded(check, COLLECTION_CHECKS.offAfterPlayNext, () =>
+        checkShuffleOffAfterPlayNext(page, check),
+      );
+      await guarded(check, COLLECTION_CHECKS.offAfterEditLong, () =>
+        checkShuffleOffLongAfterEdit(page, check),
+      );
+      await guarded(check, COLLECTION_CHECKS.offAfterKeep, () =>
+        checkShuffleOffAfterKeep(page, check),
+      );
+      await guarded(check, COLLECTION_CHECKS.offAfterPlayNextAsks, () =>
+        checkShuffleOffKeepsAddedSong(page, check),
+      );
+      await guarded(check, COLLECTION_CHECKS.onAfterRemove, () =>
+        checkShuffleOnAfterRemoval(page, check),
+      );
+      await guarded(check, COLLECTION_CHECKS.onAfterClear, () =>
+        checkShuffleOnAfterClear(page, check),
       );
       await guarded(check, COLLECTION_CHECKS.bigList, () =>
         checkShuffleOnBigList(page, check),

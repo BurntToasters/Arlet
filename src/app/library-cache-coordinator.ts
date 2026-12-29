@@ -81,19 +81,6 @@ export function createLibraryCacheCoordinator(
   let cacheTrusted = true;
   const libraryCache: LibraryCache = {
     initialize: () => storedCache.initialize(),
-    readPage: async <T>(
-      scope: string,
-      section: string,
-      cursor?: string,
-    ): Promise<CachedPage<T> | undefined> => {
-      if (!cacheTrusted) return undefined;
-      const version = accountDataReadVersion("library");
-      if (version === undefined) return undefined;
-      const page = await storedCache.readPage<T>(scope, section, cursor);
-      return cacheTrusted && isAccountDataReadCurrent("library", version)
-        ? page
-        : undefined;
-    },
     readSection: async <T>(
       scope: string,
       section: string,

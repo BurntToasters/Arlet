@@ -47,6 +47,7 @@ import { ContextMenu } from "../components/ContextMenu.tsx";
 import { PlaylistDialogs } from "../components/PlaylistDialogs.tsx";
 import { ShortcutOverlay } from "../components/ShortcutOverlay.tsx";
 import { SongInfoDialog } from "../components/SongInfoDialog.tsx";
+import { SignOutDialog } from "../components/SignOutDialog.tsx";
 import { ActionToasts } from "../components/ActionToasts.tsx";
 import { PreviewNotice } from "../components/PreviewNotice.tsx";
 import { SessionExpiredNotice } from "../components/SessionExpiredNotice.tsx";
@@ -567,6 +568,7 @@ export function App({
       <AppLayout diagnosticsStore={diagnosticsStore} />
       {/* Outside the layout, so a toast survives the mini player switch. */}
       <ActionToasts />
+      <SignOutDialog />
       <UpdateModals />
       <SpokenStatus />
     </AppProvider>

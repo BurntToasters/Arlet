@@ -39,6 +39,7 @@
 }
 .account-card {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   margin-top: 18px;
@@ -49,7 +50,7 @@
 }
 .account-card-copy {
   display: grid;
-  flex: 1;
+  flex: 1 1 220px;
   min-width: 0;
   gap: 3px;
 }
@@ -119,6 +120,9 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+.settings-section[aria-labelledby="about-heading"] .about-link strong {
+  margin-left: auto;
 }
 .settings-section[aria-labelledby="about-heading"] .about-link > svg {
   flex-shrink: 0;
@@ -276,18 +280,8 @@
 .update-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
   margin-top: 13px;
-}
-.comfort-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  margin-top: 18px;
-  padding: 11px 12px;
-  border-radius: var(--radius-sm);
-  background: var(--surface-subtle);
-  color: var(--text-muted);
-  font-size: 12px;
 }
 .settings-developer .secondary-button {
   margin-top: 18px;

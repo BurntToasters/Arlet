@@ -19,6 +19,7 @@ import {
   restoreClipboard,
 } from "./e2e-clipboard.js";
 import {
+  answerQueueQuestion,
   openQueueDrawer,
   fixtureCall,
   sleep,
@@ -26,6 +27,7 @@ import {
   leaveNoParkedQueue,
 } from "./e2e-helpers.js";
 import {
+  confirmSignOut,
   FIXTURE_PIN_ID,
   pinFixturePlaylist,
   storedPinIds,
@@ -1048,6 +1050,7 @@ async function signOutThenIn(page, check) {
   );
   const generationBefore = (await snapshot(page)).apiGeneration;
   const signOutClick = await clickSettingsButton(page, "Sign out");
+  if (signOutClick.clicked) await confirmSignOut(page);
   const signInVisible = await waitFor(
     page,
     `[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign in")`,
@@ -1605,6 +1608,144 @@ async function repeatAllWrap(page, check) {
       { extraAdded, repeatOff, queue: await providerIds(page) },
     );
 
+    const clickMenu = async (target, item) => {
+      await fixtureCall(page, "selectContext", [target]);
+      const button = `document.querySelector('.context-menu [data-menu-item="${item}"]:not(:disabled)')`;
+      const ready = await waitFor(page, button);
+      await page.evaluate(`${button}?.click(); return true;`);
+      return ready;
+    };
+    const removePassRow = async (songId) => {
+      await openQueueDrawer(page);
+      const clicked = await page.evaluate(`
+        const row = document.querySelector('.queue-drawer .queue-row-shell[data-context-id="${songId}"]');
+        const button = row?.querySelector('[data-queue-action="remove"]');
+        if (!button || button.disabled) return false;
+        button.click();
+        return true;`);
+      await closePlayingNext(page);
+      return clicked;
+    };
+    const clearAddedByAlbum = async () => {
+      await openHash(
+        page,
+        `#/album/${PARKED_ALBUM}`,
+        `document.querySelectorAll(".library-track-row").length >= 4`,
+        15_000,
+      );
+      await setRepeat(page, "off");
+      await page.evaluate(
+        `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+      );
+      const cleared = await answerQueueQuestion(page, "Clear");
+      const playing = await nowPlayingIs(page, "Album Track A");
+      return cleared && playing;
+    };
+
+    // Repeat All off after the user added songs and removed a pass row keeps
+    // the user's songs and removes every pass song.
+    const editsRepeatAll = await setRepeat(page, "all");
+    const editsOnLast = await playLastAlbumSong(page);
+    const editsPassAdded = await waitForProviderIds(page, withPass);
+    const addedNext =
+      (await clickMenu("extra-1", "play-next")) &&
+      (await waitForProviderIds(page, [
+        "album-d",
+        "extra-1",
+        "album-a",
+        "album-b",
+        "album-c",
+        "album-d",
+      ]));
+    const addedLater =
+      (await clickMenu("extra-2", "play-later")) &&
+      (await waitForProviderIds(page, [
+        "album-d",
+        "extra-1",
+        "album-a",
+        "album-b",
+        "album-c",
+        "album-d",
+        "extra-2",
+      ]));
+    const removedPassRow = await removePassRow("album-b");
+    await waitForProviderIds(page, [
+      "album-d",
+      "extra-1",
+      "album-a",
+      "album-c",
+      "album-d",
+      "extra-2",
+    ]);
+    const editsOff = await setRepeat(page, "off");
+    const keptAdded = await waitForProviderIds(page, [
+      "album-d",
+      "extra-1",
+      "extra-2",
+    ]);
+    check(
+      "turning Repeat All off after pass edits keeps both added songs and removes every pass song",
+      editsRepeatAll &&
+        editsOnLast &&
+        editsPassAdded &&
+        addedNext &&
+        addedLater &&
+        removedPassRow &&
+        editsOff &&
+        keptAdded,
+      {
+        addedNext,
+        addedLater,
+        removedPassRow,
+        editsOff,
+        queue: await providerIds(page),
+      },
+    );
+    await clearAddedByAlbum();
+
+    // Remove a song from the second pass: the third pass must not bring it back.
+    const thirdRepeat = await setRepeat(page, "all");
+    const secondLast = await playLastAlbumSong(page);
+    const secondPass = await waitForProviderIds(page, withPass);
+    const removedSecond = await removePassRow("album-b");
+    const secondEdited = await waitForProviderIds(page, [
+      "album-d",
+      "album-a",
+      "album-c",
+      "album-d",
+    ]);
+    await clickTransport(page, "Next song");
+    const passSongA = await nowPlayingIs(page, "Album Track A");
+    await clickTransport(page, "Next song");
+    const passSongC = await nowPlayingIs(page, "Album Track C");
+    await clickTransport(page, "Next song");
+    const passLast = await nowPlayingIs(page, "Album Track D");
+    const thirdPass = await waitForProviderIds(page, [
+      "album-d",
+      "album-a",
+      "album-c",
+      "album-d",
+      "album-a",
+      "album-c",
+      "album-d",
+    ]);
+    const thirdIds = await providerIds(page);
+    check(
+      "with Repeat All, a song removed from the second pass stays out of the third pass",
+      thirdRepeat &&
+        secondLast &&
+        secondPass &&
+        removedSecond &&
+        secondEdited &&
+        passSongA &&
+        passSongC &&
+        passLast &&
+        thirdPass &&
+        !thirdIds.includes("album-b"),
+      { thirdRepeat, secondLast, removedSecond, thirdIds },
+    );
+    await setRepeat(page, "off");
+
     // A playlist longer than one refill: the whole list is the next pass, and
     // the songs not added yet wait in Playing Next.
     const bigRows = await openHash(
@@ -1927,8 +2068,168 @@ async function repeatAllWrap(page, check) {
   } finally {
     await setRepeat(page, "off");
     await setShuffle(page, shuffleWasOn);
-    await fixtureCall(page, "configure", [{ nativeQueueEdit: false }]);
+    await fixtureCall(page, "configure", [{ nativeQueueEdit: true }]);
   }
+}
+
+/** Shortens the refill retry pauses so a failed pass settles quickly. */
+function installFastRetryTimers(page) {
+  return page.evaluate(`
+    window.__ARLET_E2E_RETRY_NATIVE_SET_TIMEOUT__ ??= window.setTimeout;
+    const native = window.__ARLET_E2E_RETRY_NATIVE_SET_TIMEOUT__;
+    window.__ARLET_E2E_RETRY_TIMER_MAP__ = { 2000: 25, 5000: 25, 10000: 25 };
+    window.setTimeout = (callback, delay, ...rest) =>
+      native(callback, window.__ARLET_E2E_RETRY_TIMER_MAP__[delay] ?? delay, ...rest);
+    return true;`);
+}
+
+function restoreFastRetryTimers(page) {
+  return page.evaluate(`
+    if (window.__ARLET_E2E_RETRY_NATIVE_SET_TIMEOUT__) {
+      window.setTimeout = window.__ARLET_E2E_RETRY_NATIVE_SET_TIMEOUT__;
+      delete window.__ARLET_E2E_RETRY_NATIVE_SET_TIMEOUT__;
+    }
+    delete window.__ARLET_E2E_RETRY_TIMER_MAP__;
+    return true;`);
+}
+
+/**
+ * A Repeat All pass that failed or was emptied by the user must not restart on
+ * every later event on the same last song.
+ */
+async function repeatPassSettles(page, check) {
+  const withPass = ["album-d", ...PARKED_QUEUE];
+  await installFastRetryTimers(page);
+  try {
+    await fixtureCall(page, "reset");
+    await fixtureCall(page, "configure", [
+      { nativeQueueEdit: true, rejectPlayLater: 8 },
+    ]);
+    const opened = await openHash(
+      page,
+      `#/album/${PARKED_ALBUM}`,
+      `document.querySelectorAll(".library-track-row").length >= 4`,
+      15_000,
+    );
+    await setShuffle(page, false);
+    const repeatAll = await setRepeat(page, "all");
+    const onLast = await playLastAlbumSong(page);
+    const rejected = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().transitions.filter((item) => item.type === "playLaterRejected").length >= 8`,
+      10_000,
+    );
+    await sleep(300);
+    const markFailed = await mark(page);
+    const failedQueue = await providerIds(page);
+    await fixtureCall(page, "finishCurrentTrack");
+    await sleep(800);
+    const afterFailedEvent = await providerIds(page);
+    const lateFailedPass = typesOf(
+      (await since(page, markFailed)).transitions,
+      "playLater",
+    );
+    check(
+      "a Repeat All pass that fails every retry starts no second pass on the same song",
+      opened &&
+        repeatAll &&
+        onLast &&
+        rejected &&
+        sameIds(failedQueue, ["album-d"]) &&
+        sameIds(afterFailedEvent, ["album-d"]) &&
+        lateFailedPass.length === 0,
+      {
+        opened,
+        repeatAll,
+        onLast,
+        rejected,
+        failedQueue,
+        afterFailedEvent,
+        lateFailedPass,
+      },
+    );
+  } finally {
+    await fixtureCall(page, "configure", [{ rejectPlayLater: 0 }]);
+    await restoreFastRetryTimers(page);
+    await setRepeat(page, "off");
+    await fixtureCall(page, "reset");
+  }
+
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [{ nativeQueueEdit: true }]);
+  const opened = await openHash(
+    page,
+    `#/album/${PARKED_ALBUM}`,
+    `document.querySelectorAll(".library-track-row").length >= 4`,
+    15_000,
+  );
+  await setShuffle(page, false);
+  const repeatAll = await setRepeat(page, "all");
+  const onLast = await playLastAlbumSong(page);
+  const passAdded = await waitForProviderIds(page, withPass);
+  const drawer = await openQueueDrawer(page);
+  const removals = [];
+  for (let count = 0; count < 4; count += 1) {
+    const beforeRows = await page.evaluate(
+      `return document.querySelectorAll(".queue-drawer .queue-list > li").length;`,
+    );
+    const clicked = await page.evaluate(`
+      const rows = [...document.querySelectorAll(".queue-drawer .queue-list > li")];
+      for (let index = rows.length - 1; index >= 0; index -= 1) {
+        const button = rows[index].querySelector('[data-queue-action="remove"]');
+        if (button && !button.disabled) {
+          button.click();
+          return true;
+        }
+      }
+      return false;`);
+    const settled =
+      clicked &&
+      (await waitFor(
+        page,
+        `document.querySelectorAll(".queue-drawer .queue-list > li").length === ${beforeRows - 1}`,
+        5000,
+      ));
+    removals.push({ clicked, settled });
+    if (!settled) break;
+  }
+  await sleep(400);
+  const markEmptied = await mark(page);
+  const emptiedQueue = await providerIds(page);
+  await fixtureCall(page, "finishCurrentTrack");
+  await sleep(800);
+  const afterEmptiedEvent = await providerIds(page);
+  const lateEmptiedPass = typesOf(
+    (await since(page, markEmptied)).transitions,
+    "playLater",
+  );
+  check(
+    "a Repeat All pass emptied by the user starts no second pass on the same song",
+    opened &&
+      repeatAll &&
+      onLast &&
+      passAdded &&
+      drawer &&
+      removals.length === 4 &&
+      removals.every((item) => item.clicked && item.settled) &&
+      sameIds(emptiedQueue, ["album-d"]) &&
+      sameIds(afterEmptiedEvent, ["album-d"]) &&
+      lateEmptiedPass.length === 0,
+    {
+      opened,
+      repeatAll,
+      onLast,
+      passAdded,
+      drawer,
+      removals,
+      emptiedQueue,
+      afterEmptiedEvent,
+      lateEmptiedPass,
+    },
+  );
+  await closePlayingNext(page);
+  await setRepeat(page, "off");
+  await fixtureCall(page, "reset");
 }
 
 /** Leaves the app signed in and healthy for the next suite. */
@@ -2101,6 +2402,9 @@ export async function runAuditFixes({ page, check, logDir, artifactDir }) {
       parkedQueueOrder(page, check),
     );
     await group(check, "repeat all wrap", () => repeatAllWrap(page, check));
+    await group(check, "repeat pass settles", () =>
+      repeatPassSettles(page, check),
+    );
     await group(check, "parked station", () => parkedStation(page, check));
     await group(check, "unreadable pins", () => unreadablePins(page, check));
   } finally {

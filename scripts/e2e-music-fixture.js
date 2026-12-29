@@ -22,6 +22,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   emptyTracks404: false,
   explicitSongIds: [],
   failAutoplayTracks: 0,
+  failFavoriteReads: false,
   failNextLibraryPage: null,
   failNextPlaylistAdd: null,
   failPaths: [],
@@ -29,6 +30,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   favorites: {},
   genreStationPageSize: 0,
   hangAuthorize: false,
+  hidePlaylistChanges: false,
   hideQueueSplice: false,
   holdPlaylistAdd: false,
   holdSeek: false,
@@ -36,7 +38,8 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   librarySize: 0,
   libraryView: false,
   longLabelDescription: false,
-  nativeQueueEdit: false,
+  manyPlaylists: false,
+  nativeQueueEdit: true,
   omitInFavorites: false,
   otherAccount: false,
   pinArtListExpired: false,
@@ -89,9 +92,10 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  * There is no instance.player. shuffle, shuffleMode, repeatMode, volume,
  *   nowPlayingItem, nowPlayingItemIndex, changeToMediaAtIndex,
  *   changeToMediaItem and queue all sit on the instance. queue is always there
- *   as a live Queue record: with configure({ nativeQueueEdit: true }) it has
- *   splice, otherwise the base record (no splice, so the app rebuilds), and
- *   the autoplay getters (header, Autoplay) read on it either way.
+ *   as a live Queue record: by default it has splice; configure({
+ *   nativeQueueEdit: false }) gives the base record (no splice, so the app
+ *   rebuilds), and the autoplay getters (header, Autoplay) read on it either
+ *   way.
  * Repeat (repeatMode 0 none, 1 one, 2 all): the setter accepts only 0, 1 and 2,
  *   and a change emits repeatModeDidChange with the bare new mode.
  *   Repeat One: Next and Previous restart the playing song ("restartRepeatOne",
@@ -999,6 +1003,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     beforeLive: undefined,
     // Autoplay requests left to fail, and live loadingAutoplayTracks.
     failAutoplayTracks: 0,
+    failFavoriteReads: false,
     autoplayLoading: false,
     // Account controls (header). Held calls wait for the window to close.
     unauthorizeDelayMs: 0,
@@ -1076,7 +1081,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     // unresolvable song is only found when it plays. Off by default.
     detailsSkipLookup: false,
     unplayableIds: [],
-    nativeQueueEdit: false,
+    nativeQueueEdit: true,
+    hidePlaylistChanges: false,
+    manyPlaylists: false,
     // Test-only: keep `queue` exposed but without splice, as some runtimes do.
     hideQueueSplice: false,
     queueEditDelayMs: 0,
@@ -2594,6 +2601,47 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       },
     ],
   };
+  // Library search matches for the "library paging" term: more than one page
+  // of each type, with more than 50 songs so the See all list needs Load more.
+  const LIBRARY_SEARCH_PAGING = {
+    "library-songs": Array.from({ length: 60 }, (_, index) =>
+      track(
+        `library-page-song-${String(index + 1).padStart(2, "0")}`,
+        `Library Page Song ${index + 1}`,
+        "Library Page Album",
+      ),
+    ),
+    "library-albums": Array.from({ length: 32 }, (_, index) => {
+      const id = `library-page-album-${String(index + 1).padStart(2, "0")}`;
+      return {
+        id,
+        type: "library-albums",
+        attributes: {
+          name: `Library Page Album ${index + 1}`,
+          artistName: "Fixture Artist",
+          trackCount: 1,
+          playParams: { id, kind: "album" },
+        },
+      };
+    }),
+    "library-artists": Array.from({ length: 32 }, (_, index) => ({
+      id: `library-page-artist-${String(index + 1).padStart(2, "0")}`,
+      type: "library-artists",
+      attributes: { name: `Library Page Artist ${index + 1}` },
+    })),
+    "library-playlists": Array.from({ length: 32 }, (_, index) => {
+      const id = `library-page-playlist-${String(index + 1).padStart(2, "0")}`;
+      return {
+        id,
+        type: "library-playlists",
+        attributes: {
+          name: `Library Page Playlist ${index + 1}`,
+          canEdit: false,
+          playParams: { id, kind: "playlist" },
+        },
+      };
+    }),
+  };
 
   // Home lists. Recent played pages 4 at a time, so `next` is followed once.
   const RECENT_PLAYED = [
@@ -3157,9 +3205,24 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         playParams: { id: "cat-album-1", kind: "album" },
       },
     };
-    if (listParam(params.include).includes("record-labels")) {
+    const include = listParam(params.include);
+    if (include.includes("record-labels")) {
       resource.relationships = {
         "record-labels": { data: [recordLabelRef("rl-fixture-1")] },
+      };
+    }
+    if (include.includes("artists")) {
+      resource.relationships = {
+        ...resource.relationships,
+        artists: {
+          data: [
+            {
+              id: "nav-artist-two",
+              type: "artists",
+              attributes: { name: "Fixture Artist" },
+            },
+          ],
+        },
       };
     }
     return resource;
@@ -3189,10 +3252,39 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
   // the request asks include=catalog; the label is read from that twin.
   const albumRelationships = (pathname, path, call) => {
     const relationships = {};
+    const include = listParam(requestParams(path, call).include);
+    if (
+      include.includes("artists") &&
+      pathname === "/v1/me/library/albums/album-1"
+    ) {
+      relationships.artists = {
+        data: [
+          {
+            id: "nav-artist-one",
+            type: "library-artists",
+            attributes: { name: "Fixture Artist" },
+          },
+        ],
+      };
+    }
+    if (
+      include.includes("artists") &&
+      pathname === "/v1/catalog/us/albums/album-polish"
+    ) {
+      relationships.artists = {
+        data: [
+          {
+            id: "nav-artist-two",
+            type: "artists",
+            attributes: { name: "Fixture Artist" },
+          },
+        ],
+      };
+    }
     if (
       state.albumCatalogTwin &&
       pathname === "/v1/me/library/albums/album-1" &&
-      listParam(requestParams(path, call).include).includes("catalog")
+      include.includes("catalog")
     ) {
       const twin = catalogAlbumRef();
       twin.attributes.url =
@@ -3209,12 +3301,14 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     }
     return { data: [resource] };
   };
-  // include=tracks carries the track page; record-labels may ride along.
+  // include=tracks carries the track page; record-labels and relationships may ride along.
   const includesTrackPage = (call) => {
     const include = listParam(call.query?.include);
     return (
       include.includes("tracks") &&
-      include.every((name) => name === "tracks" || name === "record-labels")
+      include.every((name) =>
+        ["tracks", "record-labels", "artists", "curator"].includes(name),
+      )
     );
   };
 
@@ -3639,6 +3733,27 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     }
     if (
       pathname === "/v1/me/library/search" &&
+      /library paging/iu.test(String(params.term ?? "").trim())
+    ) {
+      const { offset, limit } = pagingOf(params, 10, 25);
+      const types = listParam(params.types);
+      const wanted = types.length ? types : Object.keys(LIBRARY_SEARCH_PAGING);
+      const results = {};
+      for (const type of wanted) {
+        const items = LIBRARY_SEARCH_PAGING[type];
+        if (!items) continue;
+        results[type] = pageResponse(
+          items,
+          "/v1/me/library/search",
+          params,
+          offset,
+          limit,
+        );
+      }
+      return { results };
+    }
+    if (
+      pathname === "/v1/me/library/search" &&
       /discovery/iu.test(String(params.term ?? ""))
     ) {
       return {
@@ -3863,6 +3978,19 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     },
   }));
   const libraryViewFolderMembers = ["lv-pl-01", "lv-pl-06"];
+  const manyPlaylists = Array.from({ length: 120 }, (_, index) => {
+    const number = String(index + 1).padStart(3, "0");
+    return {
+      id: `many-pl-${number}`,
+      type: "library-playlists",
+      attributes: {
+        name: `Many Playlist ${number}`,
+        artistName: "Arlet E2E",
+        trackCount: 1,
+        canEdit: true,
+      },
+    };
+  });
   // Pages a generated list the way Apple does: `next` carries the offset.
   const pagedLibraryItems = (path, call, total, makeItem) => {
     const [pathname] = String(path).split("?");
@@ -4046,6 +4174,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     const parentId = parentIdOf(payload);
     const id = `saved-playlist-${state.nextCreatedPlaylistId}`;
     state.nextCreatedPlaylistId += 1;
+    const createdAt = Date.now();
     const playlist = {
       id,
       resource: {
@@ -4060,6 +4189,8 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         },
       },
       tracks: refs.map(savedPlaylistTrack),
+      trackTimes: refs.map(() => createdAt),
+      createdAt,
       parentId,
     };
     state.createdPlaylists.push(playlist);
@@ -4071,6 +4202,18 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     });
     return playlist;
   };
+  // Apple may show a newly created playlist or added track a little later.
+  const HIDE_PLAYLIST_CHANGE_MS = 2_000;
+  const createdPlaylistVisible = (entry, now = Date.now()) =>
+    !state.hidePlaylistChanges ||
+    now - entry.createdAt >= HIDE_PLAYLIST_CHANGE_MS;
+  const visibleCreatedTracks = (entry, now = Date.now()) =>
+    entry.tracks.filter(
+      (_, index) =>
+        !state.hidePlaylistChanges ||
+        now - (entry.trackTimes?.[index] ?? entry.createdAt) >=
+          HIDE_PLAYLIST_CHANGE_MS,
+    );
   const createdPlaylistFor = (pathname) => {
     const match = pathname.match(
       /^\/v1\/me\/library\/playlists\/([^/]+)(\/tracks)?$/u,
@@ -4079,7 +4222,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     const playlist = state.createdPlaylists.find(
       (entry) => entry.id === decodeURIComponent(match[1]),
     );
-    return playlist ? { playlist, tracks: Boolean(match[2]) } : undefined;
+    return playlist && createdPlaylistVisible(playlist)
+      ? { playlist, tracks: Boolean(match[2]) }
+      : undefined;
   };
   const createdPlaylistTracksPage = (playlist, path) => {
     const pathname = String(path).split("?", 1)[0];
@@ -4094,15 +4239,11 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           ),
         ),
       ) || 0;
-    const end = Math.min(
-      playlist.tracks.length,
-      offset + PLAYLIST_MUTATION_PAGE_SIZE,
-    );
+    const tracks = visibleCreatedTracks(playlist);
+    const end = Math.min(tracks.length, offset + PLAYLIST_MUTATION_PAGE_SIZE);
     return {
-      data: playlist.tracks.slice(offset, end).map(clone),
-      ...(end < playlist.tracks.length
-        ? { next: `${pathname}?offset=${end}` }
-        : {}),
+      data: tracks.slice(offset, end).map(clone),
+      ...(end < tracks.length ? { next: `${pathname}?offset=${end}` } : {}),
     };
   };
   const playlistMutationResponse = (pathname, call) => {
@@ -4125,9 +4266,14 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     );
     if (playlist) {
       const start = playlist.tracks.length;
+      const addedAt = Date.now();
       playlist.tracks.push(
         ...add.refs.map((ref, index) => savedPlaylistTrack(ref, start + index)),
       );
+      playlist.trackTimes ??= playlist.tracks
+        .slice(0, start)
+        .map(() => playlist.createdAt ?? 0);
+      playlist.trackTimes.push(...add.refs.map(() => addedAt));
       playlist.resource.attributes.trackCount = playlist.tracks.length;
     }
     return {};
@@ -4381,18 +4527,20 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       return detail;
     }
     if (BATCH_PLAYLIST_PATHS.has(pathname) && call.query?.ids !== undefined) {
+      const visibleCreated = state.createdPlaylists
+        .filter((entry) => createdPlaylistVisible(entry))
+        .map((entry) => entry.resource);
       const playlists = pathname.startsWith("/v1/catalog/")
         ? [catalogPlaylist, polishPlaylist]
-        : state.libraryView
-          ? [
-              ...libraryViewPlaylists,
-              ...state.createdPlaylists.map((entry) => entry.resource),
-            ]
-          : [
-              ...(state.otherAccount ? [] : [playlist]),
-              bigPlaylist,
-              ...state.createdPlaylists.map((entry) => entry.resource),
-            ];
+        : state.manyPlaylists
+          ? [...manyPlaylists, ...visibleCreated]
+          : state.libraryView
+            ? [...libraryViewPlaylists, ...visibleCreated]
+            : [
+                ...(state.otherAccount ? [] : [playlist]),
+                bigPlaylist,
+                ...visibleCreated,
+              ];
       const ids = String(call.query.ids).split(",").filter(Boolean);
       // Ids come back in the order asked for; unknown ids are skipped.
       return {
@@ -4633,13 +4781,34 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       };
     }
     if (pathname === "/v1/me/library/playlists") {
+      if (state.manyPlaylists) {
+        const page = pagedLibraryItems(
+          path,
+          call,
+          manyPlaylists.length,
+          (index) => clone(manyPlaylists[index]),
+        );
+        return page.next
+          ? page
+          : {
+              ...page,
+              data: [
+                ...page.data,
+                ...state.createdPlaylists
+                  .filter((entry) => createdPlaylistVisible(entry))
+                  .map((entry) => clone(entry.resource)),
+              ],
+            };
+      }
       const listed = state.libraryView
         ? libraryViewPlaylists.map(clone)
         : state.otherAccount
           ? []
           : [clone(playlist)];
       listed.push(
-        ...state.createdPlaylists.map((entry) => clone(entry.resource)),
+        ...state.createdPlaylists
+          .filter((entry) => createdPlaylistVisible(entry))
+          .map((entry) => clone(entry.resource)),
       );
       // configure({ pinArtListExpired: true }) lists the pin-art playlist with
       // its cover link already expired.
@@ -4647,6 +4816,19 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         listed.push(pinArtPlaylist(PIN_ART_PLAYLIST_ID, PIN_EXPIRED_SIGNED_AT));
       }
       return { data: listed };
+    }
+    if (state.manyPlaylists) {
+      const manyMatch = pathname.match(
+        /^\/v1\/me\/library\/playlists\/(many-pl-\d+)(\/tracks)?$/u,
+      );
+      if (manyMatch) {
+        const item = manyPlaylists.find((entry) => entry.id === manyMatch[1]);
+        if (item) {
+          return manyMatch[2]
+            ? { data: [clone(track(`${manyMatch[1]}-track`, "Playlist Song"))] }
+            : itemResponse(clone(item));
+        }
+      }
     }
     // Paged like Apple: `next` carries the offset and limit for the next call.
     const libraryKind = {
@@ -4791,6 +4973,16 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       request.error = failure.message;
       request.status = failure.data.status;
       throw failure;
+    }
+    if (
+      state.failFavoriteReads &&
+      request.method === "GET" &&
+      listParam(params.extend).includes("inFavorites")
+    ) {
+      const error = fixtureHttpError(500, "SERVER_ERROR");
+      request.error = error.message;
+      request.status = 500;
+      throw error;
     }
     const failingPage = state.failNextLibraryPage;
     if (
@@ -5239,8 +5431,8 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     openAutoplayStation();
   };
 
-  // Native queue edits exist only when configure({ nativeQueueEdit: true }),
-  // so both the native and rebuild tiers run against the same fixture.
+  // Native queue edits are on by default; nativeQueueEdit: false or
+  // hideQueueSplice gives the base record, so both tiers run on this fixture.
   const queueEditDelay = async () => {
     if (state.queueEditDelayMs > 0) {
       await new Promise((resolve) =>
@@ -6107,6 +6299,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       }
       for (const key of [
         "broadcastStation",
+        "failFavoriteReads",
+        "hidePlaylistChanges",
+        "manyPlaylists",
         "recentlyPlayedRecommendation",
         "unplayableAlbums",
       ]) {
@@ -6408,6 +6603,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       state.generation += 1;
       state.failPaths = [];
       state.failPathHits = [];
+      state.failFavoriteReads = false;
+      state.hidePlaylistChanges = false;
+      state.manyPlaylists = false;
       state.rejectPlayLater = 0;
       state.failingStarts = {};
       state.failAutoplayTracks = 0;
@@ -6462,13 +6660,21 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       state.autoplayStationDelayMs = 0;
       // Through the variable, so no events or station requests follow.
       state.autoplayEnabled = true;
+      if (!("autoplayEnabled" in instance)) {
+        Object.defineProperty(instance, "autoplayEnabled", {
+          configurable: true,
+          enumerable: true,
+          get: readAutoplayEnabled,
+          set: setAutoplayEnabled,
+        });
+      }
       state.rejectSkip = false;
       state.longLabelDescription = false;
       state.playlistPrepended = false;
       state.unresolvedIds = [];
       state.detailsSkipLookup = false;
       state.unplayableIds = [];
-      state.nativeQueueEdit = false;
+      state.nativeQueueEdit = true;
       state.hideQueueSplice = false;
       state.queueEditDelayMs = 0;
       state.setQueueDelayMs = 0;
@@ -6864,6 +7070,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           failPaths: clone(state.failPaths),
           failingStarts: clone(state.failingStarts),
           failAutoplayTracks: state.failAutoplayTracks,
+          failFavoriteReads: state.failFavoriteReads,
+          hidePlaylistChanges: state.hidePlaylistChanges,
+          manyPlaylists: state.manyPlaylists,
           unauthorizeDelayMs: state.unauthorizeDelayMs,
           authorizeUntilClosed: state.authorizeUntilClosed,
           recentlyPlayedRecommendation: state.recentlyPlayedRecommendation,

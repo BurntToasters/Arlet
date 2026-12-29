@@ -53,8 +53,12 @@ export function DetailHeroActions({
   const canAddToLibrary =
     !isLibraryTarget(ratingTarget) && resourceSource(resource) !== "library";
   useEffect(() => {
-    if (online) run(() => controller.loadRating(ratingTargetFor(kind, id)));
-  }, [online, controller, kind, id]);
+    if (online) {
+      run(() =>
+        controller.loadRating(ratingTargetFor(kind, id, resource.catalogId)),
+      );
+    }
+  }, [online, controller, kind, id, resource.catalogId]);
   const toggleFavorite = (): void => {
     if (key === undefined) return;
     // Toggle against the value at click time, as the context menu does.

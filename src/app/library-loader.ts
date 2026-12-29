@@ -5,10 +5,15 @@ import {
   clearHomeState,
   clearLibraryState,
   getState,
+  libraryDetailKey,
+  setLibraryCollectionState,
   setLibraryOffline,
+  type LibraryDetailState,
+  type LibraryEntity,
   type LibrarySection,
 } from "../state.ts";
 import {
+  detailRequestKey,
   safeErrorMessage,
   type ControllerContext,
 } from "./controller-support.ts";
@@ -35,6 +40,8 @@ const CHANGED_BY_ADD: readonly LibrarySection[] = [
 
 /** Apple accepts a change before it has finished it. */
 const CHANGE_SETTLE_MS = 2_000;
+/** Read again after Apple's delay; together about 3 s and 15 s. */
+const MISSING_RETRY_WAITS_MS = [3_000, 12_000];
 
 /**
  * Library, Home, and detail loading with stale-while-revalidate caching.
@@ -118,6 +125,160 @@ export function createLibraryLoader(
     refreshLibrarySection: sections.refreshLibrarySection,
   });
 
+  /** Playlists created here that Apple's own list has not shown yet. */
+  const pendingPlaylists = new Map<string, LibraryEntity>();
+  const retryingPlaylists = new Set<string>();
+
+  const insertPlaylist = (playlist: LibraryEntity): void => {
+    const items = getState().library.collections.playlists.items;
+    setLibraryCollectionState("playlists", {
+      items: [playlist, ...items.filter((item) => item.id !== playlist.id)],
+    });
+  };
+
+  /** Keeps a created playlist on screen while Apple's list lacks it. */
+  const reconcilePendingPlaylists = (): void => {
+    for (const [id, playlist] of pendingPlaylists) {
+      const items = getState().library.collections.playlists.items;
+      if (items.some((item) => item.id === id)) {
+        pendingPlaylists.delete(id);
+        continue;
+      }
+      insertPlaylist(playlist);
+      sections.expire(["playlists"]);
+    }
+  };
+
+  /** Replays a read after Apple's delay while the new item is still missing. */
+  const retryWhileMissing = (
+    generation: number,
+    stillMissing: () => Promise<boolean>,
+    onDone: () => void,
+    step = 0,
+  ): void => {
+    const wait = MISSING_RETRY_WAITS_MS[step];
+    if (wait === undefined) {
+      onDone();
+      return;
+    }
+    setTimeout(() => {
+      if (!isAccountGenerationCurrent(generation)) {
+        onDone();
+        return;
+      }
+      void Promise.resolve()
+        .then(stillMissing)
+        .then((missing) => {
+          if (!isAccountGenerationCurrent(generation)) {
+            onDone();
+          } else if (missing) {
+            retryWhileMissing(generation, stillMissing, onDone, step + 1);
+          } else {
+            onDone();
+          }
+        })
+        .catch((error: unknown) => {
+          log(`Library refresh retry failed: ${safeErrorMessage(error)}`);
+          onDone();
+        });
+    }, wait);
+  };
+
+  const verifyPendingPlaylists = (generation: number): void => {
+    reconcilePendingPlaylists();
+    for (const [id, playlist] of pendingPlaylists) {
+      if (retryingPlaylists.has(id)) continue;
+      retryingPlaylists.add(id);
+      retryWhileMissing(
+        generation,
+        async () => {
+          if (!isAccountGenerationCurrent(generation)) return false;
+          if (!pendingPlaylists.has(id)) return false;
+          const route = getState().navigation;
+          if (route.kind !== "library" || route.section !== "playlists") {
+            return true;
+          }
+          await sections.refreshLibrarySection("playlists");
+          if (!isAccountGenerationCurrent(generation)) return false;
+          const items = getState().library.collections.playlists.items;
+          if (items.some((item) => item.id === id)) {
+            pendingPlaylists.delete(id);
+            return false;
+          }
+          insertPlaylist(playlist);
+          sections.expire(["playlists"]);
+          return true;
+        },
+        () => retryingPlaylists.delete(id),
+      );
+    }
+  };
+
+  const notePlaylistCreated = (playlist: LibraryEntity): void => {
+    pendingPlaylists.set(playlist.id, playlist);
+    insertPlaylist(playlist);
+  };
+
+  const playlistHasTrack = (playlistId: string, trackId: string): boolean => {
+    const entries = getState().library.details.playlist as unknown as Record<
+      string,
+      LibraryDetailState | undefined
+    >;
+    const detail = entries[libraryDetailKey(playlistId)];
+    const tracks = detail?.tracks ?? detail?.items ?? [];
+    return tracks.some(
+      (item) => item.id === trackId || item.catalogId === trackId,
+    );
+  };
+
+  /** Reloads a playlist after adding songs and rechecks while one is missing. */
+  const refreshPlaylistAfterAdd = async (
+    playlistId: string,
+    trackId?: string,
+  ): Promise<void> => {
+    const generation = cache.currentGeneration();
+    try {
+      await details.loadPlaylist(playlistId, "library", { refresh: true });
+    } catch (error) {
+      log(
+        `Playlist refresh failed after adding tracks: ${safeErrorMessage(error)}`,
+      );
+      return;
+    }
+    if (!isAccountGenerationCurrent(generation) || !trackId) return;
+    const requestKey = detailRequestKey("playlist", playlistId, "library");
+    if (playlistHasTrack(playlistId, trackId)) return;
+    detailRequests.forgetComplete(requestKey);
+    retryWhileMissing(
+      generation,
+      async () => {
+        if (!isAccountGenerationCurrent(generation)) return false;
+        if (playlistHasTrack(playlistId, trackId)) return false;
+        const route = getState().navigation;
+        if (
+          route.kind !== "playlist" ||
+          route.id !== playlistId ||
+          (route.source ?? "library") !== "library"
+        ) {
+          return true;
+        }
+        await details.loadPlaylist(playlistId, "library", {});
+        if (!isAccountGenerationCurrent(generation)) return false;
+        if (playlistHasTrack(playlistId, trackId)) return false;
+        detailRequests.forgetComplete(requestKey);
+        return true;
+      },
+      () => undefined,
+    );
+  };
+
+  /** Keeps the saved playlists list showing a created playlist until Apple lists it. */
+  const afterPlaylistsRefresh = (generation: number): void => {
+    if (!isAccountGenerationCurrent(generation)) return;
+    reconcilePendingPlaylists();
+    if (pendingPlaylists.size > 0) verifyPendingPlaylists(generation);
+  };
+
   /** Refresh of the playlists section reloads their folders too. */
   const refreshLibrarySection = async (
     section: LibrarySection,
@@ -125,12 +286,25 @@ export function createLibraryLoader(
     if (section !== "playlists") {
       return sections.refreshLibrarySection(section);
     }
+    const generation = cache.currentGeneration();
     const results = await Promise.allSettled([
       sections.refreshLibrarySection(section),
       folders.loadPlaylistFolder(undefined, { refresh: true }),
     ]);
     for (const result of results) {
       if (result.status === "rejected") throw result.reason;
+    }
+    afterPlaylistsRefresh(generation);
+  };
+
+  const loadLibrarySection = async (
+    section: LibrarySection,
+    options?: Parameters<typeof sections.loadLibrarySection>[1],
+  ): Promise<void> => {
+    const generation = cache.currentGeneration();
+    await sections.loadLibrarySection(section, options);
+    if (section === "playlists" && !options?.cursor) {
+      afterPlaylistsRefresh(generation);
     }
   };
 
@@ -162,6 +336,8 @@ export function createLibraryLoader(
     cache.clearLibraryCache(() => {
       sections.reset();
       detailRequests.clear();
+      pendingPlaylists.clear();
+      retryingPlaylists.clear();
       home.invalidate();
       clearHomeState();
       clearLibraryState();
@@ -177,7 +353,7 @@ export function createLibraryLoader(
     openLibraryCache,
     ensureLibraryCache,
     clearLibraryCache,
-    loadLibrarySection: sections.loadLibrarySection,
+    loadLibrarySection,
     loadMoreLibrarySection: sections.loadMoreLibrarySection,
     loadAllLibrarySection: sections.loadAllLibrarySection,
     refreshLibrarySection,
@@ -187,8 +363,13 @@ export function createLibraryLoader(
     loadPlaylistFolder: folders.loadPlaylistFolder,
     refreshPlaylistsAfterMutation(failureLabel: string): Promise<void> {
       noteLibraryChange(["recent"]);
-      return folders.refreshPlaylistsAfterMutation(failureLabel);
+      const generation = cache.currentGeneration();
+      return folders
+        .refreshPlaylistsAfterMutation(failureLabel)
+        .then(() => afterPlaylistsRefresh(generation));
     },
+    notePlaylistCreated,
+    refreshPlaylistAfterAdd,
     noteLibraryAdd(): void {
       noteLibraryChange(CHANGED_BY_ADD);
     },

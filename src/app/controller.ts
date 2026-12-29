@@ -1,11 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { initializeMusicKit } from "../musickit/bootstrap.ts";
-import {
-  type loadRadioStations,
-  searchMusicResources,
-  searchCatalogSongs,
-} from "../musickit/catalog.ts";
-import type { BrowseShelfKind, loadBrowseCharts } from "../musickit/browse.ts";
+import type { BrowseShelfKind } from "../musickit/browse.ts";
 import { safeNextPath } from "../musickit/response.ts";
 import type { SearchGroupKind } from "../musickit/search.ts";
 import type {
@@ -121,6 +116,7 @@ const SONG_CHOICE_COMMANDS = [
   "next",
   "previous",
   "playCollection",
+  "playLibrarySongs",
   "playPlaylist",
   "playAlbum",
   "playStation",
@@ -133,12 +129,13 @@ const SONG_CHOICE_COMMANDS = [
 ] as const;
 /** Longest wait for the queue save before an update installs (as tray.rs). */
 const QUIT_SAVE_TIMEOUT_MS = 1_500;
+/** Longest wait for a playlist save while quitting or resetting (as tray.rs). */
+const QUIT_PLAYLIST_WAIT_MS = 10_000;
 /** How long an update install waits for a playlist save in progress. */
 const PLAYLIST_SAVE_WAIT_MS = 30_000;
 
 export interface ControllerDependencies {
   initializeMusicKit?: typeof initializeMusicKit;
-  searchCatalogSongs?: typeof searchCatalogSongs;
   invokeFn?: InvokeFunction;
   now?: () => number;
   diagnosticsStore?: DiagnosticsStore;
@@ -147,9 +144,6 @@ export interface ControllerDependencies {
   createLibraryClient?: (
     instance: MusicKit.MusicKitInstance,
   ) => AppleMusicLibraryClient;
-  searchMusicResources?: typeof searchMusicResources;
-  loadBrowseCharts?: typeof loadBrowseCharts;
-  loadRadioStations?: typeof loadRadioStations;
   writeClipboardText?: (text: string) => Promise<void>;
 }
 
@@ -283,6 +277,11 @@ export interface AppController {
     startIndex?: number,
     options?: CollectionPlayOptions,
   ): Promise<void>;
+  /** Plays all of Library > Songs from `trackId`, or from the start. */
+  playLibrarySongs(options: {
+    trackId?: string;
+    shuffle?: boolean;
+  }): Promise<void>;
   /** `trackId` is the song at `startIndex` when the user picked it. */
   playPlaylist(
     id: string,
@@ -346,6 +345,7 @@ export interface AppController {
   setUpdateChannel(channel: UpdateChannel): Promise<void>;
   startupUpdateCheck(): Promise<void>;
   checkForUpdates(): Promise<void>;
+  showPendingUpdate(): void;
   dismissUpdate(): void;
   installUpdate(): Promise<void>;
   toggleQueue(): void;
@@ -459,6 +459,35 @@ export function createAppController(
   const playlists = createPlaylistEditing(context, library, {
     accountGeneration: () => accounts.generation(),
   });
+  /** Playlist writes in flight; the native quit limit grows only while one runs. */
+  let playlistWrites = 0;
+  const reportPlaylistSave = (active: boolean): void => {
+    void invokeFn("set_playlist_save_active", { active }).catch(
+      (error: unknown) => {
+        log(`Playlist save state report failed: ${safeErrorMessage(error)}`);
+      },
+    );
+  };
+  const trackPlaylistWrite = async <T>(write: Promise<T>): Promise<T> => {
+    playlistWrites += 1;
+    if (playlistWrites === 1) reportPlaylistSave(true);
+    try {
+      return await write;
+    } finally {
+      playlistWrites -= 1;
+      if (playlistWrites === 0) reportPlaylistSave(false);
+    }
+  };
+  const waitForPlaylistWrites = async (
+    reportCutoff: boolean,
+  ): Promise<void> => {
+    const done = await playlists.waitForWrites(QUIT_PLAYLIST_WAIT_MS);
+    if (!done && reportCutoff) {
+      await invokeFn("note_playlist_save_cutoff").catch((error: unknown) => {
+        log(`Playlist save cutoff report failed: ${safeErrorMessage(error)}`);
+      });
+    }
+  };
   const pinning = createControllerPins(context, {
     invokeFn,
     libraryClient: () => library.client(),
@@ -511,6 +540,10 @@ export function createAppController(
   // The public commands that replace the queue ask about added songs first.
   const playCollection: typeof collections.play = (...args) =>
     queueGate.start("play", mayPlay(), () => collections.play(...args));
+  const playLibrarySongs: typeof collections.playLibrarySongs = (options) =>
+    queueGate.start("play", mayPlay(), () =>
+      collections.playLibrarySongs(options),
+    );
   const playTracksAsked = (
     tracks: readonly Track[],
     startIndex = 0,
@@ -580,6 +613,7 @@ export function createAppController(
       updater.configure(settings);
     },
     loadPins: () => pinning.reload(),
+    waitForPlaylistWrites: () => waitForPlaylistWrites(true),
   });
 
   const autoSkip = createAutoSkip({
@@ -672,6 +706,7 @@ export function createAppController(
 
   /** Reloads the page on screen. False when it has nothing to reload. */
   const refreshView = async (): Promise<boolean> => {
+    ratings.markStale();
     const route = getState().navigation;
     switch (route.kind) {
       case "home":
@@ -738,7 +773,18 @@ export function createAppController(
       await musicKit.initialize();
     },
 
-    loadSettings: preferences.loadSettings,
+    async loadSettings(): Promise<void> {
+      await preferences.loadSettings();
+      try {
+        if (await invokeFn<boolean>("take_playlist_save_notice")) {
+          reportNotice(
+            "Arlet closed before a playlist save finished. Some songs may be missing.",
+          );
+        }
+      } catch (error: unknown) {
+        log(`Playlist save notice check failed: ${safeErrorMessage(error)}`);
+      }
+    },
 
     async loadPins(): Promise<void> {
       await pinning.reload();
@@ -780,7 +826,10 @@ export function createAppController(
 
     loadAllLibrarySection: library.loadAllLibrarySection,
 
-    refreshLibrarySection: library.refreshLibrarySection,
+    refreshLibrarySection(section: LibrarySection): Promise<void> {
+      ratings.markStale();
+      return library.refreshLibrarySection(section);
+    },
 
     loadHome: library.loadHome,
 
@@ -836,11 +885,24 @@ export function createAppController(
 
     searchPlaylists: playlists.searchPlaylists,
 
-    createPlaylist: playlists.createPlaylist,
+    createPlaylist: ((
+      requestOrName: CreatePlaylistRequest | string,
+      legacyDescription?: string,
+      legacyTracks?: readonly Track[] | readonly string[],
+    ) =>
+      trackPlaylistWrite(
+        playlists.createPlaylist(
+          requestOrName,
+          legacyDescription,
+          legacyTracks,
+        ),
+      )) as AppController["createPlaylist"],
 
-    createPlaylistFolder: playlists.createPlaylistFolder,
+    createPlaylistFolder: (name, parentFolderId) =>
+      trackPlaylistWrite(playlists.createPlaylistFolder(name, parentFolderId)),
 
-    addTracksToPlaylist: playlists.addTracksToPlaylist,
+    addTracksToPlaylist: (playlistId, tracks) =>
+      trackPlaylistWrite(playlists.addTracksToPlaylist(playlistId, tracks)),
 
     rate(target: RatingTarget, value: RatingValue): Promise<void> {
       return counted(ratings.rate(target, value));
@@ -987,6 +1049,7 @@ export function createAppController(
       stations().topSongs(id, catalogId, source),
     playCollection: (kind, id, source = "library", startIndex = 0, options) =>
       playCollection(kind, id, source, startIndex, options),
+    playLibrarySongs: (options) => playLibrarySongs(options),
     playPlaylist: (id, source = "library", startIndex = 0, trackId) =>
       playCollection("playlist", id, source, startIndex, { trackId }),
     playAlbum: (id, source = "library", startIndex = 0, trackId) =>
@@ -998,10 +1061,16 @@ export function createAppController(
     async prepareToQuit(): Promise<void> {
       // A volume change still waiting on its debounce is saved too.
       preferences.flushPendingVolume();
-      await Promise.allSettled([
+      const saves = Promise.allSettled([
         playbackSession.saveNow(),
         preferences.saveQueue(),
+        waitForPlaylistWrites(false),
       ]);
+      // A slow pause must never delay the saves or the native quit limit.
+      void playback.pause().catch((error: unknown) => {
+        log(`Pause while quitting failed: ${safeErrorMessage(error)}`);
+      });
+      await saves;
     },
 
     async togglePlayback(): Promise<void> {
@@ -1122,6 +1191,10 @@ export function createAppController(
 
     checkForUpdates(): Promise<void> {
       return checkMinimumVersion(invokeFn).then(() => updater.checkNow());
+    },
+
+    showPendingUpdate(): void {
+      updater.showPending();
     },
 
     dismissUpdate(): void {

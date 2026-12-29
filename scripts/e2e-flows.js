@@ -12,6 +12,7 @@ import { borrowClipboard, restoreClipboard } from "./e2e-clipboard.js";
 import {
   fixtureCall,
   leaveNoParkedQueue,
+  openQueueDrawer,
   sleep,
   waitFor,
 } from "./e2e-helpers.js";
@@ -69,7 +70,7 @@ async function searchAndPlay({ page, check }) {
   );
   const listed = await waitFor(
     page,
-    `document.querySelectorAll(".search-results-list .search-row").length >= 3`,
+    `document.querySelector('#search-source-panel')?.getAttribute("aria-busy") !== "true" && document.querySelectorAll(".search-results-list .search-row").length >= 3`,
   );
   const titles = await page.evaluate(
     `return [...document.querySelectorAll(".search-results-list .search-row")].map((row) => row.textContent);`,
@@ -153,18 +154,23 @@ async function addToPlaylist({ page, check }) {
     page,
     `!document.querySelector(".playlist-dialog-backdrop")`,
   );
+  const notice = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Added 1 song to") && node.textContent.includes("Fixture Playlist"))`,
+  );
   const added = (await requestsSince(page, since)).find(
     (request) =>
       request.method === "POST" &&
       request.path.includes("/v1/me/library/playlists/playlist-1/tracks"),
   );
   check(
-    "Add to playlist posts the song to the chosen playlist and closes",
+    "Add to playlist posts the song to the chosen playlist, closes and confirms",
     opened &&
       listed &&
       closed &&
+      notice &&
       JSON.stringify(added?.body ?? "").includes("song-a"),
-    { opened, dialogShown, listed, closed, added, picker },
+    { opened, dialogShown, listed, closed, notice, added, picker },
   );
 }
 
@@ -181,6 +187,24 @@ async function createPlaylist({ page, check }) {
     page,
     `document.querySelector(".playlist-dialog-form input[type='text']")`,
   );
+  await page.evaluate(`
+    [...document.querySelectorAll(".playlist-dialog-footer button")]
+      .find((node) => node.textContent.includes("Back to playlists"))
+      ?.click();
+    return true;`);
+  const backFocused = await waitFor(
+    page,
+    `document.activeElement === document.querySelector(".playlist-dialog-search input")`,
+  );
+  await page.evaluate(`
+    [...document.querySelectorAll(".playlist-dialog-footer button")]
+      .find((node) => node.textContent.includes("New playlist"))
+      ?.click();
+    return true;`);
+  const formShownAgain = await waitFor(
+    page,
+    `document.querySelector(".playlist-dialog-form input[type='text']")`,
+  );
   const typed = await typeInto(
     page,
     ".playlist-dialog-form input[type='text']",
@@ -194,6 +218,10 @@ async function createPlaylist({ page, check }) {
     page,
     `!document.querySelector(".playlist-dialog-backdrop")`,
   );
+  const notice = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Created") && node.textContent.includes("E2E Mix"))`,
+  );
   const created = (await requestsSince(page, since)).find(
     (request) =>
       request.method === "POST" &&
@@ -201,14 +229,26 @@ async function createPlaylist({ page, check }) {
   );
   const body = JSON.stringify(created?.body ?? "");
   check(
-    "New playlist sends the typed name with the selected song",
+    "New playlist sends the typed name with the selected song and confirms",
     opened &&
       formShown &&
+      backFocused &&
+      formShownAgain &&
       typed &&
       closed &&
+      notice &&
       body.includes("E2E Mix") &&
       body.includes("song-b"),
-    { opened, formShown, typed, closed, created },
+    {
+      opened,
+      formShown,
+      backFocused,
+      formShownAgain,
+      typed,
+      closed,
+      notice,
+      created,
+    },
   );
 }
 
@@ -890,6 +930,321 @@ async function failedRefresh({ page, check }) {
   await fixtureCall(page, "reset");
 }
 
+/** Every library playlist page, dialog focus, error text, and fast closing. */
+async function playlistDialogChecks({ page, check }) {
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    { manyPlaylists: true, delayPaths: ["offset=100"], delayMs: 800 },
+  ]);
+  const opened = await clickMenuItem(page, "song-a", "add-to-playlist");
+  const dialog = await waitFor(
+    page,
+    `document.querySelector(".playlist-dialog-backdrop")`,
+    20_000,
+  );
+  const first = await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-option")].some((node) => node.textContent.includes("Many Playlist 001"))`,
+    20_000,
+  );
+  const loadingLine = await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-feedback[role='status']")].some((node) => node.textContent.includes("Loading playlists"))`,
+    5_000,
+  );
+  const last = await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-option")].some((node) => node.textContent.includes("Many Playlist 120"))`,
+    20_000,
+  );
+  const optionCount = await page.evaluate(
+    `return document.querySelectorAll(".playlist-dialog-option").length;`,
+  );
+  check(
+    "Add to playlist lists every library playlist page, with a loading line while more arrive",
+    opened && dialog && first && loadingLine && last && optionCount === 120,
+    { opened, dialog, first, loadingLine, last, optionCount },
+  );
+  await page.evaluate(`
+    document.querySelector('[aria-label="Close playlist dialog"]')?.click();
+    return true;`);
+  await waitFor(page, `!document.querySelector(".playlist-dialog-backdrop")`);
+
+  await fixtureCall(page, "configure", [
+    { manyPlaylists: false, delayPaths: [], delayMs: 800 },
+  ]);
+  await fixtureCall(page, "reset");
+  const failedOpened = await clickMenuItem(page, "song-a", "add-to-playlist");
+  const failedDialog = await waitFor(
+    page,
+    `document.querySelector(".playlist-dialog-backdrop")`,
+    20_000,
+  );
+  const optionShown = await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-option")].some((node) => node.textContent.includes("Fixture Playlist"))`,
+    20_000,
+  );
+  await page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const native = api.music;
+    window.__ARLET_E2E_DIALOG__ = { api, native };
+    api.music = async (path, query, options) => {
+      if (String(path).includes("/playlists/") && String(path).includes("/tracks")) {
+        throw new Error(
+          "music-user-token=supersecretvalue123456 " + "eyJ" + "a".repeat(450),
+        );
+      }
+      return native(path, query, options);
+    };
+    return true;`);
+  let failedFocus = false;
+  let failedState = null;
+  try {
+    const focused = await page.evaluate(`
+      const option = [...document.querySelectorAll(".playlist-dialog-option")]
+        .find((node) => node.textContent.includes("Fixture Playlist"));
+      option?.focus();
+      return document.activeElement === option;`);
+    await page.evaluate(`
+      [...document.querySelectorAll(".playlist-dialog-option")]
+        .find((node) => node.textContent.includes("Fixture Playlist"))
+        ?.click();
+      return true;`);
+    const errorShown = await waitFor(
+      page,
+      `document.querySelector(".playlist-dialog-error")?.textContent.length > 0`,
+      5_000,
+    );
+    await sleep(200);
+    failedState = await page.evaluate(`
+      const option = [...document.querySelectorAll(".playlist-dialog-option")]
+        .find((node) => node.textContent.includes("Fixture Playlist"));
+      const error = document.querySelector(".playlist-dialog-error");
+      const text = error?.textContent ?? "";
+      return {
+        focused: document.activeElement === option,
+        disabled: option?.disabled ?? null,
+        ariaDisabled: option?.getAttribute("aria-disabled") ?? null,
+        text,
+        hasSecret: text.includes("supersecret") || text.includes("eyJ"),
+        hasRedacted: text.includes("[REDACTED]"),
+        length: text.length,
+      };`);
+    failedFocus = focused && errorShown;
+  } finally {
+    await page.evaluate(`
+      const patch = window.__ARLET_E2E_DIALOG__;
+      if (patch) patch.api.music = patch.native;
+      delete window.__ARLET_E2E_DIALOG__;
+      document.querySelector('[aria-label="Close playlist dialog"]')?.click();
+      return true;`);
+    await waitFor(page, `!document.querySelector(".playlist-dialog-backdrop")`);
+  }
+  check(
+    "a failed playlist add keeps focus, stays operable, and shows short redacted text",
+    failedOpened &&
+      failedDialog &&
+      optionShown &&
+      failedFocus &&
+      failedState?.focused === true &&
+      failedState.disabled === false &&
+      failedState.ariaDisabled === null &&
+      failedState.hasSecret === false &&
+      failedState.hasRedacted === true &&
+      failedState.length <= 500,
+    { failedOpened, failedDialog, optionShown, failedFocus, failedState },
+  );
+
+  await fixtureCall(page, "reset");
+  await clickMenuItem(page, "song-a", "add-to-playlist");
+  await waitFor(
+    page,
+    `document.querySelector(".playlist-dialog-backdrop")`,
+    20_000,
+  );
+  await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-option")].some((node) => node.textContent.includes("Fixture Playlist"))`,
+    20_000,
+  );
+  await fixtureCall(page, "configure", [{ holdPlaylistAdd: true }]);
+  await page.evaluate(`
+    [...document.querySelectorAll(".playlist-dialog-option")]
+      .find((node) => node.textContent.includes("Fixture Playlist"))
+      ?.click();
+    return true;`);
+  const adding = await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-feedback[role='status']")].some((node) => node.textContent.includes("Adding…"))`,
+    5_000,
+  );
+  const stillOpen = await page.evaluate(
+    `return Boolean(document.querySelector(".playlist-dialog-backdrop"));`,
+  );
+  await fixtureCall(page, "configure", [{ holdPlaylistAdd: false }]);
+  const released = await fixtureCall(page, "releasePlaylistAdd");
+  const closedDuring = await waitFor(
+    page,
+    `!document.querySelector(".playlist-dialog-backdrop")`,
+    10_000,
+  );
+  const addedNotice = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Added 1 song to") && node.textContent.includes("Fixture Playlist"))`,
+    5_000,
+  );
+  check(
+    "Add to playlist shows Adding… while busy, then closes with a notice",
+    adding && stillOpen && released === 1 && closedDuring && addedNotice,
+    { adding, stillOpen, released, closedDuring, addedNotice },
+  );
+
+  await fixtureCall(page, "reset");
+  await clickMenuItem(page, "song-b", "add-to-playlist");
+  await waitFor(
+    page,
+    `document.querySelector(".playlist-dialog-backdrop")`,
+    20_000,
+  );
+  await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-option")].some((node) => node.textContent.includes("Fixture Playlist"))`,
+    20_000,
+  );
+  await page.evaluate(`
+    [...document.querySelectorAll(".playlist-dialog-footer button")]
+      .find((node) => node.textContent.includes("New playlist"))
+      ?.click();
+    return true;`);
+  await waitFor(
+    page,
+    `document.querySelector(".playlist-dialog-form input[type='text']")`,
+  );
+  await typeInto(
+    page,
+    ".playlist-dialog-form input[type='text']",
+    "Fast Create",
+  );
+  await page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const native = api.music;
+    window.__ARLET_E2E_DIALOG__ = { api, native };
+    api.music = async (path, query, options) => {
+      const method = String(
+        options?.method ?? options?.fetchOptions?.method ?? "GET",
+      ).toUpperCase();
+      if (method === "GET" && String(path).split("?")[0] === "/v1/me/library/playlists") {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+      return native(path, query, options);
+    };
+    return true;`);
+  const mark = (await fixtureCall(page, "snapshot")).requests.length;
+  const submittedAt = Date.now();
+  await page.evaluate(
+    `document.querySelector(".playlist-dialog-form").requestSubmit(); return true;`,
+  );
+  const fastClosed = await waitFor(
+    page,
+    `!document.querySelector(".playlist-dialog-backdrop")`,
+    5_000,
+  );
+  const closedAt = Date.now();
+  const createdNotice = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Created") && node.textContent.includes("Fast Create"))`,
+    3_000,
+  );
+  const listDone = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${mark}).some((request) => request.method === "GET" && request.path.split("?")[0] === "/v1/me/library/playlists" && request.completedAt)`,
+    6_000,
+  );
+  const listRequest = (await requestsSince(page, mark)).find(
+    (request) =>
+      request.method === "GET" &&
+      request.path.split("?")[0] === "/v1/me/library/playlists",
+  );
+  await page.evaluate(`
+    const patch = window.__ARLET_E2E_DIALOG__;
+    if (patch) patch.api.music = patch.native;
+    delete window.__ARLET_E2E_DIALOG__;
+    return true;`);
+  check(
+    "creating a playlist closes and confirms before its list reload finishes",
+    fastClosed &&
+      createdNotice &&
+      closedAt - submittedAt < 900 &&
+      listDone &&
+      listRequest?.completedAt > closedAt,
+    {
+      fastClosed,
+      createdNotice,
+      closeMs: closedAt - submittedAt,
+      listDone,
+      listCompletedAt: listRequest?.completedAt ?? null,
+      closedAt,
+    },
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** A user's Play next and Play later say so unless Playing Next is open. */
+async function queueInsertNotices({ page, check }) {
+  await fixtureCall(page, "reset");
+  const played = await clickMenuItem(page, "song-a", "play-now");
+  const playing = await waitFor(
+    page,
+    `document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Track A"`,
+    10_000,
+  );
+  const playNext = await clickMenuItem(page, "song-b", "play-next");
+  const nextNotice = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Added 1 song to Playing Next."))`,
+    8_000,
+  );
+  await page.evaluate(`
+    for (const button of document.querySelectorAll(".action-toast button")) button.click();
+    return true;`);
+  const playLater = await clickMenuItem(page, "song-c", "play-later");
+  const laterNotice = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Added 1 song to Playing Next."))`,
+    8_000,
+  );
+  check(
+    "a user's Play next and Play later say they were added to Playing Next",
+    played && playing && playNext && nextNotice && playLater && laterNotice,
+    { played, playing, playNext, nextNotice, playLater, laterNotice },
+  );
+  await page.evaluate(`
+    for (const button of document.querySelectorAll(".action-toast button")) button.click();
+    return true;`);
+  const drawer = await openQueueDrawer(page);
+  const before = (await fixtureCall(page, "snapshot")).queue.items.length;
+  const quietAdd = await clickMenuItem(page, "song-d", "play-later");
+  const queued = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length === ${before + 1}`,
+    8_000,
+  );
+  await sleep(300);
+  const named = await page.evaluate(
+    `return [...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Playing Next"));`,
+  );
+  check(
+    "no Playing Next notice appears while its panel is open",
+    drawer && quietAdd && queued && !named,
+    { drawer, quietAdd, queued, named },
+  );
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    return true;`);
+  await fixtureCall(page, "reset");
+}
+
 export async function runFlows({ page, check }) {
   for (const scenario of [
     searchAndPlay,
@@ -897,6 +1252,8 @@ export async function runFlows({ page, check }) {
     failedRefresh,
     addToPlaylist,
     createPlaylist,
+    playlistDialogChecks,
+    queueInsertNotices,
     supportReport,
     errorRecovery,
     connectionMenu,

@@ -1,5 +1,6 @@
 import { X } from "lucide-preact";
 import { Fragment, type JSX } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { Artwork as ArtworkData } from "../domain/music.ts";
 import type { SearchGroupKind } from "../musickit/search.ts";
 import { Artwork } from "./Artwork.tsx";
@@ -12,7 +13,7 @@ export interface SearchSuggestionOption {
   /** Media rows show a thumbnail; text completions and recents do not. */
   artwork?: ArtworkData;
   mediaKind?: SearchGroupKind;
-  /** Curator rows are shown but cannot be opened yet. */
+  /** True when the row has no action; clicking it does nothing. */
   disabled?: boolean;
   /** Set on recent-search rows, which Delete and the x button remove. */
   recentTerm?: string;
@@ -27,6 +28,8 @@ export interface SearchSuggestionsProps {
   activeIndex: number;
   /** Rows are from an earlier term while a newer request is in flight. */
   stale?: boolean;
+  /** Announce the settled count for suggestions of a typed term. */
+  announceCount?: boolean;
   onSelect(index: number): void;
   onRemoveRecent(term: string): void;
   /** Adds the "Clear recent searches" footer; only recent rows pass it. */
@@ -37,7 +40,8 @@ export interface SearchSuggestionsProps {
  * Listbox under the Search field. The input owns the keys for its rows; Tab
  * reaches "Clear recent searches". Mousedown is cancelled so a click leaves
  * focus in the field.
- * A polite live region announces the refresh without moving focus.
+ * A polite live region announces the settled suggestion count without
+ * moving focus.
  */
 export function SearchSuggestions({
   listId,
@@ -46,10 +50,33 @@ export function SearchSuggestions({
   options,
   activeIndex,
   stale = false,
+  announceCount = false,
   onSelect,
   onRemoveRecent,
   onClearRecent,
 }: SearchSuggestionsProps): JSX.Element {
+  const listRef = useRef<HTMLUListElement>(null);
+  const [statusText, setStatusText] = useState("");
+  useEffect(() => {
+    if (!open || activeIndex < 0) return;
+    const option = listRef.current?.children[activeIndex];
+    if (option instanceof HTMLElement)
+      option.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, open]);
+  useEffect(() => {
+    if (!announceCount) {
+      setStatusText("");
+      return;
+    }
+    // Keep the last count while typing so it speaks once per reply.
+    if (stale) return;
+    const count = options.length;
+    setStatusText(
+      count === 0
+        ? "No suggestions"
+        : `${count} suggestion${count === 1 ? "" : "s"}`,
+    );
+  }, [announceCount, stale, options.length]);
   return (
     <Fragment>
       <div
@@ -61,6 +88,7 @@ export function SearchSuggestions({
           {heading}
         </p>
         <ul
+          ref={listRef}
           id={listId}
           className="search-suggestions-list"
           role="listbox"
@@ -75,7 +103,9 @@ export function SearchSuggestions({
               role="option"
               aria-selected={index === activeIndex}
               aria-disabled={option.disabled ? "true" : undefined}
-              onClick={() => onSelect(index)}
+              onClick={() => {
+                if (!option.disabled) onSelect(index);
+              }}
             >
               {option.mediaKind ? (
                 // Decorative: the option's text already names the item.
@@ -133,8 +163,13 @@ export function SearchSuggestions({
         ) : null}
       </div>
       {/* Kept outside the hidden popup so the region exists before it changes. */}
-      <p className="sr-only" role="status" aria-live="polite">
-        {stale ? "Updating suggestions" : ""}
+      <p
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        data-search-suggestion-status
+      >
+        {statusText}
       </p>
     </Fragment>
   );

@@ -183,6 +183,12 @@
           "markdownDescription": "Enables the append_local_log command without any pre-configured scope."
         },
         {
+          "description": "Enables the check_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-check-update",
+          "markdownDescription": "Enables the check_update command without any pre-configured scope."
+        },
+        {
           "description": "Enables the clear_logs command without any pre-configured scope.",
           "type": "string",
           "const": "allow-clear-logs",
@@ -207,6 +213,12 @@
           "markdownDescription": "Enables the delete_playback_session command without any pre-configured scope."
         },
         {
+          "description": "Enables the download_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-update",
+          "markdownDescription": "Enables the download_update command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_app_info command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-app-info",
@@ -229,6 +241,12 @@
           "type": "string",
           "const": "allow-get-log-dir",
           "markdownDescription": "Enables the get_log_dir command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the install_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-install-update",
+          "markdownDescription": "Enables the install_update command without any pre-configured scope."
         },
         {
           "description": "Enables the is_window_shown command without any pre-configured scope.",
@@ -309,6 +327,12 @@
           "markdownDescription": "Enables the min_version_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the note_playlist_save_cutoff command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-note-playlist-save-cutoff",
+          "markdownDescription": "Enables the note_playlist_save_cutoff command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_about_link command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-about-link",
@@ -357,6 +381,12 @@
           "markdownDescription": "Enables the reset_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the restore_after_failed_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-restore-after-failed-update",
+          "markdownDescription": "Enables the restore_after_failed_update command without any pre-configured scope."
+        },
+        {
           "description": "Enables the save_pins command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-pins",
@@ -393,6 +423,12 @@
           "markdownDescription": "Enables the set_mini_player_on_top command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_playlist_save_active command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-playlist-save-active",
+          "markdownDescription": "Enables the set_playlist_save_active command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_snap_overlay_bounds command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-snap-overlay-bounds",
@@ -411,10 +447,10 @@
           "markdownDescription": "Enables the start_window_drag command without any pre-configured scope."
         },
         {
-          "description": "Enables the supports_window_fx command without any pre-configured scope.",
+          "description": "Enables the take_playlist_save_notice command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-supports-window-fx",
-          "markdownDescription": "Enables the supports_window_fx command without any pre-configured scope."
+          "const": "allow-take-playlist-save-notice",
+          "markdownDescription": "Enables the take_playlist_save_notice command without any pre-configured scope."
         },
         {
           "description": "Enables the update_windows_media_session command without any pre-configured scope.",
@@ -433,6 +469,12 @@
           "type": "string",
           "const": "deny-append-local-log",
           "markdownDescription": "Denies the append_local_log command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the check_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-check-update",
+          "markdownDescription": "Denies the check_update command without any pre-configured scope."
         },
         {
           "description": "Denies the clear_logs command without any pre-configured scope.",
@@ -459,6 +501,12 @@
           "markdownDescription": "Denies the delete_playback_session command without any pre-configured scope."
         },
         {
+          "description": "Denies the download_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-update",
+          "markdownDescription": "Denies the download_update command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_app_info command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-app-info",
@@ -481,6 +529,12 @@
           "type": "string",
           "const": "deny-get-log-dir",
           "markdownDescription": "Denies the get_log_dir command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the install_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-install-update",
+          "markdownDescription": "Denies the install_update command without any pre-configured scope."
         },
         {
           "description": "Denies the is_window_shown command without any pre-configured scope.",
@@ -561,6 +615,12 @@
           "markdownDescription": "Denies the min_version_status command without any pre-configured scope."
         },
         {
+          "description": "Denies the note_playlist_save_cutoff command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-note-playlist-save-cutoff",
+          "markdownDescription": "Denies the note_playlist_save_cutoff command without any pre-configured scope."
+        },
+        {
           "description": "Denies the open_about_link command without any pre-configured scope.",
           "type": "string",
           "const": "deny-open-about-link",
@@ -609,6 +669,12 @@
           "markdownDescription": "Denies the reset_settings command without any pre-configured scope."
         },
         {
+          "description": "Denies the restore_after_failed_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-restore-after-failed-update",
+          "markdownDescription": "Denies the restore_after_failed_update command without any pre-configured scope."
+        },
+        {
           "description": "Denies the save_pins command without any pre-configured scope.",
           "type": "string",
           "const": "deny-save-pins",
@@ -645,6 +711,12 @@
           "markdownDescription": "Denies the set_mini_player_on_top command without any pre-configured scope."
         },
         {
+          "description": "Denies the set_playlist_save_active command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-playlist-save-active",
+          "markdownDescription": "Denies the set_playlist_save_active command without any pre-configured scope."
+        },
+        {
           "description": "Denies the set_snap_overlay_bounds command without any pre-configured scope.",
           "type": "string",
           "const": "deny-set-snap-overlay-bounds",
@@ -663,10 +735,10 @@
           "markdownDescription": "Denies the start_window_drag command without any pre-configured scope."
         },
         {
-          "description": "Denies the supports_window_fx command without any pre-configured scope.",
+          "description": "Denies the take_playlist_save_notice command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-supports-window-fx",
-          "markdownDescription": "Denies the supports_window_fx command without any pre-configured scope."
+          "const": "deny-take-playlist-save-notice",
+          "markdownDescription": "Denies the take_playlist_save_notice command without any pre-configured scope."
         },
         {
           "description": "Denies the update_windows_media_session command without any pre-configured scope.",

@@ -11,6 +11,7 @@ import {
   sleep,
   waitFor as pollFor,
 } from "./e2e-helpers.js";
+import { confirmSignOut } from "./e2e-account-session.js";
 
 const PLAYLIST_ID = "playlist-1";
 const PLAYER_TITLE = `document.querySelector(".player-bar .player-track-copy strong")?.textContent`;
@@ -92,18 +93,6 @@ function moveUp(list, id) {
   return next;
 }
 
-/** Describes a DOM node for diagnostics: its nearest button or labelled element. */
-const DESCRIBE_NODE = `(node) => {
-  const el = node?.closest?.("button,[aria-label],[class]") ?? node;
-  return el
-    ? {
-        tag: el.tagName ?? null,
-        label: el.getAttribute?.("aria-label") ?? null,
-        cls: String(el.className?.baseVal ?? el.className ?? "").slice(0, 80),
-      }
-    : null;
-}`;
-
 /** Exercises queue edits through the real drawer against the MusicKit fixture. */
 export async function runQueueEdit({ page, check, dataDir }) {
   await page.evaluate(`
@@ -111,6 +100,8 @@ export async function runQueueEdit({ page, check, dataDir }) {
     location.hash = "#/playlist/${PLAYLIST_ID}";
     return true;
   `);
+  // Phases 1 and 2 exercise the rebuild tier; phase 3 turns native back on.
+  await fixtureCall(page, "configure", [{ nativeQueueEdit: false }]);
   // The hero confirms these rows are the playlist's, not the previous page's.
   const rowsReady = await waitFor(
     page,
@@ -119,15 +110,15 @@ export async function runQueueEdit({ page, check, dataDir }) {
   check("queue-edit playlist renders its first page", rowsReady);
   if (!rowsReady) return;
 
-  // Starting at the first song leaves the rest upcoming. MusicKit keeps one
-  // copy of a repeated song, at its last place, so the six rows queue as five.
+  // Starting at the first song leaves the rest upcoming. The repeated song is
+  // split into its own batch, so all six rows queue.
   await page.evaluate(`
     document.querySelectorAll(".library-track-row")[0]?.click();
     return true;
   `);
   const started = await waitFor(page, `${PLAYER_TITLE} === "Track A"`);
   await openQueueDrawer(page);
-  const drawerReady = await waitFor(page, `${DRAWER_ROWS}.length === 5`);
+  const drawerReady = await waitFor(page, `${DRAWER_ROWS}.length === 6`);
   check(
     "queue-edit drawer shows the full playlist queue",
     started && drawerReady,
@@ -135,12 +126,13 @@ export async function runQueueEdit({ page, check, dataDir }) {
   if (!started || !drawerReady) return;
 
   // Phase 1, rebuild tier: removing the second duplicate must not remove the first.
-  // Play later adds that second copy at the end.
+  // Play later adds another copy at the end.
   const addedCopy =
     (await addByMenu(page, "song-duplicate", "play-later")) &&
-    (await showDrawerRows(page, 6));
+    (await showDrawerRows(page, 7));
   const twoCopies = sameIds(ids(await snapshotOf(page)), [
     "song-a",
+    "song-duplicate",
     "song-c",
     "song-duplicate",
     "song-e",
@@ -152,7 +144,7 @@ export async function runQueueEdit({ page, check, dataDir }) {
   );
   const mark1 = (await snapshotOf(page)).transitions.length;
   const removed1 = await page.evaluate(
-    `return ${clickRowControl(5, '[data-queue-action="remove"]')};`,
+    `return ${clickRowControl(6, '[data-queue-action="remove"]')};`,
   );
   const settled1 = await waitFor(page, rebuildSettled(mark1));
   const afterRemove = await snapshotOf(page);
@@ -191,15 +183,15 @@ export async function runQueueEdit({ page, check, dataDir }) {
     { rebuild },
   );
 
-  // Phase 2, shuffle on: a rebuild writes the order the drawer shows (MusicKit's
-  // shuffled order) with MusicKit's shuffle held off. The UI still reports
-  // Shuffle on, so the keep-order lease holds the order without reshuffling.
+  // Phase 2, shuffle on: the missing duplicate joins the shuffled queue, then a
+  // rebuild writes the order the drawer shows with MusicKit's shuffle held off.
+  // The UI still reports Shuffle on, so the keep-order lease holds the order.
   await page.evaluate(`${SHUFFLE_BUTTON}?.click(); return true;`);
   const shuffleOn = await waitFor(
     page,
     `${SHUFFLE_BUTTON}?.getAttribute("aria-pressed") === "true"`,
   );
-  await showDrawerRows(page, 5);
+  await showDrawerRows(page, 6);
   const beforeShuffleRemove = await snapshotOf(page);
   const shuffledDrawer = await drawerIds(page);
   const mark2 = beforeShuffleRemove.transitions.length;
@@ -215,7 +207,11 @@ export async function runQueueEdit({ page, check, dataDir }) {
   const shuffleUiPressed = await page.evaluate(
     `return ${SHUFFLE_BUTTON}?.getAttribute("aria-pressed") ?? null;`,
   );
-  const keptOrder = ids(beforeShuffleRemove).filter((id) => id !== "song-e");
+  const removedOrder = ids(beforeShuffleRemove).filter((id) => id !== "song-e");
+  // A rebuild sends each repeated ID to MusicKit once, keeping the last copy.
+  const keptOrder = removedOrder.filter(
+    (id, index) => removedOrder.lastIndexOf(id) === index,
+  );
   check(
     "editing with shuffle on keeps the explicit order and restores shuffle",
     shuffleOn &&
@@ -286,35 +282,12 @@ export async function runQueueEdit({ page, check, dataDir }) {
   `);
   await showDrawerRows(page, 4);
   const beforeAbort = await snapshotOf(page);
-  const drawerBeforeAbort = await page.evaluate(
-    `return Boolean(document.querySelector(".queue-drawer"));`,
-  );
   const mark4 = beforeAbort.transitions.length;
   const abortedIndex = Math.floor(ids(beforeAbort).length / 2);
   const abortedId = ids(beforeAbort)[abortedIndex];
   const abortedMiddle =
     abortedIndex > 0 && abortedIndex < ids(beforeAbort).length - 1;
   const expectedAfterAbort = ids(beforeAbort).filter((id) => id !== abortedId);
-  // Diagnostic listeners, removed after the check: which element had focus,
-  // every click and key with its target, and when the drawer left the DOM.
-  const focusBefore = await page.evaluate(`
-    const describe = ${DESCRIBE_NODE};
-    const events = [];
-    const diag = { events, drawerGone: null, onClick: null, onKey: null, observer: null };
-    const wasOpen = Boolean(document.querySelector(".queue-drawer"));
-    diag.onClick = (e) => events.push({ t: Math.round(performance.now()), type: "click", target: describe(e.target) });
-    diag.onKey = (e) => events.push({ t: Math.round(performance.now()), type: "keydown", key: e.key, target: describe(e.target) });
-    window.addEventListener("click", diag.onClick, true);
-    window.addEventListener("keydown", diag.onKey, true);
-    diag.observer = new MutationObserver(() => {
-      if (wasOpen && !diag.drawerGone && !document.querySelector(".queue-drawer")) {
-        diag.drawerGone = { t: Math.round(performance.now()), lastEvent: events.at(-1) ?? null, activeElement: describe(document.activeElement) };
-      }
-    });
-    diag.observer.observe(document.body, { childList: true, subtree: true });
-    window.__ABORT_DIAG__ = diag;
-    return describe(document.activeElement);
-  `);
   const abortStarted = await page.evaluate(`
     const started = ${clickRowControlById(abortedId, '[data-queue-action="remove"]')};
     window.__ARLET_E2E_MUSIC__.finishCurrentTrack();
@@ -325,21 +298,9 @@ export async function runQueueEdit({ page, check, dataDir }) {
     `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent?.includes("changed"))`,
   );
   const afterAbort = await snapshotOf(page);
-  const drawerAfterAbort = await page.evaluate(
-    `return Boolean(document.querySelector(".queue-drawer"));`,
-  );
   const activeRow = await page.evaluate(`
     const rows = [...document.querySelectorAll(".queue-drawer .queue-list > li")];
     return rows.findIndex((row) => row.querySelector('[aria-current="true"]'));
-  `);
-  const abortDiagnostic = await page.evaluate(`
-    const describe = ${DESCRIBE_NODE};
-    const diag = window.__ABORT_DIAG__ ?? {};
-    return {
-      events: diag.events ?? [],
-      drawerGone: diag.drawerGone ?? null,
-      focusAfter: describe(document.activeElement),
-    };
   `);
   check(
     "a provider track change during a native edit resyncs instead of overwriting",
@@ -361,20 +322,8 @@ export async function runQueueEdit({ page, check, dataDir }) {
       ids: ids(afterAbort),
       index: afterAbort.queue.index,
       activeRow,
-      drawerBeforeAbort,
-      drawerAfterAbort,
-      focusBefore,
-      diagnostic: abortDiagnostic,
     },
   );
-  await page.evaluate(`
-    const diag = window.__ABORT_DIAG__ ?? {};
-    window.removeEventListener("click", diag.onClick, true);
-    window.removeEventListener("keydown", diag.onKey, true);
-    diag.observer?.disconnect();
-    delete window.__ABORT_DIAG__;
-    return true;
-  `);
   await page.evaluate(`
     window.__ARLET_E2E_MUSIC__.configure({
       nativeQueueEdit: false,
@@ -386,7 +335,6 @@ export async function runQueueEdit({ page, check, dataDir }) {
   // Phase 5, rebuild tier: history and the current song are locked, and Clear
   // keeps the current song playing. Native edits are off, so Clear rebuilds the
   // queue as history plus the current song.
-  // The drawer can close during the native edit above, so open it again.
   await openQueueDrawer(page);
   await waitFor(
     page,
@@ -474,6 +422,8 @@ export async function runQueueEdit({ page, check, dataDir }) {
     page,
     `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length === 5 && window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark6}).some((item) => item.type === "seekToTime") && ${PLAY_LABEL} === "Play"`,
   );
+  // A paused rebuild records no play transition, so let its seek finish.
+  await sleep(400);
   const afterPauseEdit = await snapshotOf(page);
   const pauseEditTransitions = afterPauseEdit.transitions.slice(mark6);
   const pauseTransitionIndex = pauseEditTransitions.findIndex(
@@ -540,7 +490,13 @@ export async function runQueueEdit({ page, check, dataDir }) {
   }
   const playEditSettled = await waitFor(
     page,
-    `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length === 4 && window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark7}).some((item) => item.type === "seekToTime") && ${PLAY_LABEL} === "Pause"`,
+    `(() => {
+      const snapshot = window.__ARLET_E2E_MUSIC__.snapshot();
+      if (snapshot.queue.items.length !== 4 || ${PLAY_LABEL} !== "Pause") return false;
+      const transitions = snapshot.transitions.slice(${mark7});
+      const seek = transitions.map((item) => item.type).lastIndexOf("seekToTime");
+      return seek >= 0 && transitions.slice(seek + 1).some((item) => item.type === "play");
+    })()`,
   );
   const afterPlayEdit = await snapshotOf(page);
   const playEditTransitions = afterPlayEdit.transitions.slice(mark7);
@@ -773,7 +729,7 @@ export async function runQueueEdit({ page, check, dataDir }) {
   );
   await fixtureCall(page, "configure", [
     {
-      nativeQueueEdit: false,
+      nativeQueueEdit: true,
       hideQueueSplice: false,
       setQueueDelayMs: 0,
     },
@@ -790,8 +746,506 @@ export async function runQueueEdit({ page, check, dataDir }) {
   await checkHistory(page, check);
   await checkRowMenus(page, check);
   await checkRowTools(page, check);
+  await checkNativeRemove(page, check);
+  await checkLongPlaylistEditsKeepRest(page, check);
+  await checkAddedSongRemovedForgotten(page, check);
+  await checkQueueQuestionEntryPoints(page, check);
+  await checkKeepWithShuffleOn(page, check);
   // Reloads the page, which also empties History for the later scenarios.
   await checkUnplayableRows(page, check, dataDir);
+}
+
+/** A plain Remove through MusicKit's own queue mutation keeps the current song. */
+async function checkNativeRemove(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  const started = await playFirstRow(page);
+  const opened = await showDrawerRows(page, 6);
+  const before = await snapshotOf(page);
+  const beforeIds = ids(before);
+  const mark = before.transitions.length;
+  const removedId = beforeIds[3];
+  const clicked = await page.evaluate(
+    `return ${clickRowControl(3, '[data-queue-action="remove"]')};`,
+  );
+  const settled = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length === 5 && ${PLAYER_TITLE} === "Track A" && ${PLAY_LABEL} === "Pause"`,
+  );
+  const after = await snapshotOf(page);
+  const since = after.transitions.slice(mark);
+  const expected = beforeIds.filter((_, index) => index !== 3);
+  check(
+    "removing an upcoming song through native queue methods keeps the current index with no new play transition",
+    started &&
+      opened &&
+      clicked &&
+      settled &&
+      sameIds(ids(after), expected) &&
+      after.queue.index === 0 &&
+      !since.some((item) => MUSIC_TRANSITION_TYPES.includes(item.type)) &&
+      since.some((item) => item.type === "nativeRemove") &&
+      !editFailed(await toastsOf(page)),
+    { removedId, expected, ids: ids(after), since },
+  );
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Close Playing Next"]')?.click(); return true;`,
+  );
+  await fixtureCall(page, "reset");
+}
+
+/**
+ * Editing the last loaded row of a long playlist keeps the waiting songs and
+ * the next refill still arrives.
+ */
+async function checkLongPlaylistEditsKeepRest(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await fixtureCall(page, "selectContext", [
+    { id: "playlist-big", kind: "playlist", source: "library" },
+  ]);
+  const playNow = `document.querySelector('.context-menu [data-menu-item="play-now"]:not(:disabled)')`;
+  await waitFor(page, playNow);
+  await page.evaluate(`${playNow}?.click(); return true;`);
+  await openQueueDrawer(page);
+  const firstRefill = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length === 115`,
+    20_000,
+  );
+  const restLoaded = await waitFor(
+    page,
+    `${REST_NOTE}.includes("1,084 more songs")`,
+    20_000,
+  );
+  await page.evaluate(`
+    const scroller = document.querySelector(".queue-drawer .queue-scroll");
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    return true;`);
+  const lastVisible = await waitFor(
+    page,
+    `Boolean(document.querySelector('.queue-drawer .queue-row-shell[data-context-id="big-0115"]'))`,
+  );
+  const movedUp = await page.evaluate(
+    `return ${clickRowControlById("big-0115", '[data-queue-action="up"]')};`,
+  );
+  const moveSettled = await waitFor(
+    page,
+    `(() => {
+      const ids = window.__ARLET_E2E_MUSIC__.snapshot().queue.items.map((item) => item.id);
+      return ids.length === 115 && ids[113] === "big-0115" && ids[114] === "big-0114";
+    })()`,
+  );
+  const restAfterMove = await page.evaluate(`return ${REST_NOTE};`);
+  const removed = await page.evaluate(
+    `return ${clickRowControlById("big-0115", '[data-queue-action="remove"]')};`,
+  );
+  const removeSettled = await waitFor(
+    page,
+    `(() => {
+      const ids = window.__ARLET_E2E_MUSIC__.snapshot().queue.items.map((item) => item.id);
+      return ids.length === 114 && !ids.includes("big-0115");
+    })()`,
+  );
+  await sleep(300);
+  const restAfterRemove = await page.evaluate(`return ${REST_NOTE};`);
+  const noToast = !editFailed(await toastsOf(page));
+  await page.evaluate(
+    `window.MusicKit.getInstance().changeToMediaAtIndex(104); return true;`,
+  );
+  const refilled = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length === 214`,
+    15_000,
+  );
+  const restAfterRefill = await page.evaluate(`return ${REST_NOTE};`);
+  check(
+    "editing the last loaded row of a long playlist keeps the rest and the next refill arrives",
+    firstRefill &&
+      restLoaded &&
+      lastVisible &&
+      movedUp &&
+      moveSettled &&
+      restAfterMove.includes("1,084 more songs") &&
+      removed &&
+      removeSettled &&
+      restAfterRemove === restAfterMove &&
+      noToast &&
+      refilled &&
+      restAfterRefill.includes("984 more songs"),
+    {
+      firstRefill,
+      restLoaded,
+      lastVisible,
+      movedUp,
+      moveSettled,
+      restAfterMove,
+      removed,
+      removeSettled,
+      restAfterRemove,
+      noToast,
+      refilled,
+      restAfterRefill,
+    },
+  );
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Close Playing Next"]')?.click(); return true;`,
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** Removing an added copy of a song already in the queue forgets only that copy. */
+async function checkAddedSongRemovedForgotten(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  const nextStarted = await playFirstRow(page);
+  await waitForIds(page, [
+    "song-a",
+    "song-duplicate",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+  ]);
+  await fixtureCall(page, "selectContext", ["song-f"]);
+  const playNext = `document.querySelector('.context-menu [data-menu-item="play-next"]:not(:disabled)')`;
+  await waitFor(page, playNext);
+  await page.evaluate(`${playNext}?.click(); return true;`);
+  const nextAdded = await waitForIds(page, [
+    "song-a",
+    "song-f",
+    "song-duplicate",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+  ]);
+  await openQueueDrawer(page);
+  await showDrawerRows(page, 7);
+  const nextRemovedClick = await page.evaluate(
+    `return ${clickRowControl(1, '[data-queue-action="remove"]')};`,
+  );
+  const nextRemoved = await waitForIds(page, [
+    "song-a",
+    "song-duplicate",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+  ]);
+  await openAlbum(page);
+  await clickAlbumRow(page, 0);
+  await sleep(300);
+  const nextAsked = (await questionShown(page)) !== null;
+  if (nextAsked) await answerQueueQuestion(page, "Cancel");
+  const nextSilent = !nextAsked && (await playing(page, "Album Track A"));
+
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  const laterStarted = await playFirstRow(page);
+  await waitForIds(page, [
+    "song-a",
+    "song-duplicate",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+  ]);
+  await fixtureCall(page, "selectContext", ["song-duplicate"]);
+  const playLater = `document.querySelector('.context-menu [data-menu-item="play-later"]:not(:disabled)')`;
+  await waitFor(page, playLater);
+  await page.evaluate(`${playLater}?.click(); return true;`);
+  const laterAdded = await waitForIds(page, [
+    "song-a",
+    "song-duplicate",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+    "song-duplicate",
+  ]);
+  await openQueueDrawer(page);
+  await showDrawerRows(page, 7);
+  const ownRemoved = await page.evaluate(
+    `return ${clickRowControl(1, '[data-queue-action="remove"]')};`,
+  );
+  const keptAdded = await waitForIds(page, [
+    "song-a",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+    "song-duplicate",
+  ]);
+  await openAlbum(page);
+  await clickAlbumRow(page, 0);
+  const laterAsked = await awaitQuestion(page);
+  const laterCancelled =
+    laterAsked !== null && (await answerQueueQuestion(page, "Cancel"));
+  await openQueueDrawer(page);
+  await showDrawerRows(page, 6);
+  const addedRemoved = await page.evaluate(
+    `return ${clickRowControl(5, '[data-queue-action="remove"]')};`,
+  );
+  const afterAddedRemoved = await waitForIds(page, [
+    "song-a",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+  ]);
+  await clickAlbumRow(page, 0);
+  await sleep(300);
+  const laterSilentAsked = (await questionShown(page)) !== null;
+  if (laterSilentAsked) await answerQueueQuestion(page, "Cancel");
+  const laterSilent =
+    !laterSilentAsked && (await playing(page, "Album Track A"));
+  check(
+    "removing a copy of a song added with Play next or Play later forgets only the added copy",
+    nextStarted &&
+      nextAdded &&
+      nextRemovedClick &&
+      nextRemoved &&
+      nextSilent &&
+      laterStarted &&
+      laterAdded &&
+      ownRemoved &&
+      keptAdded &&
+      laterAsked?.text === keepQuestion(1) &&
+      laterCancelled &&
+      addedRemoved &&
+      afterAddedRemoved &&
+      laterSilent,
+    {
+      nextAdded,
+      nextRemovedClick,
+      nextRemoved,
+      nextAsked,
+      nextSilent,
+      laterAdded,
+      ownRemoved,
+      keptAdded,
+      laterAsked,
+      laterCancelled,
+      addedRemoved,
+      afterAddedRemoved,
+      laterSilentAsked,
+      laterSilent,
+    },
+  );
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Close Playing Next"]')?.click(); return true;`,
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** Every command that replaces the queue asks about added songs first. */
+async function checkQueueQuestionEntryPoints(page, check) {
+  const results = [];
+  const cases = [
+    {
+      name: "album Play",
+      trigger: async () => {
+        await openAlbum(page);
+        const clicked = await page.evaluate(`
+          const button = [...document.querySelectorAll(".library-detail-actions button")]
+            .find((node) => node.textContent.trim() === "Play");
+          button?.click();
+          return Boolean(button);`);
+        return clicked;
+      },
+    },
+    {
+      name: "Shuffle",
+      trigger: async () => {
+        await openAlbum(page);
+        const clicked = await page.evaluate(`
+          const button = [...document.querySelectorAll(".library-detail-actions button")]
+            .find((node) => node.textContent.trim() === "Shuffle");
+          button?.click();
+          return Boolean(button);`);
+        return clicked;
+      },
+    },
+    {
+      name: "menu Play",
+      trigger: async () => {
+        await page.evaluate(`location.hash = "#/home"; return true;`);
+        await fixtureCall(page, "selectContext", [
+          { id: "album-1", kind: "album", source: "library" },
+        ]);
+        const item = `document.querySelector('.context-menu [data-menu-item="play-now"]:not(:disabled)')`;
+        await waitFor(page, item);
+        const clicked = await page.evaluate(`${item}?.click(); return true;`);
+        return clicked;
+      },
+    },
+    {
+      name: "a Search result",
+      trigger: async () => {
+        await page.evaluate(
+          `location.hash = "#/search?q=discovery"; return true;`,
+        );
+        const row = `document.querySelector('.search-results-panel .search-row[data-row-play]:not(:disabled)')`;
+        await waitFor(page, row, 15_000);
+        const clicked = await page.evaluate(`${row}?.click(); return true;`);
+        return clicked;
+      },
+    },
+    {
+      name: "playLibrarySongs",
+      trigger: async () => {
+        await fixtureCall(page, "configure", [{ libraryView: true }]);
+        await page.evaluate(`
+          localStorage.removeItem("arlet.library.view.v1");
+          location.hash = "#/library/songs";
+          return true;`);
+        const row = `document.querySelector('.library-track-list .song-row-shell [data-row-play]:not(:disabled)')`;
+        await waitFor(page, row, 15_000);
+        const clicked = await page.evaluate(`${row}?.click(); return true;`);
+        return clicked;
+      },
+    },
+  ];
+  for (const entry of cases) {
+    await fixtureCall(page, "reset");
+    await dismissToasts(page);
+    const started = await playFirstRow(page);
+    await waitForIds(page, [
+      "song-a",
+      "song-duplicate",
+      "song-c",
+      "song-duplicate",
+      "song-e",
+      "song-f",
+    ]);
+    const added = await addByMenu(page, "extra-1", "play-next");
+    const before = await providerIds(page);
+    const mark = await transitionMark(page);
+    const triggered = await entry.trigger();
+    const shown = await waitFor(page, QUEUE_QUESTION, 3000);
+    const question = shown ? await questionShown(page) : null;
+    const sentWhileOpen = await playerCallsSince(page, mark);
+    if (shown) await answerQueueQuestion(page, "Cancel");
+    await sleep(200);
+    const unchanged = sameIds(await providerIds(page), before);
+    results.push({
+      name: entry.name,
+      started,
+      added,
+      triggered,
+      shown,
+      question,
+      sentWhileOpen,
+      unchanged,
+    });
+    // Clear the waiting song for the next entry point.
+    await openAlbum(page);
+    await clickAlbumRow(page, 0);
+    if (await waitFor(page, QUEUE_QUESTION, 1500)) {
+      await answerQueueQuestion(page, "Clear");
+    }
+    await sleep(400);
+  }
+  check(
+    "every command that replaces the queue asks about added songs before sending anything",
+    results.length === 5 &&
+      results.every(
+        (entry) =>
+          entry.started &&
+          entry.added &&
+          entry.triggered &&
+          entry.shown &&
+          entry.question?.title === "Keep your queued songs?" &&
+          entry.question?.text === keepQuestion(1) &&
+          entry.sentWhileOpen.length === 0 &&
+          entry.unchanged,
+      ),
+    results,
+  );
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Close Playing Next"]')?.click(); return true;`,
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** Keep with Shuffle on keeps the kept song and the new shuffled choice. */
+async function checkKeepWithShuffleOn(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  const started = await playFirstRow(page);
+  await waitForIds(page, [
+    "song-a",
+    "song-duplicate",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+  ]);
+  const added = await addByMenu(page, "extra-1", "play-next");
+  await openAlbum(page);
+  const shuffleButton = `[...document.querySelectorAll(".library-detail-actions button")]
+    .find((node) => node.textContent.trim() === "Shuffle")`;
+  const clicked = await page.evaluate(`
+    const button = ${shuffleButton};
+    button?.click();
+    return Boolean(button);`);
+  const asked = await awaitQuestion(page);
+  const answered = await answerQueueQuestion(page, "Keep");
+  const playingAlbum = await waitFor(
+    page,
+    `${PLAY_LABEL} === "Pause" && String(${PLAYER_TITLE}).startsWith("Album Track ")`,
+    10_000,
+  );
+  const keptNext = await waitFor(
+    page,
+    `(() => {
+      const s = window.__ARLET_E2E_MUSIC__.snapshot();
+      return s.queue.items[s.queue.index + 1]?.id === "extra-1";
+    })()`,
+    10_000,
+  );
+  const after = await snapshotOf(page);
+  const pressed = await page.evaluate(
+    `return document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed");`,
+  );
+  check(
+    "Keep keeps the added song next and the new choice shuffled with Shuffle on",
+    started &&
+      added &&
+      clicked &&
+      asked?.text === keepQuestion(1) &&
+      answered &&
+      playingAlbum &&
+      keptNext &&
+      after.modes.shuffle === true &&
+      pressed === "true",
+    {
+      asked,
+      answered,
+      playingAlbum,
+      keptNext,
+      ids: ids(after),
+      modes: after.modes,
+      pressed,
+    },
+  );
+  await page.evaluate(`
+    const button = document.querySelector('button[aria-label="Toggle shuffle"]');
+    if (button?.getAttribute("aria-pressed") === "true") button.click();
+    return true;`);
+  await sleep(300);
+  await openAlbum(page);
+  await clickAlbumRow(page, 0);
+  if (await waitFor(page, QUEUE_QUESTION, 1500)) {
+    await answerQueueQuestion(page, "Clear");
+  }
+  await sleep(300);
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Close Playing Next"]')?.click(); return true;`,
+  );
+  await fixtureCall(page, "reset");
 }
 
 /** The queue position of the row whose Remove button has focus, or "heading". */
@@ -818,13 +1272,14 @@ async function checkRemoveFocus(page, check) {
   await fixtureCall(page, "reset");
   await dismissToasts(page);
   const playing = await playFirstRow(page);
-  // A sixth row, so five upcoming ones cover each case.
+  // A seventh row, so six upcoming ones cover each case.
   const added = await addByMenu(page, "extra-1", "play-later");
-  const opened = await showDrawerRows(page, 6);
+  const opened = await showDrawerRows(page, 7);
   const steps = [];
-  // Rows 1 to 5 are upcoming: a middle one, the last one, then the rest.
+  // Rows 1 to 6 are upcoming: a middle one, the last one, then the rest.
   for (const [index, expected, rows] of [
-    [2, 2, 5],
+    [2, 2, 6],
+    [5, 4, 5],
     [4, 3, 4],
     [3, 2, 3],
     [1, 1, 2],
@@ -849,7 +1304,7 @@ async function checkRemoveFocus(page, check) {
     playing &&
       added &&
       opened &&
-      steps.length === 5 &&
+      steps.length === 6 &&
       steps.every((step) => step.pressed && step.focused),
     steps,
   );
@@ -1368,6 +1823,7 @@ async function checkRefusedCommandKeepsAnswer(page, check) {
     const added = await waitForIds(page, [
       "song-a",
       "song-f",
+      "song-duplicate",
       "song-c",
       "song-duplicate",
       "song-e",
@@ -1461,6 +1917,7 @@ async function signOutAndIn(page) {
   await page.evaluate(`location.hash = "#/settings"; return true;`);
   await waitFor(page, settingsButton("Sign out"), 15_000);
   await page.evaluate(`${settingsButton("Sign out")}?.click(); return true;`);
+  await confirmSignOut(page);
   const signedOut = await waitFor(page, settingsButton("Sign in"), 15_000);
   await openQueueDrawer(page);
   const empty = await waitFor(
@@ -1508,11 +1965,16 @@ async function checkHistory(page, check) {
   await openQueueDrawer(page);
   const noneYet = await page.evaluate(`return !${HISTORY};`);
   await pressNext(page);
+  await pressNext(page);
   const second = await playing(page, "Track C");
   await openAlbum(page);
   await clickAlbumRow(page, 0);
   await playing(page, "Album Track A");
-  const afterReplace = await waitForHistory(page, ["Track A", "Track C"]);
+  const afterReplace = await waitForHistory(page, [
+    "Track A",
+    "Duplicate Occurrence",
+    "Track C",
+  ]);
   const layout = await page.evaluate(`
     const section = ${HISTORY};
     const list = document.querySelector(".queue-drawer .queue-list");
@@ -1528,6 +1990,7 @@ async function checkHistory(page, check) {
   await playing(page, "Album Track B");
   await playFirstRow(page);
   const replayed = await waitForHistory(page, [
+    "Duplicate Occurrence",
     "Track C",
     "Album Track A",
     "Album Track B",
@@ -1535,7 +1998,13 @@ async function checkHistory(page, check) {
   await openAlbum(page);
   await clickAlbumRow(page, 2);
   await playing(page, "Album Track C");
-  const order = ["Track C", "Album Track A", "Album Track B", "Track A"];
+  const order = [
+    "Duplicate Occurrence",
+    "Track C",
+    "Album Track A",
+    "Album Track B",
+    "Track A",
+  ];
   const onceOnly = await waitForHistory(page, order);
   await fixtureCall(page, "configure", [{ rejectSetQueue: true }]);
   const failureMark = await transitionMark(page);
@@ -1565,7 +2034,7 @@ async function checkHistory(page, check) {
       layout.inScroller &&
       layout.above &&
       layout.editable === 0 &&
-      layout.more === 2 &&
+      layout.more === 3 &&
       layout.mixed === 0,
     layout,
   );
@@ -1725,11 +2194,11 @@ async function checkRowMenus(page, check) {
   await fixtureCall(page, "reset");
   await dismissToasts(page);
   const started = await playFirstRow(page);
-  const opened = await showDrawerRows(page, 5);
+  const opened = await showDrawerRows(page, 6);
 
   let mark = await transitionMark(page);
   const before = await queueNow(page);
-  await openRowMenu(page, UPCOMING_SHELL(1));
+  await openRowMenu(page, UPCOMING_SHELL(2));
   await chooseRowItem(page, "play-now");
   const jumped = await playing(page, "Track C");
   const after = await queueNow(page);
@@ -1738,27 +2207,27 @@ async function checkRowMenus(page, check) {
     started &&
       opened &&
       jumped &&
-      after.index === 1 &&
+      after.index === 2 &&
       sameIds(after.ids, before.ids) &&
       !(await rebuiltSince(page, mark)),
     { before, after },
   );
 
-  // Track C (row 1) now plays, so row 2 is already next and row 4 is not.
-  const nextItems = await openRowMenu(page, UPCOMING_SHELL(2));
+  // Track C (row 2) now plays, so row 3 is already next and row 5 is not.
+  const nextItems = await openRowMenu(page, UPCOMING_SHELL(3));
   await closeRowMenu(page);
-  const currentItems = await openRowMenu(page, UPCOMING_SHELL(1));
+  const currentItems = await openRowMenu(page, UPCOMING_SHELL(2));
   await closeRowMenu(page);
   // Through the row's More button, the keyboard's way to the menu.
   await page.evaluate(`
-    const more = document.querySelectorAll(".queue-drawer .queue-list > li")[4]?.querySelector(".queue-row-more");
+    const more = document.querySelectorAll(".queue-drawer .queue-list > li")[5]?.querySelector(".queue-row-more");
     more?.focus();
     more?.click();
     return true;`);
   await waitFor(page, ROW_MENU);
   const chosen = await chooseRowItem(page, "move-to-top");
   const expected = [...after.ids];
-  expected.splice(2, 0, ...expected.splice(4, 1));
+  expected.splice(3, 0, ...expected.splice(5, 1));
   const moved = await waitForIds(page, expected);
   check(
     "Move to top puts a row next, and is not offered for the song already next",
@@ -1938,7 +2407,7 @@ async function checkRowTools(page, check) {
     page,
     `!document.querySelector('.library-detail-actions button[aria-busy="true"]')`,
   );
-  const opened = await showDrawerRows(page, 5);
+  const opened = await showDrawerRows(page, 6);
   await page.send("Input.dispatchMouseEvent", {
     type: "mouseMoved",
     x: 2,
@@ -2191,14 +2660,14 @@ async function checkAutoplayEdits(page, check) {
   await openQueueDrawer(page);
   const autoplayShown = await waitFor(
     page,
-    `document.querySelectorAll(".queue-autoplay-list > li").length > 0 && ${DRAWER_ROWS}.length === 5`,
+    `document.querySelectorAll(".queue-autoplay-list > li").length > 0 && ${DRAWER_ROWS}.length === 6`,
   );
   const disabledAt = (index, action) =>
     page.evaluate(
       `return document.querySelectorAll(".queue-drawer .queue-list > li")[${index}]?.querySelector('[data-queue-action="${action}"]')?.disabled ?? null;`,
     );
-  const lastDown = await disabledAt(4, "down");
-  const beforeLastDown = await disabledAt(3, "down");
+  const lastDown = await disabledAt(5, "down");
+  const beforeLastDown = await disabledAt(4, "down");
   check(
     "Move down is disabled on the last user song before the Autoplay songs",
     playing && autoplayShown && lastDown === true && beforeLastDown === false,
@@ -2214,9 +2683,9 @@ async function checkAutoplayEdits(page, check) {
   `);
   const movedRow = await waitFor(
     page,
-    `Number(document.querySelectorAll(".queue-drawer .queue-list > li")[4]?.querySelector(".queue-row-shell")?.getAttribute("data-context-queue-index")) > 5`,
+    `Number(document.querySelectorAll(".queue-drawer .queue-list > li")[5]?.querySelector(".queue-row-shell")?.getAttribute("data-context-queue-index")) > 5`,
   );
-  const afterAutoplayUp = await disabledAt(4, "up");
+  const afterAutoplayUp = await disabledAt(5, "up");
   check(
     "Move up is disabled on a song that follows an upcoming Autoplay song",
     movedRow && afterAutoplayUp === true,
@@ -2260,7 +2729,7 @@ async function checkAutoplayEdits(page, check) {
     `window.MusicKit.getInstance().autoplayEnabled = ${autoplayBefore}; return true;`,
   );
   await fixtureCall(page, "configure", [
-    { autoplayStation: "refused", nativeQueueEdit: false },
+    { autoplayStation: "refused", nativeQueueEdit: true },
   ]);
 }
 
@@ -2290,7 +2759,7 @@ async function checkClearAfterHandoff(page, check) {
     return true;
   `);
   await dismissToasts(page);
-  const opened = await showDrawerRows(page, 5);
+  const opened = await showDrawerRows(page, 6);
   const clicked = await clickClear(page);
   const cleared = await waitFor(page, `${DRAWER_ROWS}.length === 1`);
   const resumeMark = (await snapshotOf(page)).transitions.length;

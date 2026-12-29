@@ -391,6 +391,139 @@ async function checkGridFocus(page) {
 }
 
 // Failure mode: the playing row's bars lay the page out on every frame.
+// Moving focus by width change: the spacer stride matches the real row stride
+// after the column count changes, and the focused card keeps focus.
+async function checkGridResize(page) {
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  const read = () =>
+    page.evaluate(`
+      const root = document.querySelector('section[aria-label="Albums"] [role="list"]');
+      const rows = [...(root?.querySelectorAll(":scope > .virtual-grid-row") ?? [])];
+      const firstRow = rows[0];
+      const firstCard = firstRow?.querySelector("[aria-posinset]");
+      const columns = firstRow ? firstRow.children.length : 0;
+      const posinset = Number(firstCard?.getAttribute("aria-posinset") ?? 0);
+      const rowIndex = columns > 0 ? Math.floor((posinset - 1) / columns) : 0;
+      const top = root?.firstElementChild;
+      const spacer = top && !top.classList.contains("virtual-grid-row") ? top : null;
+      const spacerHeight = Number.parseFloat(spacer?.style.height ?? "0");
+      const rowHeight = firstRow?.getBoundingClientRect().height ?? 0;
+      const active = document.activeElement;
+      const owner = active?.closest("[data-context-id]");
+      return {
+        columns,
+        posinset,
+        rowIndex,
+        spacerStride: rowIndex > 0 ? spacerHeight / rowIndex : null,
+        realStride: rowHeight > 0 ? rowHeight + 12 : null,
+        activeId: owner?.getAttribute("data-context-id") ?? null,
+        activeCard: active?.classList.contains("library-card") ?? false,
+      };`);
+  try {
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 844,
+      height: 700,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(page, "window.innerWidth === 844", 3000);
+    await sleep(250);
+    await page.evaluate(`
+      const scroller = document.querySelector(".content-scroll");
+      if (scroller) scroller.scrollTop = scroller.scrollHeight / 2;
+      return true;`);
+    await sleep(500);
+    const focused = await page.evaluate(`
+      const card = document.querySelector('section[aria-label="Albums"] .virtual-grid-row .library-card');
+      card?.focus();
+      const owner = card?.closest("[data-context-id]");
+      return {
+        id: owner?.getAttribute("data-context-id") ?? null,
+        focused: document.activeElement === card,
+      };`);
+    const before = await read();
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 1180,
+      height: 700,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(page, "window.innerWidth === 1180", 3000);
+    await sleep(600);
+    const after = await read();
+    const changed = after.columns !== before.columns;
+    const strideOk =
+      after.spacerStride !== null &&
+      after.realStride !== null &&
+      Math.abs(after.spacerStride - after.realStride) <= 1;
+    const focusOk =
+      Boolean(focused.focused) &&
+      after.activeId === focused.id &&
+      after.activeCard;
+    return {
+      passed: changed && strideOk && focusOk,
+      detail: { focused, before, after, changed, strideOk, focusOk },
+    };
+  } finally {
+    await page
+      .send("Emulation.clearDeviceMetricsOverride", {})
+      .catch(() => undefined);
+    await page
+      .evaluate(
+        `
+        const scroller = document.querySelector(".content-scroll");
+        if (scroller) scroller.scrollTop = 0;
+        return true;`,
+      )
+      .catch(() => undefined);
+    await sleep(300);
+  }
+}
+
+// Arrow Down moves through the sorted 5,000-row virtual list, row by row.
+async function checkSongRowArrows(page) {
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  const focusFirst = await page.evaluate(`
+    const button = document.querySelector('.library-track-list li[aria-posinset="1"] [data-row-control="play"]');
+    button?.focus();
+    return document.activeElement === button;`);
+  const posinset = `Number(document.activeElement?.closest("li[aria-posinset]")?.getAttribute("aria-posinset") ?? 0)`;
+  let moved = focusFirst;
+  for (let step = 0; step < 30 && moved; step += 1) {
+    const before = await page.evaluate(`return ${posinset};`);
+    await page.evaluate(`
+      document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "ArrowDown",
+        bubbles: true,
+        cancelable: true,
+      }));
+      return true;`);
+    const advanced = await waitFor(page, `${posinset} > ${before}`, 1000);
+    const after = await page.evaluate(`return ${posinset};`);
+    if (!advanced || after !== before + 1) moved = false;
+  }
+  const info = await page.evaluate(`
+    const active = document.activeElement;
+    const row = active?.closest("li[aria-posinset]");
+    const scroller = document.querySelector(".content-scroll");
+    const view = scroller?.getBoundingClientRect();
+    const box = row?.getBoundingClientRect();
+    return {
+      posinset: Number(row?.getAttribute("aria-posinset") ?? 0),
+      role: active?.getAttribute("data-row-control") ?? null,
+      inView: Boolean(box && view && box.top < view.bottom && box.bottom > view.top),
+    };`);
+  return {
+    passed:
+      focusFirst &&
+      moved &&
+      info.posinset === 31 &&
+      info.role === "play" &&
+      info.inView,
+    detail: { focusFirst, moved, ...info },
+  };
+}
+
 async function checkPlayingBars(page) {
   // The machine may have animations turned off.
   await page.send("Emulation.setEmulatedMedia", {
@@ -881,7 +1014,7 @@ async function refreshLibrary(page) {
 }
 
 /** A 5,000-song list sorted by date added, read to the end. */
-async function checkSortedSongs(page) {
+async function checkSortedSongs(page, check) {
   await page.evaluate(`
     localStorage.removeItem("arlet.library.view.v1");
     location.hash = "#/library/songs";
@@ -912,6 +1045,12 @@ async function checkSortedSongs(page) {
     const elements = await liveElements(page);
     const newestFirst =
       view.first?.includes(`Perf Song ${LIBRARY_SIZE - 1}`) === true;
+    const arrows = await checkSongRowArrows(page);
+    check(
+      "large library: arrow keys move down the song rows and keep the row in view",
+      arrows.passed,
+      arrows.detail,
+    );
     const over = overLimits(metrics, SORTED_SONGS_LIMITS);
     return {
       passed:
@@ -1144,6 +1283,12 @@ export async function runPerformance({
 
     await runCheck(
       check,
+      "large library: a width change measures the new row height and keeps card focus",
+      () => checkGridResize(page),
+    );
+
+    await runCheck(
+      check,
       "Playing Next: a 499-song queue mounts only its visible rows",
       async () => {
         await fixtureCall(page, "seedQueue", [UP_NEXT_SEED]);
@@ -1298,7 +1443,7 @@ export async function runPerformance({
     await runCheck(
       check,
       "large library: 5,000 songs sorted by date added load in full",
-      () => checkSortedSongs(page),
+      () => checkSortedSongs(page, check),
     );
   } finally {
     await fixtureCall(page, "configure", [

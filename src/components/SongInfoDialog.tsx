@@ -130,6 +130,12 @@ export function SongInfoDialog(): JSX.Element | null {
   if (!request) return null;
 
   const track = request.track;
+  // The Try again button unmounts while loading, so focus stays on the dialog
+  // instead of falling back to the page behind it.
+  const retry = (): void => {
+    dialogRef.current?.focus();
+    void controller.loadSongInfo(track).catch(() => undefined);
+  };
   // The slice is shared, so it only counts when it belongs to this song.
   // Anything else, including a previous song's answer, reads as loading.
   const current = state.songInfo.id === track.id ? state.songInfo : undefined;
@@ -171,16 +177,26 @@ export function SongInfoDialog(): JSX.Element | null {
           </button>
         </header>
         {failed ? (
-          <p className="playlist-dialog-error" role="alert">
-            {current?.error ?? "Song info could not be loaded."}
-          </p>
+          <div className="song-info-error">
+            <p className="playlist-dialog-error" role="alert">
+              {current?.error ?? "Song info could not be loaded."}
+            </p>
+            <button className="secondary-button" type="button" onClick={retry}>
+              Try again
+            </button>
+          </div>
         ) : !info ? (
           <p className="song-info-status" role="status">
             <LoaderCircle className="spin" aria-hidden="true" size={16} />{" "}
             Loading song info…
           </p>
         ) : fields.length ? (
-          <dl className="song-info-list">
+          <dl
+            className="song-info-list"
+            role="group"
+            aria-label="Song details"
+            tabIndex={0}
+          >
             {fields.map((field) => (
               <div className="song-info-row" key={field.label}>
                 <dt>{field.label}</dt>

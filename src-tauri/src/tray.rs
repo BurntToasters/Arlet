@@ -3,7 +3,9 @@
 //! playback items reuse the SMTC `windows-media-control` event so the
 //! frontend has one path for both.
 
-use crate::{auth_popup, mini_player, settings, window_proc, window_state, windows_media};
+use crate::{
+    app_paths, auth_popup, mini_player, settings, window_proc, window_state, windows_media,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -171,10 +173,82 @@ fn on_icon_event(app: &AppHandle, event: TrayIconEvent) {
 pub const BEFORE_QUIT_EVENT: &str = "arlet-before-quit";
 /// Longest wait for the page to confirm it saved; a dead page never answers.
 const QUIT_SAVE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Longer limit while the page says a playlist save is running.
+const QUIT_SAVE_EXTENDED_TIMEOUT: Duration = Duration::from_millis(10_000);
+/// Records that a playlist save was cut off, for the next start to report.
+const PLAYLIST_SAVE_CUTOFF_FILE: &str = "playlist-save-cutoff";
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_READY: AtomicBool = AtomicBool::new(false);
 /// Set when Arlet is opened again while it quits.
 static RELAUNCH: AtomicBool = AtomicBool::new(false);
+/// True while the page reports a playlist save in progress.
+static PLAYLIST_SAVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// The page reports when a playlist save starts and ends.
+#[tauri::command]
+pub fn set_playlist_save_active(app: AppHandle, active: bool) {
+    PLAYLIST_SAVE_ACTIVE.store(active, Ordering::SeqCst);
+    if !active {
+        clear_playlist_save_cutoff(&app);
+    }
+}
+
+/// Clears a stale save flag when a fresh page loads.
+pub fn reset_playlist_save_active() {
+    PLAYLIST_SAVE_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+fn playlist_save_cutoff_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app_paths::data_dir(app)?.join(PLAYLIST_SAVE_CUTOFF_FILE))
+}
+
+fn clear_playlist_save_cutoff(app: &AppHandle) {
+    let Ok(path) = playlist_save_cutoff_path(app) else {
+        return;
+    };
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => crate::logging::write_native_log(&format!(
+            "Unable to clear the playlist save notice: {error}"
+        )),
+    }
+}
+
+fn mark_playlist_save_cutoff(app: &AppHandle) {
+    let Ok(directory) = app_paths::data_dir(app) else {
+        crate::logging::write_native_log("Playlist save notice path is unavailable");
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        crate::logging::write_native_log(&format!(
+            "Unable to create the playlist save notice folder: {error}"
+        ));
+        return;
+    }
+    if let Err(error) = std::fs::write(directory.join(PLAYLIST_SAVE_CUTOFF_FILE), b"1") {
+        crate::logging::write_native_log(&format!(
+            "Unable to record the interrupted playlist save: {error}"
+        ));
+    }
+}
+
+/// Records a cutoff reported by the page, such as a reset while saving.
+#[tauri::command]
+pub fn note_playlist_save_cutoff(app: AppHandle) {
+    mark_playlist_save_cutoff(&app);
+}
+
+/// Returns true once when a previous exit cut off a playlist save.
+#[tauri::command]
+pub fn take_playlist_save_notice(app: AppHandle) -> Result<bool, String> {
+    let path = playlist_save_cutoff_path(&app)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 /// Quits after the page has saved. The page's own unload save is fire and
 /// forget and is lost when the process exits first, so a quit while playing
@@ -192,9 +266,31 @@ pub fn request_quit(app: &AppHandle) {
     let asked = ask_page_to_save(app);
     let handle = app.clone();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + QUIT_SAVE_TIMEOUT;
-        while asked && !QUIT_READY.load(Ordering::SeqCst) && Instant::now() < deadline {
+        let started = Instant::now();
+        let base_deadline = started + QUIT_SAVE_TIMEOUT;
+        let extended_deadline = started + QUIT_SAVE_EXTENDED_TIMEOUT;
+        let mut extended = false;
+        while asked && !QUIT_READY.load(Ordering::SeqCst) {
+            if PLAYLIST_SAVE_ACTIVE.load(Ordering::SeqCst) {
+                extended = true;
+            }
+            let deadline = if extended {
+                extended_deadline
+            } else {
+                base_deadline
+            };
+            if Instant::now() >= deadline {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(25));
+        }
+        // Only a save the page said was running can reach this limit.
+        if asked
+            && !QUIT_READY.load(Ordering::SeqCst)
+            && extended
+            && PLAYLIST_SAVE_ACTIVE.load(Ordering::SeqCst)
+        {
+            mark_playlist_save_cutoff(&handle);
         }
         // Decided on the main thread, where second launches are handled, so
         // none can slip in between the check and the exit.
@@ -282,6 +378,9 @@ fn save_before_session_end(app: &AppHandle) {
         return;
     }
     pump_messages_until(QUIT_SAVE_TIMEOUT, || QUIT_READY.load(Ordering::SeqCst));
+    if !QUIT_READY.load(Ordering::SeqCst) && PLAYLIST_SAVE_ACTIVE.load(Ordering::SeqCst) {
+        mark_playlist_save_cutoff(app);
+    }
 }
 
 /// Runs the UI thread's messages until `done` or the timeout. The page's save

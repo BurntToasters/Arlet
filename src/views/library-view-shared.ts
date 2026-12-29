@@ -97,6 +97,7 @@ export function act(action: () => Promise<unknown> | undefined): void {
 export const remembered = {
   text: {} as Partial<Record<LibrarySection, string>>,
   openFolders: {} as Record<string, boolean>,
+  filterClosedFolders: {} as Record<string, boolean>,
 };
 
 let listsLoaded = false;
@@ -108,6 +109,7 @@ subscribe(() => {
   if (listsLoaded && !loaded) {
     remembered.text = {};
     remembered.openFolders = {};
+    remembered.filterClosedFolders = {};
   }
   listsLoaded = loaded;
 });

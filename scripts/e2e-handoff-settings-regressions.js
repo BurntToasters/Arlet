@@ -605,7 +605,7 @@ async function shuffleRebuild(page, check, turnOff) {
   await fresh(page);
   await route(page, "#/playlist/playlist-1", "Fixture Playlist", "Track A");
   const initial = await startRow(page, 0, "Track A");
-  await fixtureCall(page, "configure", [{ nativeQueueEdit: false }]);
+  await fixtureCall(page, "configure", [{ hideQueueSplice: true }]);
   const beforeShuffle = await state(page);
   const shuffleTurnedOn =
     beforeShuffle.shuffle || (await clickShuffle(page, false));
@@ -1270,7 +1270,7 @@ const STALLED_START_SCRIPT = `(() => {
       const url = new URL(String(input?.url ?? input));
       if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
     } catch {}
-    if (command !== "plugin:updater|check") return native(input, init);
+    if (command !== "check_update") return native(input, init);
     window.__ARLET_E2E_UPDATE_CHECKS__ += 1;
     return Promise.resolve(new Response("null", {
       headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
@@ -1301,6 +1301,156 @@ async function setStartupCheck(page, on) {
     if (box && box.checked !== ${on}) box.click();
     return true;`);
   await sleep(1500);
+}
+
+const FAKE_UPDATE_VERSION = "999.0.0";
+const UPDATE_MODAL = `document.querySelector(".update-modal")`;
+const UPDATE_NOTES = "## Fixture notes\n\n- Fixture update note";
+
+/** Answers the updater's commands in the page: nothing is fetched or installed. */
+async function fakeUpdateFeed(page) {
+  await page.evaluate(`
+    const native = window.fetch.bind(window);
+    window.__ARLET_E2E_UPDATE_PROMPT__ = { native, checks: 0, installs: 0 };
+    const answer = (body, status) => Promise.resolve(new Response(JSON.stringify(body), {
+      headers: { "Content-Type": "application/json", "Tauri-Response": status },
+    }));
+    window.fetch = (input, init) => {
+      let command = "";
+      try {
+        const url = new URL(String(input?.url ?? input));
+        if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+      } catch {}
+      if (command === "check_update") {
+        window.__ARLET_E2E_UPDATE_PROMPT__.checks += 1;
+        return answer({ rid: 999000001, currentVersion: "0.0.0", version: ${q(FAKE_UPDATE_VERSION)}, body: ${q(UPDATE_NOTES)}, rawJson: {} }, "ok");
+      }
+      if (command === "download_update") return answer(999000002, "ok");
+      if (command === "install_update") {
+        window.__ARLET_E2E_UPDATE_PROMPT__.installs += 1;
+        return answer("Fixture install refused", "error");
+      }
+      return native(input, init);
+    };
+    return true;`);
+}
+
+/* Later on the update prompt leaves a ready update that Settings can reopen. */
+async function updatePromptAfterLater(page, check) {
+  await page.evaluate('location.hash = "#/settings"; return true;');
+  await required(
+    page,
+    `document.querySelector(".update-status")`,
+    "Settings updates did not load",
+  );
+  await fakeUpdateFeed(page);
+  try {
+    const checkNow = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled && node.getAttribute("aria-disabled") !== "true")`;
+    const ready = await waitFor(page, checkNow, 15_000);
+    if (ready) await page.evaluate(`${checkNow}.click(); return true;`);
+    const promptShown = await waitFor(
+      page,
+      `Boolean(${UPDATE_MODAL}?.textContent.includes(${q(FAKE_UPDATE_VERSION)}))`,
+      20_000,
+    );
+    const laterClicked =
+      promptShown &&
+      (await page.evaluate(`
+        [...document.querySelectorAll(".update-modal button")]
+          .find((node) => node.textContent.trim() === "Later")?.click();
+        return true;`));
+    const promptClosed = await waitFor(page, `!${UPDATE_MODAL}`, 5000);
+    const statusReady = await waitFor(
+      page,
+      `Boolean(document.querySelector(".update-status-ready"))`,
+      8000,
+    );
+    const actions = await page.evaluate(`
+      return [...document.querySelectorAll(".update-actions button")].map((node) => ({
+        text: node.textContent.trim(),
+        className: node.className,
+        disabled: node.disabled,
+        ariaDisabled: node.getAttribute("aria-disabled"),
+      }));`);
+    const checksBeforeInstall = await page.evaluate(
+      "return window.__ARLET_E2E_UPDATE_PROMPT__.checks;",
+    );
+    const installButton = actions.some(
+      (item) =>
+        item.text === "Install update" &&
+        item.className.includes("primary-button"),
+    );
+    const installClicked =
+      installButton &&
+      (await page.evaluate(`
+        [...document.querySelectorAll(".update-actions button")]
+          .find((node) => node.textContent.trim() === "Install update")?.click();
+        return true;`));
+    const reopened = await waitFor(
+      page,
+      `Boolean(${UPDATE_MODAL}?.textContent.includes(${q(FAKE_UPDATE_VERSION)}))`,
+      8000,
+    );
+    const notesShown =
+      reopened &&
+      (await waitFor(
+        page,
+        `Boolean(document.querySelector(".update-modal-notes")?.textContent.includes("Fixture notes"))`,
+        8000,
+      ));
+    const checksAfterInstall = await page.evaluate(
+      "return window.__ARLET_E2E_UPDATE_PROMPT__.checks;",
+    );
+    const installs = await page.evaluate(
+      "return window.__ARLET_E2E_UPDATE_PROMPT__.installs;",
+    );
+    check(
+      "after Later, Settings offers Install update, which reopens the prompt without a new check",
+      ready &&
+        promptShown &&
+        laterClicked &&
+        promptClosed &&
+        statusReady &&
+        installButton &&
+        installClicked &&
+        reopened &&
+        notesShown &&
+        checksAfterInstall === checksBeforeInstall &&
+        installs === 0,
+      {
+        ready,
+        promptShown,
+        laterClicked,
+        promptClosed,
+        statusReady,
+        actions,
+        checksBeforeInstall,
+        checksAfterInstall,
+        installs,
+        reopened,
+        notesShown,
+      },
+    );
+    return {
+      ready,
+      actions,
+      checksBeforeInstall,
+      checksAfterInstall,
+      installs,
+      reopened,
+      notesShown,
+    };
+  } finally {
+    await page
+      .evaluate(
+        `
+        if (window.__ARLET_E2E_UPDATE_PROMPT__) {
+          window.fetch = window.__ARLET_E2E_UPDATE_PROMPT__.native;
+        }
+        return true;`,
+      )
+      .catch(() => undefined);
+  }
 }
 
 /* A start that hangs may be what an update fixes, so updates are still checked. */
@@ -1350,6 +1500,7 @@ export async function runHandoffSettingsRegressions({
     ["shuffle-explicit-off-wins", (p, c) => shuffleRebuild(p, c, true)],
     ["parked-shuffle", (p, c) => parkedShuffle(p, c)],
     ["update-check-stalled-start", (p, c) => updateCheckWithStalledStart(p, c)],
+    ["update-prompt-after-later", (p, c) => updatePromptAfterLater(p, c)],
     [
       "settings-missing-primary",
       (p, c) =>

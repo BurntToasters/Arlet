@@ -41,6 +41,15 @@ a.search-tile:focus-visible {
   overflow-y: auto;
 }
 
+.song-info-error {
+  display: grid;
+  gap: 12px;
+}
+
+.song-info-error .secondary-button {
+  justify-self: start;
+}
+
 .song-info-row {
   display: grid;
   min-width: 0;

@@ -15,6 +15,7 @@ export const ACTIVITY_COMMANDS = [
   "cycleRepeatMode",
   "setRepeatMode",
   "playCollection",
+  "playLibrarySongs",
   "playPlaylist",
   "playAlbum",
   "playStation",

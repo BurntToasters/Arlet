@@ -76,6 +76,7 @@ import {
   blockFixtureUrls,
   fixtureCall,
   newestReleaseProof,
+  openQueueDrawer,
   reloadPage,
   settingsDrift,
   sleep,
@@ -337,11 +338,7 @@ async function closeOverlays(page) {
 
 // Settings a finished scenario may still leave changed. Each entry is a
 // restore that script lacks, and only these keys are excused.
-const KNOWN_LEFTOVERS = {
-  polish: ["volume"],
-  discovery: ["volume"],
-  "audit-regressions": ["volume", "theme"],
-};
+const KNOWN_LEFTOVERS = {};
 
 /** The saved settings and the player values a scenario must put back. */
 function scenarioState(page) {
@@ -903,7 +900,7 @@ async function waitFor(page, expression, timeoutMs) {
 async function clickRequiredUpdateCheck(page, timeoutMs = 45_000) {
   const enabled = await waitFor(
     page,
-    `[...document.querySelectorAll(".update-modal button")].some((node) => node.textContent.trim() === "Check for updates" && !node.disabled)`,
+    `[...document.querySelectorAll(".update-modal button")].some((node) => node.textContent.trim() === "Check for updates" && !node.disabled && node.getAttribute("aria-disabled") !== "true")`,
     timeoutMs,
   );
   if (!enabled) return false;
@@ -1479,6 +1476,7 @@ function appLaunchEnv({ profileRoot, tokenFixture, webview2Args }) {
     WEBVIEW2_USER_DATA_FOLDER: path.join(profileRoot, "webview"),
     ARLET_E2E_TOKEN_URL: tokenFixture.url,
     ARLET_E2E_TOKEN_PUBKEY: tokenFixture.publicKey,
+    ARLET_E2E_UPDATER_URL: tokenFixture.updaterUrl,
     ARLET_E2E_MIN_VERSION_REFRESH_SECS: "1",
     ...BACKGROUND_ENV,
     ...(webview2Args && { ARLET_E2E_BROWSER_ARGS: webview2Args }),
@@ -2065,7 +2063,7 @@ async function runMandatoryUpdatePlayback({
   tokenFixture.setMinimumPolicy(makePolicy(DENIED_FLOORS));
   await sleep(1_100);
   await page.evaluate('location.hash = "#/settings"; return true;');
-  const updaterButton = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
+  const updaterButton = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled && node.getAttribute("aria-disabled") !== "true")`;
   const updaterReady = await waitFor(page, `Boolean(${updaterButton})`, 45_000);
   const refreshStarted = updaterReady
     ? await page.evaluate(`${updaterButton}?.click(); return true;`)
@@ -3314,6 +3312,243 @@ async function runRelaunchChecks({ check, tokenFixture, profileRoot }) {
       String(error?.message ?? error),
     );
   }
+  await runPlaylistSaveQuitChecks({ check, tokenFixture, profileRoot });
+}
+
+/** Quitting waits for a held playlist save, and a cut-off save is reported next start. */
+async function runPlaylistSaveQuitChecks({ check, tokenFixture, profileRoot }) {
+  const launchWithFixture = (body) =>
+    withIsolatedApp({ profileRoot, tokenFixture }, async ({ page, pid }) => {
+      if (!(await waitAcrossReload(page, APP_DOCUMENT, 30_000))) {
+        throw new Error("the app's own document never loaded");
+      }
+      await injectMusicFixture(page);
+      if (!(await reloadPage(page, FIXTURE_CONNECTED))) {
+        throw new Error("the app did not connect on the fixture");
+      }
+      return body({ page, pid });
+    });
+  const startHeldSave = async (page, name) => {
+    await fixtureCall(page, "reset");
+    await fixtureCall(page, "configure", [{ holdPlaylistAdd: true }]);
+    await fixtureCall(page, "seedQueue", [300]);
+    const toolbar =
+      (await openQueueDrawer(page)) &&
+      (await waitFor(
+        page,
+        `document.querySelector(".queue-drawer[data-state='open'] .queue-toolbar")`,
+        8000,
+      ));
+    await page.evaluate(
+      `document.querySelector(".queue-row")?.click(); return true;`,
+    );
+    const playing = await waitFor(
+      page,
+      `document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+      10_000,
+    );
+    await page.evaluate(`
+      [...document.querySelectorAll(".queue-toolbar button")]
+        .find((node) => node.textContent.trim() === "Save as playlist")?.click();
+      return true;`);
+    const offered = await waitFor(
+      page,
+      `document.querySelector(".playlist-dialog")?.textContent.includes("300 selected songs")`,
+      10_000,
+    );
+    const typed = await page.evaluate(`
+      const field = document.querySelector(".playlist-dialog-form input[type='text']");
+      if (!field) return false;
+      field.focus();
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set;
+      setter.call(field, ${JSON.stringify(name)});
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;`);
+    const submitted = await page.evaluate(`
+      const form = document.querySelector(".playlist-dialog-form");
+      if (!form) return false;
+      form.requestSubmit();
+      return true;`);
+    const held = await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__.snapshot().playlistAddHeld === 1`,
+      10_000,
+    );
+    return { toolbar, playing, offered, typed, submitted, held };
+  };
+
+  try {
+    const kept = await launchWithFixture(async ({ page, pid }) => {
+      try {
+        const started = await startHeldSave(page, "Quit While Saving");
+        await page.evaluate(`
+          const native = window.fetch;
+          window.__ARLET_E2E_QUIT_FETCH__ = native;
+          window.fetch = (input, init) => {
+            let command = "";
+            try {
+              const url = new URL(String(input?.url ?? input));
+              if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+            } catch {}
+            if (command === "quit_ready") {
+              window.__ARLET_E2E_QUIT_SNAPSHOT__ = window.__ARLET_E2E_MUSIC__.snapshot();
+              return new Promise((resolve) => setTimeout(() => resolve(native.call(window, input, init)), 2000));
+            }
+            return native.call(window, input, init);
+          };
+          return true;`);
+        void settle(page, "quit_app").catch(() => undefined);
+        const paused = await waitFor(
+          page,
+          `document.querySelector(".play-button")?.getAttribute("aria-label") === "Play"`,
+          5000,
+        );
+        await sleep(2200);
+        const heldStill = await page.evaluate(
+          `return window.__ARLET_E2E_MUSIC__.snapshot().playlistAddHeld;`,
+        );
+        await fixtureCall(page, "configure", [{ holdPlaylistAdd: false }]);
+        const released = await fixtureCall(page, "releasePlaylistAdd");
+        const savedAll = await waitFor(
+          page,
+          `window.__ARLET_E2E_QUIT_SNAPSHOT__?.playlistMutations.created[0]?.trackIds?.length === 300 && window.__ARLET_E2E_QUIT_SNAPSHOT__.playlistMutations.adds.length === 2`,
+          8000,
+        );
+        const exited = await waitUntil(() => !processAlive(pid), 15_000);
+        return {
+          ...started,
+          paused,
+          heldStill,
+          released,
+          savedAll,
+          exited,
+        };
+      } catch (error) {
+        return { error: String(error?.message ?? error) };
+      }
+    });
+    check(
+      "quitting waits for a held playlist save, pauses playback and sends every batch",
+      Boolean(kept?.toolbar) &&
+        kept.playing &&
+        kept.held &&
+        kept.paused &&
+        kept.heldStill === 1 &&
+        kept.released >= 1 &&
+        kept.savedAll &&
+        kept.exited,
+      kept,
+    );
+  } catch (error) {
+    throwIfInterrupted();
+    check(
+      "quitting waits for a held playlist save, pauses playback and sends every batch",
+      false,
+      String(error?.message ?? error),
+    );
+  }
+
+  try {
+    const limited = await launchWithFixture(async ({ page, pid }) => {
+      try {
+        const started = await startHeldSave(page, "Cut Off Save");
+        const askedAt = Date.now();
+        void settle(page, "quit_app").catch(() => undefined);
+        const exited = await waitUntil(() => !processAlive(pid), 18_000);
+        return { ...started, exited, elapsedMs: Date.now() - askedAt };
+      } catch (error) {
+        return { error: String(error?.message ?? error) };
+      }
+    });
+    check(
+      "a playlist save still held at the quit limit exits after ten seconds",
+      Boolean(limited?.held) &&
+        limited.exited &&
+        limited.elapsedMs >= 8000 &&
+        limited.elapsedMs <= 16000,
+      limited,
+    );
+  } catch (error) {
+    throwIfInterrupted();
+    check(
+      "a playlist save still held at the quit limit exits after ten seconds",
+      false,
+      String(error?.message ?? error),
+    );
+  }
+
+  try {
+    const noticed = await withIsolatedApp(
+      { profileRoot, tokenFixture },
+      async ({ page }) => {
+        const shell = await waitAcrossReload(page, APP_DOCUMENT, 30_000);
+        const toast = await waitFor(
+          page,
+          `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Arlet closed before a playlist save finished."))`,
+          10_000,
+        );
+        return { shell, toast };
+      },
+    );
+    check(
+      "a save cut off at the quit limit shows a notice at the next start",
+      Boolean(noticed?.shell) && noticed.toast,
+      noticed,
+    );
+  } catch (error) {
+    throwIfInterrupted();
+    check(
+      "a save cut off at the quit limit shows a notice at the next start",
+      false,
+      String(error?.message ?? error),
+    );
+  }
+
+  try {
+    const cancelled = await launchWithFixture(async ({ page, pid }) => {
+      try {
+        const started = await startHeldSave(page, "Cancelled Shutdown Save");
+        const answer = queryEndSession(pid);
+        await fixtureCall(page, "configure", [{ holdPlaylistAdd: false }]);
+        await fixtureCall(page, "releasePlaylistAdd");
+        const savedAll = await waitFor(
+          page,
+          `window.__ARLET_E2E_MUSIC__.snapshot().playlistMutations.created[0]?.trackIds?.length === 300`,
+          8000,
+        );
+        await sleep(500);
+        const notice = await settle(page, "take_playlist_save_notice");
+        return {
+          ...started,
+          answered: answer.answered,
+          elapsedMs: answer.elapsedMs,
+          savedAll,
+          noticeOk: notice.ok,
+          noticeValue: notice.value,
+          alive: processAlive(pid),
+        };
+      } catch (error) {
+        return { error: String(error?.message ?? error) };
+      }
+    });
+    check(
+      "a cancelled Windows shutdown clears its playlist save notice when the save finishes",
+      Boolean(cancelled?.held) &&
+        cancelled.answered &&
+        cancelled.savedAll &&
+        cancelled.noticeOk &&
+        cancelled.noticeValue === false &&
+        cancelled.alive,
+      cancelled,
+    );
+  } catch (error) {
+    throwIfInterrupted();
+    check(
+      "a cancelled Windows shutdown clears its playlist save notice when the save finishes",
+      false,
+      String(error?.message ?? error),
+    );
+  }
 }
 
 async function run() {
@@ -4072,6 +4307,106 @@ async function run() {
       notify: notify.error,
     });
 
+    // The updater plugin's page commands are gone; only the fixed Arlet commands remain.
+    const pluginUpdaterCheck = await settle(page, "plugin:updater|check");
+    const pluginUpdaterDownload = await settle(
+      page,
+      "plugin:updater|download",
+      {
+        rid: 1,
+        onEvent: 0,
+      },
+    );
+    const pluginUpdaterInstall = await settle(page, "plugin:updater|install", {
+      updateRid: 1,
+      bytesRid: 1,
+    });
+    const badUpdateChannel = await settle(page, "check_update", {
+      channel: "nightly",
+    });
+    check(
+      "updater plugin commands are refused and check_update takes only stable or beta",
+      !pluginUpdaterCheck.ok &&
+        !pluginUpdaterDownload.ok &&
+        !pluginUpdaterInstall.ok &&
+        !badUpdateChannel.ok &&
+        /channel/i.test(badUpdateChannel.error ?? ""),
+      {
+        check: pluginUpdaterCheck.error,
+        download: pluginUpdaterDownload.error,
+        install: pluginUpdaterInstall.error,
+        channel: badUpdateChannel.error,
+      },
+    );
+
+    // A page download is refused and permission requests are denied without a prompt.
+    const downloadDir = path.join(artifactDir, "downloads");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    let downloadControlled = true;
+    try {
+      await page.send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        downloadPath: downloadDir,
+        eventsEnabled: true,
+      });
+    } catch {
+      try {
+        await page.send("Page.setDownloadBehavior", {
+          behavior: "allow",
+          downloadPath: downloadDir,
+        });
+      } catch {
+        downloadControlled = false;
+      }
+    }
+    const downloadName = "arlet-e2e-refused-download.txt";
+    await page.evaluate(`
+      const blob = new Blob(["refused"], { type: "text/plain" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = ${JSON.stringify(downloadName)};
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      return true;`);
+    await sleep(1200);
+    const downloadedFile = fs.existsSync(path.join(downloadDir, downloadName));
+    fs.rmSync(downloadDir, { recursive: true, force: true });
+    const permissions = await page.evaluate(`
+      const timeout = (ms) => new Promise((resolve) => setTimeout(() => resolve("timeout"), ms));
+      const media = await Promise.race([
+        navigator.mediaDevices.getUserMedia({ audio: true }).then(() => "allowed", (error) => error?.name ?? "error"),
+        timeout(1500),
+      ]);
+      const geo = await Promise.race([
+        new Promise((resolve) => navigator.geolocation.getCurrentPosition(
+          () => resolve("allowed"),
+          (error) => resolve(error?.code === 1 ? "denied" : String(error?.message ?? "error")),
+        )),
+        timeout(1500),
+      ]);
+      const clipboard = await Promise.race([
+        navigator.clipboard?.readText
+          ? navigator.clipboard.readText().then(() => "allowed", (error) => error?.name ?? "error")
+          : Promise.resolve("unavailable"),
+        timeout(1500),
+      ]);
+      return { media, geo, clipboard };`);
+    check(
+      "main window refuses a page download and denies microphone and location requests",
+      downloadControlled &&
+        !downloadedFile &&
+        permissions.media === "NotAllowedError" &&
+        permissions.geo === "denied",
+      {
+        downloadControlled,
+        downloadedFile,
+        ...permissions,
+      },
+    );
+
     // 9. Library cache: legacy database readable, fixed commands work, and
     // the generic SQL plugin is gone from the webview.
     const legacy = await settle(page, "library_cache_read_section", {
@@ -4127,14 +4462,17 @@ async function run() {
     // column rule and dims only a band of the window (0.1.2).
     const backdrop = await page.evaluate(`
       const rect = document.querySelector(".playlist-dialog-backdrop")?.getBoundingClientRect();
-      return rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height, windowWidth: innerWidth, windowHeight: innerHeight } : null;`);
+      const titlebar = document.querySelector(".titlebar")?.getBoundingClientRect().height ?? 0;
+      return rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height, windowWidth: innerWidth, windowHeight: innerHeight, titlebarHeight: titlebar } : null;`);
     check(
-      "licenses dialog dims the whole window",
+      "licenses dialog dims the window below the title bar",
       Boolean(backdrop) &&
         backdrop.left === 0 &&
-        backdrop.top === 0 &&
+        backdrop.top === backdrop.titlebarHeight &&
         backdrop.width === backdrop.windowWidth &&
-        backdrop.height === backdrop.windowHeight,
+        Math.abs(
+          backdrop.height - (backdrop.windowHeight - backdrop.titlebarHeight),
+        ) <= 1,
       backdrop,
     );
 
@@ -4486,6 +4824,7 @@ async function run() {
 
     await page.evaluate(openReset);
     await waitFor(page, `document.querySelector("[role=alertdialog]")`, 5_000);
+    const updaterRequestsBeforeReset = hostedTokenFixture.updaterRequests;
     await page.evaluate(clickInDialog("Reset and restart"));
     // request_restart exits this process and starts a new one with the same
     // environment, so the debugging port comes back on the new webview.
@@ -4581,6 +4920,195 @@ async function run() {
         updateChecksOff,
       },
     );
+    const updaterRequestsAfterReset = hostedTokenFixture.updaterRequests;
+    check(
+      "the startup update check reads the loopback fixture feed",
+      updaterRequestsAfterReset > updaterRequestsBeforeReset &&
+        hostedTokenFixture.updaterVersion.length > 0,
+      {
+        before: updaterRequestsBeforeReset,
+        after: updaterRequestsAfterReset,
+        fixtureVersion: hostedTokenFixture.updaterVersion,
+      },
+    );
+
+    // Fake updater commands cover the error text and the download retry rules.
+    const updateCheckButton = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
+    const clickUpdateCheckNow = async () => {
+      if (!(await waitFor(page, updateCheckButton, 15_000))) return false;
+      await page.evaluate(`(${updateCheckButton})?.click(); return true;`);
+      return true;
+    };
+    await page.evaluate(`
+      const native = (window.__ARLET_E2E_UPDATER_ERROR_FETCH__ ??= window.fetch);
+      window.fetch = (input, init) => {
+        let command = "";
+        try {
+          const url = new URL(String(input?.url ?? input));
+          if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+        } catch {}
+        if (command === "check_update") {
+          return Promise.resolve(new Response(JSON.stringify("error sending request for url (https://github.com/BurntToasters/Arlet/releases/latest/download/latest-windows-x86_64.json)"), {
+            headers: { "Content-Type": "application/json", "Tauri-Response": "error" },
+          }));
+        }
+        return native.call(window, input, init);
+      };
+      return true;`);
+    const updateErrorClicked = await clickUpdateCheckNow();
+    const updateErrorShown = await waitFor(
+      page,
+      `document.querySelector(".update-status-error")`,
+      15_000,
+    );
+    const updateErrorText = await page.evaluate(
+      `return document.querySelector(".update-status")?.textContent?.trim() ?? "";`,
+    );
+    const updateErrorLogged = readTestLog().includes(
+      "error sending request for url (https://github.com/",
+    );
+    check(
+      "an update check failure is a short sentence and the address stays in the log",
+      updateErrorClicked &&
+        updateErrorShown &&
+        updateErrorText.includes("Couldn't check for updates.") &&
+        !/https?:|github/iu.test(updateErrorText) &&
+        updateErrorLogged,
+      {
+        updateErrorClicked,
+        updateErrorShown,
+        updateErrorText,
+        updateErrorLogged,
+      },
+    );
+    await page.evaluate(`
+      if (window.__ARLET_E2E_UPDATER_ERROR_FETCH__) {
+        window.fetch = window.__ARLET_E2E_UPDATER_ERROR_FETCH__;
+        delete window.__ARLET_E2E_UPDATER_ERROR_FETCH__;
+      }
+      return true;`);
+
+    await page.evaluate(`
+      const native = window.fetch;
+      const state = { native, mode: "signature", checks: 0, downloads: 0, installs: 0, restores: 0 };
+      window.__ARLET_E2E_UPDATER_FAKE__ = state;
+      const answer = (body, status) => Promise.resolve(new Response(JSON.stringify(body), {
+        headers: { "Content-Type": "application/json", "Tauri-Response": status },
+      }));
+      window.fetch = (input, init) => {
+        let command = "";
+        try {
+          const url = new URL(String(input?.url ?? input));
+          if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+        } catch {}
+        if (command === "check_update") {
+          state.checks += 1;
+          return answer({ rid: 999000001, currentVersion: "0.0.0", version: "999.0.0", body: "Fixture update", rawJson: {} }, "ok");
+        }
+        if (command === "download_update") {
+          state.downloads += 1;
+          if (state.mode === "signature") {
+            return answer("The signature verification failed", "error");
+          }
+          if (state.mode === "network" && state.downloads === 2) {
+            return answer("error decoding response body", "error");
+          }
+          return answer(999000002, "ok");
+        }
+        if (command === "install_update") {
+          state.installs += 1;
+          return answer("The resource id 1 is invalid", "error");
+        }
+        if (command === "restore_after_failed_update") {
+          state.restores += 1;
+          return native.call(window, input, init);
+        }
+        return native.call(window, input, init);
+      };
+      return true;`);
+    const updaterStubCounts = () =>
+      page.evaluate(`
+        const state = window.__ARLET_E2E_UPDATER_FAKE__;
+        return { checks: state?.checks ?? 0, downloads: state?.downloads ?? 0, installs: state?.installs ?? 0, restores: state?.restores ?? 0 };`);
+    const signatureClicked = await clickUpdateCheckNow();
+    const signatureErrorShown = await waitFor(
+      page,
+      `document.querySelector(".update-status-error")?.textContent.includes("Couldn't download version 999.0.0.")`,
+      15_000,
+    );
+    const afterSignature = await updaterStubCounts();
+    check(
+      "a signature failure is not retried and is reported without the raw error",
+      signatureClicked &&
+        signatureErrorShown &&
+        afterSignature.downloads === 1 &&
+        afterSignature.checks >= 1,
+      { signatureClicked, signatureErrorShown, ...afterSignature },
+    );
+
+    await page.evaluate(`
+      const state = window.__ARLET_E2E_UPDATER_FAKE__;
+      state.mode = "network";
+      state.checks = 0;
+      state.downloads = 0;
+      return true;`);
+    const retryClicked = await clickUpdateCheckNow();
+    const retryShown = await waitFor(
+      page,
+      `document.querySelector(".update-modal")?.textContent.includes("999.0.0")`,
+      20_000,
+    );
+    const afterRetry = await updaterStubCounts();
+    check(
+      "a cut-off update download is retried on the same check and becomes ready",
+      retryClicked &&
+        retryShown &&
+        afterRetry.checks >= 1 &&
+        afterRetry.downloads === 2,
+      { retryClicked, retryShown, ...afterRetry },
+    );
+
+    const installRecoveryClicked = await page.evaluate(`
+      const button = document.querySelector(".update-modal .primary-button");
+      button?.click();
+      return Boolean(button);`);
+    const recoveryErrorShown = await waitFor(
+      page,
+      `document.querySelector(".update-modal-error")?.textContent.includes("Failed to install update. The resource id 1 is invalid")`,
+      15_000,
+    );
+    const recoveryReady = await waitFor(
+      page,
+      `window.__ARLET_E2E_UPDATER_FAKE__?.checks >= 2 && window.__ARLET_E2E_UPDATER_FAKE__?.downloads >= 3 && window.__ARLET_E2E_UPDATER_FAKE__?.restores >= 1`,
+      15_000,
+    );
+    const afterRecovery = await updaterStubCounts();
+    check(
+      "a refused installer restores the window, keeps the error and downloads the update again",
+      installRecoveryClicked &&
+        recoveryErrorShown &&
+        recoveryReady &&
+        afterRecovery.installs === 1 &&
+        afterRecovery.checks === 2 &&
+        afterRecovery.downloads === 3 &&
+        afterRecovery.restores === 1,
+      {
+        installRecoveryClicked,
+        recoveryErrorShown,
+        recoveryReady,
+        ...afterRecovery,
+      },
+    );
+    await page.evaluate(`
+      const button = [...document.querySelectorAll(".update-modal button")]
+        .find((node) => node.textContent.trim() === "Later");
+      button?.click();
+      const state = window.__ARLET_E2E_UPDATER_FAKE__;
+      if (state) {
+        window.fetch = state.native;
+        delete window.__ARLET_E2E_UPDATER_FAKE__;
+      }
+      return true;`);
     await page.evaluate('location.hash = "#/home"; return true;');
 
     // Reset deleted the saved geometry, and the closing window (reset

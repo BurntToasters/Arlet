@@ -132,11 +132,22 @@ export async function linkedRoute(
   } else {
     return destination.route;
   }
+  const song =
+    destination.kind === "song"
+      ? destination.id
+      : destination.route.kind === "album"
+        ? destination.route.song
+        : undefined;
   if (destination.storefront) lookup.linkStorefront = destination.storefront;
   try {
     const { album } = await controller.resolveTrackNavigation(lookup);
     return album
-      ? { kind: "album", id: album.id, source: "catalog" }
+      ? {
+          kind: "album",
+          id: album.id,
+          source: "catalog",
+          ...(song ? { song } : {}),
+        }
       : undefined;
   } catch (error) {
     notFound(error);

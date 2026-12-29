@@ -132,7 +132,16 @@ export function appleDestinationOf(text: string): AppleDestination | undefined {
     return undefined;
   }
   if (type === "album" && DIGITS.test(id)) {
-    return { ...to({ kind: "album", id, source: "catalog" }), ...from };
+    const song = url.searchParams.get("i") ?? "";
+    return {
+      ...to({
+        kind: "album",
+        id,
+        source: "catalog",
+        ...(DIGITS.test(song) ? { song } : {}),
+      }),
+      ...from,
+    };
   }
   if (type === "artist" && DIGITS.test(id)) {
     return to({ kind: "artist", id, source: "catalog" });

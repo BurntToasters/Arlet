@@ -29,11 +29,13 @@ import {
   useAppSlices,
 } from "../app/context.tsx";
 import {
+  addRecentSearch,
   libraryDetailKey,
   setUiState,
   wasSignedIn,
   type RuntimeAppState,
 } from "../state.ts";
+import { isAppleLinkText } from "../musickit/apple-link.ts";
 import { openSupportPage } from "../platform/support.ts";
 import { openSearch } from "../app/open-search.ts";
 import { reportActionError, reportNotice } from "./action-errors.ts";
@@ -367,7 +369,9 @@ export function Sidebar(): JSX.Element {
 
   const submitSearch = (event: TargetedEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    navigate({ kind: "search", query: query.trim() });
+    const trimmed = query.trim();
+    navigate({ kind: "search", query: trimmed });
+    if (trimmed && !isAppleLinkText(trimmed)) addRecentSearch(trimmed);
   };
 
   const renderItem = (item: NavItem): JSX.Element => {

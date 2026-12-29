@@ -2,6 +2,7 @@ import { CircleAlert } from "lucide-preact";
 import type { JSX } from "preact";
 import { useAppController, useAppSlices } from "../app/context.tsx";
 import { reportActionError } from "./action-errors.ts";
+import { requestSignOut } from "./SignOutDialog.tsx";
 
 /**
  * Apple rejected the saved sign-in, usually after an Apple ID password change.
@@ -44,7 +45,7 @@ export function SessionExpiredNotice(): JSX.Element | null {
           className="secondary-button"
           type="button"
           disabled={pending}
-          onClick={() => void controller.signOut().catch(reportActionError)}
+          onClick={requestSignOut}
         >
           Sign out
         </button>

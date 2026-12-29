@@ -60,6 +60,25 @@ const CANNOT_OPEN_LINK =
   "Arlet can't open this link. Try a link to a song, album, artist, playlist, or station.";
 const SONG_NOT_FOUND = "Arlet couldn't find the album for this song link.";
 
+/** True while the current history entry came from typing in the box. */
+function isTypedSearchEntry(): boolean {
+  const state = window.history.state as Record<string, unknown> | null;
+  return state?.arletSearchEntry === "typed";
+}
+
+/** Marks the current entry as typed, or as a confirmed search. */
+function setSearchEntryTyped(typed: boolean): void {
+  const state = (window.history.state ?? {}) as Record<string, unknown>;
+  if (typed) {
+    window.history.replaceState({ ...state, arletSearchEntry: "typed" }, "");
+    return;
+  }
+  if (!("arletSearchEntry" in state)) return;
+  const rest = { ...state };
+  delete rest.arletSearchEntry;
+  window.history.replaceState(rest, "");
+}
+
 export function SearchView(): JSX.Element {
   const state = useAppSlices("auth", "initialization", "navigation", "search");
   const controller = useAppController();
@@ -74,6 +93,7 @@ export function SearchView(): JSX.Element {
   const [activeIndex, setActiveIndex] = useState(-1);
   const debounceTimer = useRef<number | undefined>(undefined);
   const suggestTimer = useRef<number | undefined>(undefined);
+  const pendingEntryTyped = useRef(false);
   // The term the last search ran for, so picking a suggestion does not
   // schedule the same search again after the debounce.
   const lastSearched = useRef("");
@@ -112,16 +132,24 @@ export function SearchView(): JSX.Element {
   const trimmedTerm = term.trim();
   const linkText = isAppleLinkText(trimmedTerm);
   const suggesting = source === "catalog" && canPlay;
+  const searching = state.search.status === "loading";
+  const stale = searching && total > 0;
   const groupsContext: SearchGroupsContext = {
     groups,
     source,
     canPlay,
+    stale,
     controller,
   };
 
   const remember = useCallback((value: string): void => {
     if (!mayBecomeAppleLink(value)) earlier.current = value;
   }, []);
+
+  const saveCurrentTerm = (): void => {
+    const { query } = getState().search;
+    if (query && !isAppleLinkText(query)) addRecentSearch(query);
+  };
 
   const cancelLink = useCallback((): void => {
     linkRequest.current += 1;
@@ -140,7 +168,7 @@ export function SearchView(): JSX.Element {
     setTerm(trimmed);
     setPopupOpen(false);
     setActiveIndex(-1);
-    if (trimmed) addRecentSearch(trimmed);
+    if (trimmed && !isAppleLinkText(trimmed)) addRecentSearch(trimmed);
     if (debounceTimer.current !== undefined) {
       window.clearTimeout(debounceTimer.current);
     }
@@ -153,11 +181,11 @@ export function SearchView(): JSX.Element {
       held.catalog.status !== "error" &&
       held.library.status !== "error";
     ownQuery.current = trimmed;
-    // An empty Search entry is replaced, as typing replaces it.
-    router.navigate(
-      { kind: "search", query: trimmed },
-      !routeQuery || !trimmed,
-    );
+    // Enter or a pick replaces an entry made by typing; an empty entry is
+    // replaced as before.
+    const replace = isTypedSearchEntry() || !routeQuery || !trimmed;
+    router.navigate({ kind: "search", query: trimmed }, replace);
+    if (replace) setSearchEntryTyped(false);
     if (!repeat) void controller.search(trimmed);
   };
 
@@ -172,6 +200,33 @@ export function SearchView(): JSX.Element {
       }
       ownQuery.current = value;
       router.navigate({ kind: "search", query: value }, true);
+    },
+    [router],
+  );
+
+  // Typing over a confirmed search adds one entry, then replaces that entry
+  // until the search is confirmed or cleared.
+  const showTypedInRoute = useCallback(
+    (value: string): void => {
+      if (
+        ownQuery.current === value ||
+        parseRoute(window.location.hash).kind !== "search"
+      ) {
+        return;
+      }
+      const current = parseRoute(window.location.hash);
+      const currentQuery = current.kind === "search" ? current.query : "";
+      const typed = isTypedSearchEntry();
+      const confirmedSearch = !typed && currentQuery !== "";
+      ownQuery.current = value;
+      if (!confirmedSearch) {
+        router.navigate({ kind: "search", query: value }, true);
+        setSearchEntryTyped(true);
+        return;
+      }
+      if (value === "") window.location.hash = "#/search";
+      else router.navigate({ kind: "search", query: value }, false);
+      pendingEntryTyped.current = true;
     },
     [router],
   );
@@ -357,7 +412,11 @@ export function SearchView(): JSX.Element {
         });
         return;
       }
-      const display = displayFor(suggestion.item);
+      const item = suggestion.item;
+      const display = displayFor(item);
+      const cannotPlay =
+        (item.kind === "songs" || item.kind === "stations") &&
+        playItem(item) === undefined;
       popupOptions.push({
         id,
         label: display.title,
@@ -366,8 +425,9 @@ export function SearchView(): JSX.Element {
             ? display.kindLabel
             : `${display.kindLabel} · ${display.subtitle}`,
         artwork: display.artwork,
-        mediaKind: suggestion.item.kind,
-        run: () => openItem(suggestion.item),
+        mediaKind: item.kind,
+        disabled: cannotPlay,
+        run: () => openItem(item),
       });
     });
   }
@@ -379,6 +439,29 @@ export function SearchView(): JSX.Element {
       state.search.suggestions.term !== trimmedTerm);
   const popupVisible = popupOpen && popupOptions.length > 0;
   const activeOption = popupVisible ? popupOptions[activeIndex] : undefined;
+
+  const confirmTypedPick = (): void => {
+    if (!isTypedSearchEntry()) return;
+    const value = trimmedTerm;
+    if (!value || isAppleLinkText(value)) return;
+    const current = parseRoute(window.location.hash);
+    if (current.kind !== "search") return;
+    ownQuery.current = value;
+    router.navigate({ kind: "search", query: value }, true);
+    setSearchEntryTyped(false);
+  };
+
+  const selectOption = (index: number): void => {
+    const option = popupOptions[index];
+    if (!option || option.disabled) return;
+    if (option.mediaKind !== undefined) {
+      confirmTypedPick();
+      saveCurrentTerm();
+    }
+    setPopupOpen(false);
+    setActiveIndex(-1);
+    option.run();
+  };
 
   // Declared before the debounce, which must see what this searched.
   useEffect(() => {
@@ -410,6 +493,13 @@ export function SearchView(): JSX.Element {
     }
   }, [routeQuery, controller, cancelLink, openLink, remember, showInRoute]);
 
+  // A pushed entry gets its typed mark once the router has named it.
+  useEffect(() => {
+    if (!pendingEntryTyped.current) return;
+    pendingEntryTyped.current = false;
+    setSearchEntryTyped(true);
+  }, [routeQuery, expanded]);
+
   // A search sent while Apple Music was starting, or before sign-in, runs once
   // it can. Declared after the effect above, so the first search is not doubled.
   const termRef = useRef(term);
@@ -431,12 +521,33 @@ export function SearchView(): JSX.Element {
     showInRoute(value);
   }, [canPlay, authorizationPending, controller, showInRoute]);
 
+  // A reset account scope, such as Sign in again, leaves the box term with
+  // no results; ask again once the account can search.
+  useEffect(() => {
+    if (!canPlay || authorizationPending) return;
+    if (state.search.status !== "idle") return;
+    const value = termRef.current.trim();
+    if (!value || isAppleLinkText(value)) return;
+    const live = getState().search;
+    if (live.status !== "idle") return;
+    window.clearTimeout(debounceTimer.current);
+    lastSearched.current = value;
+    void controller.search(value);
+    showInRoute(value);
+  }, [
+    canPlay,
+    authorizationPending,
+    state.search.status,
+    controller,
+    showInRoute,
+  ]);
+
   useEffect(() => {
     const value = term.trim();
     if (!value) {
       lastSearched.current = "";
       remember("");
-      showInRoute("");
+      showTypedInRoute("");
       return undefined;
     }
     if (value === lastSearched.current || isAppleLinkText(value)) {
@@ -446,14 +557,14 @@ export function SearchView(): JSX.Element {
       lastSearched.current = value;
       remember(value);
       void controller.search(value);
-      showInRoute(value);
+      showTypedInRoute(value);
     }, SEARCH_DELAY_MS);
     return () => {
       if (debounceTimer.current !== undefined) {
         window.clearTimeout(debounceTimer.current);
       }
     };
-  }, [term, controller, remember, showInRoute]);
+  }, [term, controller, remember, showTypedInRoute]);
 
   useEffect(() => {
     if (
@@ -552,7 +663,7 @@ export function SearchView(): JSX.Element {
       setActiveIndex(-1);
     } else if (event.key === "Enter" && activeOption) {
       event.preventDefault();
-      activeOption.run();
+      selectOption(activeIndex);
     } else if (
       event.key === "Delete" &&
       activeOption?.recentTerm !== undefined
@@ -576,7 +687,13 @@ export function SearchView(): JSX.Element {
   const top = source === "catalog" ? groups.top : undefined;
   const topDisplay = top ? displayFor(top) : undefined;
   const authorized = state.auth.status === "authorized";
-  const countLabel = `${total} ${total === 1 ? "result" : "results"}`;
+  const hasMore = SEARCH_GROUP_KINDS.some((kind) => {
+    const paging = groups.paging[kind];
+    return paging !== undefined && paging.status !== "done";
+  });
+  const countLabel = `${total}${hasMore ? "+" : ""} ${total === 1 ? "result" : "results"}`;
+  const noMatches =
+    state.search.query !== "" && state.search.status === "success";
   // Cleared while loading, so an unchanged count is announced again.
   const announcement =
     authorized && state.search.status === "success" && state.search.query
@@ -667,7 +784,7 @@ export function SearchView(): JSX.Element {
               lastSearched.current = "";
               setTerm("");
               setActiveIndex(-1);
-              showInRoute("");
+              showTypedInRoute("");
               void controller.search("");
               inputRef.current?.focus();
             }}
@@ -685,7 +802,8 @@ export function SearchView(): JSX.Element {
           options={popupOptions}
           activeIndex={activeIndex}
           stale={suggestionsStale}
-          onSelect={(index) => popupOptions[index]?.run()}
+          announceCount={suggesting && popupOpen && trimmedTerm !== ""}
+          onSelect={selectOption}
           onRemoveRecent={(recent) => {
             removeRecentSearch(recent);
             setActiveIndex(-1);
@@ -734,6 +852,18 @@ export function SearchView(): JSX.Element {
             role="tabpanel"
             tabIndex={0}
             aria-labelledby={`search-source-tab-${source}`}
+            aria-busy={searching ? "true" : undefined}
+            onClick={(event) => {
+              const target = event.target;
+              if (!(target instanceof Element)) return;
+              if (
+                target.closest(
+                  "button.search-row, .home-discovery-card, button.search-tile, a.search-tile, .card-action-play",
+                )
+              ) {
+                saveCurrentTerm();
+              }
+            }}
           >
             {openingLink ? (
               <div className="search-feedback" role="status">
@@ -762,7 +892,7 @@ export function SearchView(): JSX.Element {
                   </button>
                 }
               />
-            ) : state.search.status === "loading" ? (
+            ) : searching && total === 0 ? (
               <div className="search-feedback" role="status">
                 <LoaderCircle className="spin" size={22} />{" "}
                 {source === "library"
@@ -772,22 +902,22 @@ export function SearchView(): JSX.Element {
             ) : total === 0 ? (
               <EmptyState
                 icon={SearchIcon}
-                // Only a search that ran can have no matches.
+                // Only a search that succeeded can have no matches.
                 title={
-                  state.search.query
+                  noMatches
                     ? "No matches"
                     : source === "library"
                       ? "Search your library"
                       : "Search Apple Music"
                 }
                 description={
-                  state.search.query
+                  noMatches
                     ? `We couldn't find anything for “${state.search.query}”. Try another search.`
                     : "Find a song, artist, album, or playlist."
                 }
                 compact
               />
-            ) : expanded && source === "catalog" ? (
+            ) : expanded && !stale ? (
               <SeeAllView
                 key={expanded}
                 ctx={groupsContext}
@@ -797,7 +927,10 @@ export function SearchView(): JSX.Element {
                 }
               />
             ) : (
-              <div className="search-groups">
+              <div
+                className={stale ? "search-groups is-stale" : "search-groups"}
+                aria-busy={stale ? "true" : undefined}
+              >
                 {groupError ? (
                   <p className="library-stale-note" role="status">
                     Refresh failed. Some{" "}

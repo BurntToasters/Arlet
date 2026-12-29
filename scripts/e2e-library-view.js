@@ -56,7 +56,13 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import {
+  answerQueueQuestion,
+  fixtureCall,
+  openQueueDrawer,
+  sleep,
+  waitFor,
+} from "./e2e-helpers.js";
 import { reloadHeld } from "./e2e-account-session.js";
 
 const STORAGE_KEY = "arlet.library.view.v1";
@@ -556,6 +562,41 @@ async function ratingWithoutFavorites(page) {
 // A filtered, part-folded playlist page, left for a playlist and reached again.
 async function checkRemembered(page, record) {
   const folder = `document.querySelector('.playlist-folder-heading[data-context-id="${FOLDER_ID}"]')`;
+  await applyControls(page, {});
+  await waitFor(
+    page,
+    `${folder}?.getAttribute("aria-expanded") === "true"`,
+    5000,
+  );
+  await page.evaluate(`${folder}?.click(); return true;`);
+  const closedBefore = await waitFor(
+    page,
+    `${folder}?.getAttribute("aria-expanded") === "false"`,
+    5000,
+  );
+  await applyControls(page, { text: "sunday" });
+  const filteredOpen = await waitFor(
+    page,
+    `${folder}?.getAttribute("aria-expanded") === "true" && document.querySelector('.playlist-tree [data-context-id="lv-pl-01"]') !== null`,
+    8000,
+  );
+  await applyControls(page, {});
+  const restoredClosed = await waitFor(
+    page,
+    `${folder}?.getAttribute("aria-expanded") === "false" && !document.querySelector('.playlist-tree [data-context-id="lv-pl-01"]')`,
+    8000,
+  );
+  record(
+    "a filter opens a closed folder with a match, and clearing it restores the closed folder",
+    closedBefore && filteredOpen && restoredClosed,
+    { closedBefore, filteredOpen, restoredClosed },
+  );
+  await page.evaluate(`${folder}?.click(); return true;`);
+  await waitFor(
+    page,
+    `${folder}?.getAttribute("aria-expanded") === "true"`,
+    5000,
+  );
   await expectView(page, "playlists", { sort: "default", text: "sunday" });
   await page.evaluate(`${folder}?.click(); return true;`);
   await page.evaluate(
@@ -658,6 +699,593 @@ async function checkLoadMoreFocus(page, record) {
     { busy, moved, held, focus, pages },
   );
   await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+}
+
+// Focus stays on a grid card when the list turns virtual and when a resize
+// changes the column count; a resize never steals focus from elsewhere.
+async function checkVirtualFocus(page, record) {
+  await clearCachedSection(page, "albums");
+  await reloadApp(page);
+  await startFixture(page);
+  await page.evaluate(
+    `localStorage.removeItem(${q(STORAGE_KEY)}); return true;`,
+  );
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  try {
+    await openSection(page, "albums");
+    await waitFor(
+      page,
+      "document.querySelectorAll('section[aria-label=\"Albums\"] .library-card').length >= 100",
+      15_000,
+    );
+    const album60 = albumId(60);
+    const focused60 = await page.evaluate(`
+      const card = document.querySelector('section[aria-label="Albums"] [data-context-id="${album60}"] .library-card');
+      if (!card) return false;
+      card.focus();
+      return document.activeElement === card;`);
+    const more = `(() => {
+      const button = document.querySelector(".library-load-more");
+      if (!button) return false;
+      button.click();
+      return true;
+    })()`;
+    await page.evaluate(more);
+    await waitFor(
+      page,
+      "document.querySelectorAll('section[aria-label=\"Albums\"] .library-card').length >= 200",
+      15_000,
+    );
+    await page.evaluate(more);
+    const virtualized = await waitFor(
+      page,
+      `document.querySelector('section[aria-label="Albums"] [aria-posinset]')?.getAttribute('aria-setsize') === "250"`,
+      15_000,
+    );
+    await sleep(400);
+    const afterCross = await page.evaluate(`
+      const active = document.activeElement;
+      const owner = active?.closest("[data-context-id]");
+      return {
+        id: owner?.getAttribute("data-context-id") ?? null,
+        isCard: active?.classList.contains("library-card") ?? false,
+      };`);
+    record(
+      "a grid card keeps focus when loading turns the grid virtual at 200 items",
+      focused60 &&
+        virtualized &&
+        afterCross.id === album60 &&
+        afterCross.isCard,
+      { focused60, virtualized, afterCross },
+    );
+
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 1000,
+      height: 700,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(page, "window.innerWidth === 1000", 3000);
+    await sleep(250);
+    const before = await page.evaluate(`
+      const card = document.querySelector('section[aria-label="Albums"] [aria-posinset="6"] .library-card') ??
+        document.querySelector('section[aria-label="Albums"] .library-card');
+      if (!card) return null;
+      card.focus();
+      const owner = card.closest("[data-context-id]");
+      return {
+        id: owner?.getAttribute("data-context-id") ?? null,
+        focused: document.activeElement === card,
+      };`);
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 760,
+      height: 700,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(page, "window.innerWidth === 760", 3000);
+    await sleep(500);
+    const afterResize = await page.evaluate(`
+      const active = document.activeElement;
+      const owner = active?.closest("[data-context-id]");
+      return {
+        id: owner?.getAttribute("data-context-id") ?? null,
+        isCard: active?.classList.contains("library-card") ?? false,
+      };`);
+    const headingFocused = await page.evaluate(`
+      const heading = document.querySelector(".library-heading h1");
+      heading?.focus();
+      return document.activeElement === heading;`);
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 1000,
+      height: 700,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(page, "window.innerWidth === 1000", 3000);
+    await sleep(400);
+    const headingStays = await page.evaluate(
+      `return document.activeElement === document.querySelector(".library-heading h1");`,
+    );
+    record(
+      "a column change keeps focus on the same grid card and leaves other focus alone",
+      Boolean(before?.focused) &&
+        afterResize.id === before?.id &&
+        afterResize.isCard &&
+        headingFocused &&
+        headingStays,
+      { before, afterResize, headingFocused, headingStays },
+    );
+  } finally {
+    await page
+      .send("Emulation.clearDeviceMetricsOverride", {})
+      .catch(() => undefined);
+  }
+}
+
+// Arrow keys move by song row, and the list has one Tab stop.
+async function checkSongRowKeys(page, record) {
+  await clearCachedSection(page, "songs");
+  await reloadApp(page);
+  await startFixture(page);
+  await page.evaluate(
+    `localStorage.removeItem(${q(STORAGE_KEY)}); return true;`,
+  );
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await openSection(page, "songs");
+  await waitFor(
+    page,
+    "document.querySelector('.library-track-list .song-row-shell')",
+    15_000,
+  );
+  await waitFor(page, `document.querySelector(".library-load-more")`, 8000);
+  await page.evaluate(
+    `document.querySelector(".library-load-more")?.click(); return true;`,
+  );
+  await waitFor(
+    page,
+    "document.querySelectorAll('.library-track-list li[aria-posinset]').length >= 120",
+    15_000,
+  );
+  const focused = `(() => {
+    const active = document.activeElement;
+    const row = active?.closest("li[aria-posinset]");
+    return {
+      posinset: Number(row?.getAttribute("aria-posinset") ?? 0),
+      role: active?.getAttribute("data-row-control") ?? null,
+      inList: Boolean(row),
+    };
+  })()`;
+  const press = async (key, options = {}) => {
+    const before = await page.evaluate(focused);
+    const event = `(() => {
+      const active = document.activeElement;
+      return active?.dispatchEvent(new KeyboardEvent("keydown", {
+        key: ${q(key)},
+        bubbles: true,
+        cancelable: true,
+        shiftKey: ${Boolean(options.shiftKey)},
+      }));
+    })()`;
+    const result = await page.evaluate(event);
+    await sleep(40);
+    return { before, result, after: await page.evaluate(focused) };
+  };
+  await page.evaluate(`
+    document.querySelector('.library-track-list li[aria-posinset="1"] [data-row-control="play"]')?.focus();
+    return true;`);
+  const first = await page.evaluate(focused);
+  const downs = [];
+  for (let step = 0; step < 3; step += 1) downs.push(await press("ArrowDown"));
+  const downOk =
+    first.posinset === 1 &&
+    first.role === "play" &&
+    downs.every(
+      (item, index) =>
+        item.after.posinset === index + 2 && item.after.role === "play",
+    );
+  const right = await press("ArrowRight");
+  const rightAgain = await press("ArrowRight");
+  const left = await press("ArrowLeft");
+  const home = await press("Home");
+  const backToPlay = await press("ArrowLeft");
+  const end = await press("End");
+  const shift = await press("ArrowDown", { shiftKey: true });
+  const tabStops = await page.evaluate(`
+    return [...document.querySelectorAll(".library-track-list li .song-row-shell button")]
+      .filter((button) => button.tabIndex === 0)
+      .map((button) => ({
+        row: Number(button.closest("li")?.getAttribute("aria-posinset") ?? 0),
+        role: button.getAttribute("data-row-control"),
+      }));`);
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "Tab",
+    code: "Tab",
+    windowsVirtualKeyCode: 9,
+  });
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Tab",
+    code: "Tab",
+    windowsVirtualKeyCode: 9,
+  });
+  await sleep(100);
+  const tabLeft = await page.evaluate(
+    "return !document.activeElement?.closest('.library-track-list');",
+  );
+  record(
+    "arrow keys move between song rows and controls, one row is in the Tab order, Shift+arrows stay put",
+    downOk &&
+      right.after.role === "next" &&
+      right.after.posinset === 4 &&
+      rightAgain.after.role === "more" &&
+      left.after.role === "next" &&
+      home.after.posinset === 1 &&
+      home.after.role === "next" &&
+      backToPlay.after.posinset === 1 &&
+      backToPlay.after.role === "play" &&
+      end.after.posinset === 120 &&
+      end.after.role === "play" &&
+      shift.after.posinset === 120 &&
+      shift.result === true &&
+      tabStops.length === 1 &&
+      tabStops[0]?.row === 120 &&
+      tabStops[0]?.role === "play" &&
+      tabLeft,
+    {
+      first,
+      downs,
+      right,
+      rightAgain,
+      left,
+      home,
+      backToPlay,
+      end,
+      shift,
+      tabStops,
+      tabLeft,
+    },
+  );
+}
+
+// A row named in an album link is revealed and marked briefly, and focus
+// stays on the page heading.
+async function checkSongReveal(page, record) {
+  await reloadApp(page);
+  await startFixture(page);
+  await page.evaluate(
+    `localStorage.removeItem(${q(STORAGE_KEY)}); return true;`,
+  );
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  try {
+    const playingBefore = (await snapshot(page)).transitions.length;
+    await page.evaluate(
+      `location.hash = "#/album/album-1?song=album-d"; return true;`,
+    );
+    const laterShown = await waitFor(
+      page,
+      `location.hash === "#/album/album-1?song=album-d" &&
+        document.querySelector('.library-track-list [data-context-id="album-d"]')
+          ?.closest(".song-row-shell")?.getAttribute("data-revealed") === "true"`,
+      15_000,
+    );
+    const later = await page.evaluate(`
+      const shell = document.querySelector('.library-track-list [data-context-id="album-d"]')?.closest(".song-row-shell");
+      const row = shell?.closest("li");
+      const view = document.querySelector(".content-scroll")?.getBoundingClientRect();
+      const box = row?.getBoundingClientRect();
+      const active = document.activeElement;
+      return {
+        marked: shell?.classList.contains("is-revealed") ?? false,
+        inView: Boolean(box && view && box.top < view.bottom && box.bottom > view.top),
+        activeTag: active?.tagName ?? null,
+        activeText: active?.textContent?.trim().slice(0, 60) ?? null,
+      };`);
+    const playing = (await snapshot(page)).transitions
+      .slice(playingBefore)
+      .some((item) =>
+        ["play", "selectIndex", "playNext", "playLater"].includes(item.type),
+      );
+    await sleep(2800);
+    const cleared = await page.evaluate(
+      `return document.querySelector('.library-track-list [data-context-id="album-d"]')
+        ?.closest(".song-row-shell")?.hasAttribute("data-revealed") === false;`,
+    );
+    record(
+      "a song link reveals and briefly marks its row on a later page, without playing",
+      laterShown &&
+        later.marked &&
+        later.inView &&
+        later.activeTag === "H1" &&
+        !playing &&
+        cleared,
+      { laterShown, later, playing, cleared },
+    );
+
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 1000,
+      height: 360,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(page, "window.innerWidth === 1000", 3000);
+    // Load the album once so the second visit has its rows at once, then
+    // leave the page scrolled before opening the song link.
+    await page.evaluate(
+      `location.hash = "#/album/album-polish?source=catalog"; return true;`,
+    );
+    await waitFor(
+      page,
+      `document.querySelector(".library-detail-hero h1")?.textContent === "Polish Fixture Album" && document.querySelectorAll(".library-disc").length >= 2`,
+      15_000,
+    );
+    await sleep(200);
+    await page.evaluate(`
+      const scroller = document.querySelector(".content-scroll");
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      return true;`);
+    await sleep(100);
+    await page.evaluate(
+      `location.hash = "#/album/album-polish?source=catalog&song=polish-d2-t2"; return true;`,
+    );
+    const discShown = await waitFor(
+      page,
+      `location.hash.includes("song=polish-d2-t2") &&
+        document.querySelectorAll(".library-disc").length >= 2 &&
+        document.querySelector('.library-track-list [data-context-id="polish-d2-t2"]')
+          ?.closest(".song-row-shell")?.getAttribute("data-revealed") === "true"`,
+      15_000,
+    );
+    const disc = await page.evaluate(`
+      const shell = document.querySelector('.library-track-list [data-context-id="polish-d2-t2"]')?.closest(".song-row-shell");
+      const row = shell?.closest("li");
+      const scroller = document.querySelector(".content-scroll");
+      const view = scroller?.getBoundingClientRect();
+      const box = row?.getBoundingClientRect();
+      return {
+        marked: shell?.getAttribute("data-revealed") === "true",
+        inView: Boolean(box && view && box.top >= view.top - 1 && box.bottom <= view.bottom + 1),
+        scrollTop: scroller?.scrollTop ?? 0,
+        activeTag: document.activeElement?.tagName ?? null,
+      };`);
+    record(
+      "an album link reveals a song on a later disc after the page scroll reset and keeps heading focus",
+      discShown &&
+        disc.marked &&
+        disc.inView &&
+        disc.scrollTop > 0 &&
+        disc.activeTag === "H1",
+      { discShown, disc },
+    );
+  } finally {
+    await page
+      .send("Emulation.clearDeviceMetricsOverride", {})
+      .catch(() => undefined);
+  }
+}
+
+// Playing an unfiltered, unsorted Songs row uses the whole library list.
+async function checkPlayLibrarySongs(page, record) {
+  await clearCachedSection(page, "songs");
+  await reloadApp(page);
+  await startFixture(page);
+  await page.evaluate(
+    `localStorage.removeItem(${q(STORAGE_KEY)}); return true;`,
+  );
+  await openSection(page, "songs");
+  await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-list .song-row-shell").length >= 100`,
+    15_000,
+  );
+  const clickSong = async (id) => {
+    await page.evaluate(`
+      document.querySelector('.library-track-list .song-row-shell[data-context-id="${id}"] [data-row-play]')?.click();
+      return true;`);
+    if (
+      await waitFor(
+        page,
+        `document.querySelector(".queue-choice-dialog")`,
+        1500,
+      )
+    ) {
+      await answerQueueQuestion(page, "Clear");
+    }
+  };
+  const queueIds = () =>
+    page.evaluate(
+      `return window.__ARLET_E2E_MUSIC__.snapshot().queue.items.map((item) => item.id);`,
+    );
+  const restCount = `(() => {
+    const note = document.querySelector(".queue-rest-note")?.textContent ?? "";
+    const match = /([0-9,]+) more songs?/.exec(note);
+    return match ? Number(match[1].replace(/,/g, "")) : 0;
+  })()`;
+  const allSongs = Array.from({ length: 120 }, (_, index) => songId(index));
+  const initialSongs = allSongs.slice(0, 100);
+  const expectedTail = allSongs.slice(100);
+  const closeDrawer = async () => {
+    await page.evaluate(`
+      const drawer = document.querySelector(".queue-drawer");
+      if (drawer?.getAttribute("data-state") === "open") {
+        document.querySelector('button[aria-label="Toggle Playing Next"]')?.click();
+      }
+      return true;`);
+    await waitFor(
+      page,
+      `document.querySelector(".queue-drawer")?.getAttribute("data-state") !== "open"`,
+      3000,
+    );
+  };
+
+  const startTop = await page.evaluate(
+    `return document.querySelector(".content-scroll")?.scrollTop ?? 0;`,
+  );
+  await clickSong(songId(0));
+  const offStarted = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === ${q(songId(0))}`,
+    15_000,
+  );
+  const heldOff = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.items.length === 100`,
+    15_000,
+  );
+  await openQueueDrawer(page);
+  const waitingOff = await waitFor(page, `${restCount} === 20`, 8000);
+  const initialOff = await queueIds();
+  const offInitial =
+    heldOff && waitingOff && sameList(initialOff, initialSongs);
+  await page.evaluate(`
+    const instance = window.MusicKit.getInstance();
+    await instance.changeToMediaAtIndex(90);
+    return true;`);
+  const drainedOff = await waitFor(
+    page,
+    `(() => {
+      const ids = window.__ARLET_E2E_MUSIC__.snapshot().queue.items.map((item) => item.id);
+      return ids.length === 120 && ${restCount} === 0;
+    })()`,
+    15_000,
+  );
+  const offIds = await queueIds();
+  const offOrder = sameList(offIds, allSongs);
+  await page.evaluate(`
+    const instance = window.MusicKit.getInstance();
+    await instance.changeToMediaAtIndex(99);
+    return true;`);
+  const at100 = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === ${q(songId(99))}`,
+    8000,
+  );
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Next song"]')?.click(); return true;`,
+  );
+  const at101 = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === ${q(songId(100))}`,
+    8000,
+  );
+  await page.evaluate(`
+    const instance = window.MusicKit.getInstance();
+    await instance.changeToMediaAtIndex(119);
+    return true;`);
+  const at120 = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === ${q(songId(119))}`,
+    8000,
+  );
+  const offOk =
+    startTop === 0 &&
+    offStarted &&
+    offInitial &&
+    drainedOff &&
+    offOrder &&
+    at100 &&
+    at101 &&
+    at120;
+
+  const shuffle = `document.querySelector('button[aria-label="Toggle shuffle"]')`;
+  await page.evaluate(`${shuffle}?.click(); return true;`);
+  const shuffleOn = await waitFor(
+    page,
+    `${shuffle}?.getAttribute("aria-pressed") === "true"`,
+    5000,
+  );
+  const markOn = (await snapshot(page)).transitions.length;
+  await clickSong(songId(0));
+  const onStarted = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${markOn}).some((item) => item.type === "play") &&
+      window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === ${q(songId(0))}`,
+    15_000,
+  );
+  await openQueueDrawer(page);
+  const onSettled = await waitFor(
+    page,
+    `(() => {
+      const ids = window.__ARLET_E2E_MUSIC__.snapshot().queue.items.map((item) => item.id);
+      return ids.length >= 100 && ids.length + ${restCount} === 120;
+    })()`,
+    15_000,
+  );
+  const onIds = await queueIds();
+  const onRest = await page.evaluate(`return ${restCount};`);
+  const onOk =
+    shuffleOn &&
+    onStarted &&
+    onSettled &&
+    onIds.length + onRest === 120 &&
+    new Set(onIds).size === onIds.length &&
+    onIds.every((id) => allSongs.includes(id));
+  record(
+    "playing the first songs row plays on through the whole library, in order with Shuffle off and all queued or waiting with Shuffle on",
+    offOk && onOk,
+    {
+      offOk,
+      startTop,
+      offStarted,
+      offInitial,
+      initialOff: initialOff.slice(0, 5),
+      waitingOff,
+      drainedOff,
+      offOrder,
+      offTail: offIds.slice(100, 120),
+      expectedTail,
+      at100,
+      at101,
+      at120,
+      shuffleOn,
+      onOk,
+      onStarted,
+      onSettled,
+      onCount: onIds.length,
+      onWaiting: onRest,
+      onTail: onIds.filter((id) => expectedTail.includes(id)),
+    },
+  );
+  await closeDrawer();
+  await page.evaluate(`${shuffle}?.click(); return true;`);
+}
+
+// A catalog playlist's curator comes with the detail's tracks in one request.
+async function checkCuratorSingleRequest(page, record) {
+  await reloadApp(page);
+  await fixtureCall(page, "reset");
+  await clearCachedSection(page, "playlist:catalog:pl.discovery-apple-1");
+  await clearCachedSection(page, `playlist:pl.discovery-apple-1`);
+  const mark = (await snapshot(page)).requests.length;
+  await page.evaluate(
+    `location.hash = "#/playlist/pl.discovery-apple-1?source=catalog"; return true;`,
+  );
+  const shown = await waitFor(
+    page,
+    `document.querySelector(".library-detail-meta .curator-link")?.textContent.includes("Curated by Apple Discovery Editors")`,
+    15_000,
+  );
+  const requests = (await snapshot(page)).requests
+    .slice(mark)
+    .filter(
+      (request) =>
+        request.path.split("?")[0] ===
+        "/v1/catalog/us/playlists/pl.discovery-apple-1",
+    );
+  const include = String(requests[0]?.query?.include ?? "");
+  record(
+    "a catalog playlist reads its curator with its tracks in one request",
+    shown &&
+      requests.length === 1 &&
+      include.includes("tracks") &&
+      include.includes("curator"),
+    {
+      shown,
+      count: requests.length,
+      includes: requests.map((r) => r.query?.include),
+    },
+  );
 }
 
 // Creates a folder inside the root, a playlist inside that folder, and a
@@ -861,6 +1489,51 @@ async function checkFolders(page, record) {
     { article, first: sorted.slice(0, 3).map((item) => item.id) },
   );
   await applyControls(page, {});
+
+  const nested = await page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const create = async (path, name, parent) => {
+      const body = { attributes: { name } };
+      if (parent) {
+        body.relationships = {
+          parent: { data: [{ id: parent, type: "library-playlist-folders" }] },
+        };
+      }
+      const response = await api.music(path, undefined, {
+        fetchOptions: { method: "POST", body: JSON.stringify(body) },
+      });
+      return response.data.data[0].id;
+    };
+    const folder = await create(
+      "/v1/me/library/playlist-folders", "Nested", ${q(made.folder)});
+    const playlist = await create(
+      "/v1/me/library/playlists", "Nested Mix", folder);
+    return { folder, playlist };`);
+  await refreshAndSettle(page);
+  await waitFor(
+    page,
+    `document.querySelector('.playlist-folder-heading[data-context-id="${nested.folder}"]')`,
+    15_000,
+  );
+  const nestedWidth = await page.evaluate(`
+    const parentHeading = document.querySelector('.playlist-folder-heading[data-context-id="${made.folder}"]');
+    const parentContent = parentHeading?.parentElement?.querySelector(":scope > .playlist-folder-content");
+    const nestedHeading = document.querySelector('.playlist-folder-heading[data-context-id="${nested.folder}"]');
+    const nestedFolder = nestedHeading?.closest(".playlist-folder");
+    const nestedContent = nestedFolder?.querySelector(":scope > .playlist-folder-content");
+    return {
+      parent: parentContent?.getBoundingClientRect().width ?? null,
+      nested: nestedFolder?.getBoundingClientRect().width ?? null,
+      playlist: Boolean(nestedContent?.querySelector(${q(`[data-context-id="${nested.playlist}"]`)})) || Boolean(nestedContent),
+    };`);
+  record(
+    "a folder inside a folder spans its parent's content width",
+    nestedWidth.parent !== null &&
+      nestedWidth.nested !== null &&
+      Math.abs(nestedWidth.parent - nestedWidth.nested) <= 1 &&
+      nestedWidth.playlist,
+    nestedWidth,
+  );
 
   // A start with the tree just saved shows it without asking Apple again.
   await refreshAndSettle(page);
@@ -1128,18 +1801,75 @@ export async function runLibraryView({ page, check, artifactDir }) {
       clean.summary,
     );
 
+    await fixtureCall(page, "configure", [
+      { delayPaths: ["offset=100", "offset=200"], delayMs: 1200 },
+    ]);
+    const ratingMark = (await snapshot(page)).requests.length;
+    await applyControls(page, { sort: "title-desc", favorites: true });
+    const laterPageStarted = await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${ratingMark}).some((request) => request.path.includes("offset=100"))`,
+      8000,
+    );
+    await sleep(500);
+    const earlyRatings = (await snapshot(page)).requests
+      .slice(ratingMark)
+      .filter(
+        (request) =>
+          request.method === "GET" &&
+          request.path.startsWith("/v1/me/ratings/") &&
+          request.query?.ids !== undefined,
+      );
     const favorites = await expectView(page, "albums", {
       sort: "title-desc",
       favorites: true,
     });
+    await fixtureCall(page, "configure", [{ delayPaths: [] }]);
+    const ratingRequests = (await snapshot(page)).requests
+      .slice(ratingMark)
+      .filter(
+        (request) =>
+          request.method === "GET" &&
+          request.path.startsWith("/v1/me/ratings/") &&
+          request.query?.ids !== undefined,
+      );
+    const ratingCounts = new Map();
+    for (const request of ratingRequests) {
+      for (const id of String(request.query.ids).split(",").filter(Boolean)) {
+        ratingCounts.set(id, (ratingCounts.get(id) ?? 0) + 1);
+      }
+    }
+    const albumIds = Array.from({ length: ALBUM_COUNT }, (_, index) =>
+      albumId(index),
+    );
     record(
       "albums favorites show only rated 1, including the page-3 album, not the disliked one",
       favorites.ok &&
         sameList(
           favorites.view.items.map((item) => item.id),
           [albumId(230), albumId(3)],
-        ),
-      favorites.summary,
+        ) &&
+        albumIds.every((id) => ratingCounts.get(id) === 1),
+      {
+        ...favorites.summary,
+        laterPageStarted,
+        earlyRatings: earlyRatings.length,
+        ratingRequests: ratingRequests.length,
+        maxPerId: Math.max(0, ...ratingCounts.values()),
+        missing: albumIds.filter((id) => !ratingCounts.has(id)).slice(0, 5),
+      },
+    );
+    record(
+      "the Favorites filter waits for every page and rates the list once",
+      laterPageStarted &&
+        earlyRatings.length === 0 &&
+        albumIds.every((id) => ratingCounts.get(id) === 1),
+      {
+        laterPageStarted,
+        earlyRatings: earlyRatings.map((request) => request.query?.ids),
+        ratingRequests: ratingRequests.length,
+        maxPerId: Math.max(0, ...ratingCounts.values()),
+      },
     );
 
     await applyControls(page, {
@@ -1155,7 +1885,7 @@ export async function runLibraryView({ page, check, artifactDir }) {
     );
     const emptyView = await readView(page, "albums");
     await page.evaluate(
-      "document.querySelector('[data-library-clear]')?.click(); return true;",
+      "document.querySelector('[data-library-clear]')?.scrollIntoView(); document.querySelector('[data-library-clear]')?.focus(); document.querySelector('[data-library-clear]')?.click(); return true;",
     );
     const cleared = await waitFor(
       page,
@@ -1169,10 +1899,18 @@ export async function runLibraryView({ page, check, artifactDir }) {
       })()`,
       8000,
     );
+    const clearFocus = await page.evaluate(
+      "return document.activeElement?.tagName === 'H1';",
+    );
     record(
-      "no-match state and clear: clear resets text, favorites and content",
-      noMatches && emptyView.clearVisible && cleared,
-      { noMatches, clearVisible: emptyView.clearVisible, cleared },
+      "no-match state and clear: clear resets text, favorites and content and focuses the heading",
+      noMatches && emptyView.clearVisible && cleared && clearFocus,
+      {
+        noMatches,
+        clearVisible: emptyView.clearVisible,
+        cleared,
+        clearFocus,
+      },
     );
 
     const page3Text = await expectView(page, "albums", {
@@ -1532,6 +2270,11 @@ export async function runLibraryView({ page, check, artifactDir }) {
     );
 
     await checkLoadMoreFocus(page, record);
+    await checkVirtualFocus(page, record);
+    await checkSongRowKeys(page, record);
+    await checkSongReveal(page, record);
+    await checkPlayLibrarySongs(page, record);
+    await checkCuratorSingleRequest(page, record);
 
     // Persistence: choices survive a reload and stay per section.
     await reloadApp(page);

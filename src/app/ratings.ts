@@ -25,6 +25,7 @@ import {
   type Track,
 } from "../domain/music.ts";
 import { httpStatusOf } from "../musickit/errors.ts";
+import { sendWhenAllowed } from "../musickit/rate-limit.ts";
 import {
   clearRatings,
   getState,
@@ -36,6 +37,7 @@ import {
   safeErrorMessage,
   type ControllerContext,
 } from "./controller-support.ts";
+import { STALE_AFTER_MS } from "./library-loader-helpers.ts";
 
 /** A song, album or playlist, by Apple resource type and ID. */
 export interface RatingTarget {
@@ -47,7 +49,14 @@ export interface RatingTarget {
 
 export type RatableKind = "songs" | "albums" | "playlists";
 
-const RATABLE_KINDS: readonly string[] = ["songs", "albums", "playlists"];
+const RATABLE_KINDS: Readonly<Record<string, RatableKind>> = {
+  song: "songs",
+  songs: "songs",
+  album: "albums",
+  albums: "albums",
+  playlist: "playlists",
+  playlists: "playlists",
+};
 
 /** Library IDs carry an `i.`, `l.` or `p.` prefix; catalog IDs are numeric. */
 export function isLibraryTarget(target: RatingTarget): boolean {
@@ -58,24 +67,46 @@ export function isLibraryTarget(target: RatingTarget): boolean {
 
 function ratableKind(target: RatingTarget): RatableKind | undefined {
   const kind = target.type.replace(/^library-/u, "");
-  return RATABLE_KINDS.includes(kind) ? (kind as RatableKind) : undefined;
+  return RATABLE_KINDS[kind];
+}
+
+const numericId = (value: string | undefined): string | undefined => {
+  const trimmed = value?.trim();
+  return trimmed && /^\d+$/u.test(trimmed) ? trimmed : undefined;
+};
+
+interface ResolvedTarget {
+  kind: RatableKind;
+  type: RatingResourceType;
+  id: string;
+}
+
+/**
+ * One key per item: a numeric catalog ID addresses its catalog twin, so the
+ * library and catalog forms of a song share a rating and a favorite.
+ */
+function resolveTarget(target: RatingTarget): ResolvedTarget | undefined {
+  const kind = ratableKind(target);
+  if (!kind) return undefined;
+  const catalogId = numericId(target.catalogId) ?? numericId(target.id);
+  if (catalogId) return { kind, type: kind, id: catalogId };
+  const type = (
+    isLibraryTarget(target) ? `library-${kind}` : kind
+  ) as RatingResourceType;
+  return { kind, type, id: target.id };
 }
 
 /** Rating endpoint kind for a target, or undefined when Apple does not rate it. */
 export function ratingResourceType(
   target: RatingTarget,
 ): RatingResourceType | undefined {
-  const kind = ratableKind(target);
-  if (!kind) return undefined;
-  return (
-    isLibraryTarget(target) ? `library-${kind}` : kind
-  ) as RatingResourceType;
+  return resolveTarget(target)?.type;
 }
 
 /** State key for a target's rating, or undefined when it cannot be rated. */
 export function ratingKeyOf(target: RatingTarget): string | undefined {
-  const type = ratingResourceType(target);
-  return type ? ratingKey(type, target.id) : undefined;
+  const resolved = resolveTarget(target);
+  return resolved ? ratingKey(resolved.type, resolved.id) : undefined;
 }
 
 /** Most entries kept per ratings cache for the session. */
@@ -141,20 +172,6 @@ function chunksOf<T>(list: readonly T[], size: number): T[][] {
   );
 }
 
-/** The catalog item when its ID is known, otherwise the library item. */
-function favoriteRef(
-  target: RatingTarget,
-  type: RatingResourceType,
-): FavoriteRef {
-  const catalogId = target.catalogId?.trim();
-  return catalogId && !/^[ilp]\./u.test(catalogId)
-    ? {
-        type: type.replace(/^library-/u, "") as RatingResourceType,
-        id: catalogId,
-      }
-    : { type, id: target.id };
-}
-
 /** A favorite wins over a rating; without the flag the rating decides. */
 function mergedValue(
   rating: RatingValue,
@@ -191,6 +208,13 @@ function createLimiter(
 let batchLoader:
   | ((targets: readonly RatingTarget[]) => Promise<readonly string[]>)
   | undefined;
+// True when a stored key is old enough to read again; set by createRatings.
+let staleChecker: (key: string) => boolean = () => false;
+
+/** True when a stored rating is old and requestRatings would read it again. */
+export function ratingIsStale(key: string): boolean {
+  return staleChecker(key);
+}
 
 /**
  * Loads ratings for songs on screen, in requests of up to 100 ids per endpoint.
@@ -224,6 +248,8 @@ export interface Ratings {
   addToLibrary(target: RatingTarget): Promise<RatableKind | undefined>;
   /** Loads the rating once per now-playing track; a no-op otherwise. */
   syncCurrentTrack(): void;
+  /** Marks every stored rating old, so the next request reads it again. */
+  markStale(): void;
   /** Invalidates account-specific state and actions at sign-out or reauth. */
   reset(): void;
 }
@@ -239,6 +265,8 @@ export function createRatings(
   const rated = new Map<string, RatingValue>();
   // Writes Apple may not show in reads yet.
   const fresh = new Map<string, { value: RatingValue; until: number }>();
+  // When each stored value was last read from Apple; old answers are asked again.
+  const readAt = new Map<string, number>();
   let favoritesLogged = false;
   // Lookups in flight per key, so repeated opens share one GET. Ratings are
   // never reused from earlier lookups: another device may have changed them.
@@ -250,7 +278,7 @@ export function createRatings(
   const tails = new Map<string, Promise<void>>();
   const inFlight = new Map<string, number>();
   const adding = new Set<string>();
-  const added = new Set<string>();
+  const added = new Map<string, number>();
   // Responses may write state only for the last explicit load and the playing track.
   let loadKey: string | undefined;
   let playingKey: string | undefined;
@@ -258,6 +286,10 @@ export function createRatings(
   // Separate, so a bulk change does not wait behind a long filter load.
   const lookupSlot = createLimiter(RATING_CONCURRENCY);
   const bulkSlot = createLimiter(RATING_CONCURRENCY);
+  staleChecker = (key: string): boolean => {
+    const at = readAt.get(key);
+    return at !== undefined && Date.now() - at >= STALE_AFTER_MS;
+  };
 
   // A key with a write or lookup in flight is never evicted from the caches.
   const isBusy = (key: string): boolean =>
@@ -280,16 +312,14 @@ export function createRatings(
   };
 
   const fetchRating = (
-    target: RatingTarget,
-    type: RatingResourceType,
+    resolved: ResolvedTarget,
     key: string,
     accountAtStart = accountGeneration,
   ): Promise<void> => {
     const pending = lookups.get(key);
     if (pending) return pending;
     const lookup: Promise<void> = fetchRatingNow(
-      target,
-      type,
+      resolved,
       key,
       accountAtStart,
     ).finally(() => {
@@ -306,14 +336,20 @@ export function createRatings(
     );
   };
 
-  /** The `inFavorites` flags Apple gives. A failed read gives none. */
+  interface FavoriteRead {
+    flags: Map<string, boolean>;
+    failed: Set<string>;
+  }
+
+  /** The `inFavorites` flags Apple gives, and the ids whose read failed. */
   const readFavorites = async (
     type: RatingResourceType,
     ids: readonly string[],
     accountAtStart: number,
     slot: Slot,
-  ): Promise<Map<string, boolean>> => {
+  ): Promise<FavoriteRead> => {
     const flags = new Map<string, boolean>();
+    const failedIds = new Set<string>();
     const size = type === "playlists" ? CATALOG_PLAYLIST_IDS : RATING_BATCH_IDS;
     await Promise.all(
       chunksOf(ids, size).map((chunk) =>
@@ -334,6 +370,7 @@ export function createRatings(
           } catch (error) {
             // Apple answers 404 when it knows none of the ids.
             if (httpStatusOf(error) === 404) return;
+            for (const id of chunk) failedIds.add(id);
             if (accountGeneration !== accountAtStart || favoritesLogged) return;
             favoritesLogged = true;
             context.log(`Favorites lookup failed: ${safeErrorMessage(error)}`);
@@ -341,12 +378,11 @@ export function createRatings(
         }),
       ),
     );
-    return flags;
+    return { flags, failed: failedIds };
   };
 
   const fetchRatingNow = async (
-    target: RatingTarget,
-    type: RatingResourceType,
+    resolved: ResolvedTarget,
     key: string,
     accountAtStart: number,
   ): Promise<void> => {
@@ -366,22 +402,29 @@ export function createRatings(
       const value = mergedValue(rating, favorite);
       if (!isCurrent() || contradictsWrite(key, value)) return;
       remember(settled, key, value);
+      readAt.set(key, Date.now());
       setRating(key, value);
     };
     try {
       const [rating, favorites] = await Promise.all([
-        getRatings(request(), type, [target.id]).then(
-          (values) => values.get(target.id) ?? 0,
+        getRatings(request(), resolved.type, [resolved.id]).then(
+          (values) => values.get(resolved.id) ?? 0,
           (error: unknown) => {
             // Apple answers 404 when the item has no rating.
             if (httpStatusOf(error) === 404) return 0 as const;
             throw error;
           },
         ),
-        readFavorites(type, [target.id], accountAtStart, direct),
+        readFavorites(resolved.type, [resolved.id], accountAtStart, direct),
       ]);
+      // A failed favorites read stores nothing unless the rating is definite;
+      // the star on screen stays until a good read.
+      if (favorites.failed.has(resolved.id) && rating !== 1 && rating !== -1) {
+        markFailed(key);
+        return;
+      }
       failed.delete(key);
-      apply(rating, favorites.get(target.id));
+      apply(rating, favorites.flags.get(resolved.id));
     } catch (error) {
       markFailed(key);
       context.log(`Rating lookup failed: ${safeErrorMessage(error)}`);
@@ -389,21 +432,21 @@ export function createRatings(
   };
 
   const loadRating = async (target: RatingTarget): Promise<void> => {
-    const type = ratingResourceType(target);
-    if (!type) return;
-    loadKey = ratingKey(type, target.id);
-    await fetchRating(target, type, loadKey, accountGeneration);
+    const resolved = resolveTarget(target);
+    if (!resolved) return;
+    loadKey = ratingKey(resolved.type, resolved.id);
+    await fetchRating(resolved, loadKey, accountGeneration);
   };
 
   const syncCurrentTrack = (): void => {
     const current = getState().playback.current;
     const target = current ? trackRatingTarget(current) : undefined;
-    const type = target ? ratingResourceType(target) : undefined;
-    const key = target && type ? ratingKey(type, target.id) : undefined;
+    const resolved = target ? resolveTarget(target) : undefined;
+    const key = resolved ? ratingKey(resolved.type, resolved.id) : undefined;
     if (key === playingKey) return;
     playingKey = key;
-    if (target && type && key) {
-      void fetchRating(target, type, key, accountGeneration);
+    if (resolved && key) {
+      void fetchRating(resolved, key, accountGeneration);
     }
   };
 
@@ -411,8 +454,8 @@ export function createRatings(
    * Claims a key for a new write, before the new value is shown. The caller
    * trims the caches once after its claims.
    */
-  const claim = (target: RatingTarget, type: RatingResourceType): Claim => {
-    const key = ratingKey(type, target.id);
+  const claim = (resolved: ResolvedTarget): Claim => {
+    const key = ratingKey(resolved.type, resolved.id);
     const from = getState().ratings[key];
     const generation = (generations.get(key) ?? 0) + 1;
     generations.delete(key);
@@ -424,8 +467,15 @@ export function createRatings(
       if (from !== undefined) settled.set(key, from);
     }
     inFlight.set(key, (inFlight.get(key) ?? 0) + 1);
-    const favorite = favoriteRef(target, type);
-    return { key, type, id: target.id, favorite, generation, from };
+    const favorite: FavoriteRef = { type: resolved.type, id: resolved.id };
+    return {
+      key,
+      type: resolved.type,
+      id: resolved.id,
+      favorite,
+      generation,
+      from,
+    };
   };
 
   const trimClaimed = (keep: string): void => {
@@ -487,12 +537,17 @@ export function createRatings(
     accountAtStart: number,
     send: (music: MusicRequest) => Promise<void>,
   ): Promise<void> =>
-    slot(async () => {
-      if (accountGeneration !== accountAtStart) {
-        throw new Error("The account changed.");
-      }
-      await send(request());
-    });
+    slot(() =>
+      sendWhenAllowed(
+        async () => {
+          if (accountGeneration !== accountAtStart) {
+            throw new Error("The account changed.");
+          }
+          await send(request());
+        },
+        () => accountGeneration === accountAtStart,
+      ),
+    );
 
   /** Records what the server has after an accepted write. */
   const confirm = (
@@ -502,6 +557,7 @@ export function createRatings(
   ): void => {
     if (accountGeneration !== accountAtStart) return;
     settled.set(key, value);
+    readAt.set(key, Date.now());
     remember(fresh, key, { value, until: Date.now() + FRESH_WRITE_MS });
   };
 
@@ -535,6 +591,34 @@ export function createRatings(
     confirm(claimed.key, 0, accountAtStart);
   };
 
+  /** Reads the item's favorite state when a write starts from unknown state. */
+  const readFavoriteFlag = (
+    claimed: Claim,
+    slot: Slot,
+    accountAtStart: number,
+  ): Promise<boolean> =>
+    slot(async () => {
+      if (accountGeneration !== accountAtStart) {
+        throw new Error("The account changed.");
+      }
+      const storefront = claimed.type.startsWith("library-")
+        ? ""
+        : await resolveStorefront(context.requireMusic());
+      if (accountGeneration !== accountAtStart) {
+        throw new Error("The account changed.");
+      }
+      const answer = await getFavoriteFlags(
+        request(),
+        claimed.type,
+        [claimed.id],
+        storefront,
+      );
+      if (accountGeneration !== accountAtStart) {
+        throw new Error("The account changed.");
+      }
+      return answer.get(claimed.id) === true;
+    });
+
   /** Dislike, remove dislike, or undo favorite for one item. */
   const change = async (
     claimed: Claim,
@@ -544,7 +628,11 @@ export function createRatings(
   ): Promise<void> => {
     const had = settled.get(claimed.key);
     if (value === -1) {
-      if (had === 1) await dropFavorite(claimed, slot, accountAtStart);
+      const favorite =
+        had === undefined
+          ? await readFavoriteFlag(claimed, slot, accountAtStart)
+          : had === 1;
+      if (favorite) await dropFavorite(claimed, slot, accountAtStart);
       await sendWrite(slot, accountAtStart, (music) =>
         putRating(music, claimed.type, claimed.id, -1),
       );
@@ -575,11 +663,62 @@ export function createRatings(
     accountAtStart: number,
   ): Promise<readonly Failure[]> => {
     const failures: Failure[] = [];
+    const failedClaims = new Set<Claim>();
+    const unknown = claims.filter(
+      (claimed) => settled.get(claimed.key) === undefined,
+    );
+    const unknownRatings = new Map<string, RatingValue>();
+    if (unknown.length > 0) {
+      const byType = new Map<RatingResourceType, Claim[]>();
+      for (const claimed of unknown) {
+        const list = byType.get(claimed.type) ?? [];
+        list.push(claimed);
+        byType.set(claimed.type, list);
+      }
+      try {
+        await Promise.all(
+          [...byType].map(async ([type, list]) => {
+            await Promise.all(
+              chunksOf(list, RATING_BATCH_IDS).map((chunk) =>
+                slot(async () => {
+                  if (accountGeneration !== accountAtStart) {
+                    throw new Error("The account changed.");
+                  }
+                  const values = await getRatings(
+                    request(),
+                    type,
+                    chunk.map((claimed) => claimed.id),
+                  );
+                  if (accountGeneration !== accountAtStart) {
+                    throw new Error("The account changed.");
+                  }
+                  for (const claimed of chunk) {
+                    const rating = values.get(claimed.id) ?? 0;
+                    unknownRatings.set(claimed.key, rating);
+                    remember(rated, claimed.key, rating);
+                  }
+                }),
+              ),
+            );
+          }),
+        );
+      } catch (error) {
+        for (const claimed of unknown) {
+          failedClaims.add(claimed);
+          failures.push({ claim: claimed, error });
+        }
+      }
+    }
     const ready: Claim[] = [];
     await Promise.all(
       claims.map(async (claimed) => {
+        if (failedClaims.has(claimed)) return;
         try {
-          if (settled.get(claimed.key) === -1) {
+          const current = settled.get(claimed.key);
+          const disliked =
+            current === -1 ||
+            (current === undefined && unknownRatings.get(claimed.key) === -1);
+          if (disliked) {
             await dropRating(claimed, slot, accountAtStart);
           }
           ready.push(claimed);
@@ -633,12 +772,12 @@ export function createRatings(
     target: RatingTarget,
     value: RatingValue,
   ): Promise<void> => {
-    const type = ratingResourceType(target);
-    if (!type) {
+    const resolved = resolveTarget(target);
+    if (!resolved) {
       reportActionError(new Error("This item cannot be rated."));
       return;
     }
-    const claimed = claim(target, type);
+    const claimed = claim(resolved);
     trimClaimed(claimed.key);
     setRating(claimed.key, value);
     const [failure] = await write([claimed], value, direct);
@@ -650,17 +789,14 @@ export function createRatings(
     value: RatingValue,
   ): Promise<void> => {
     const accountAtStart = accountGeneration;
-    const wanted = new Map<
-      string,
-      { target: RatingTarget; type: RatingResourceType }
-    >();
+    const wanted = new Map<string, ResolvedTarget>();
     let ratable = 0;
     for (const target of targets) {
-      const type = ratingResourceType(target);
-      if (!type) continue;
+      const resolved = resolveTarget(target);
+      if (!resolved) continue;
       ratable += 1;
-      const key = ratingKey(type, target.id);
-      if (getState().ratings[key] !== value) wanted.set(key, { target, type });
+      const key = ratingKey(resolved.type, resolved.id);
+      if (getState().ratings[key] !== value) wanted.set(key, resolved);
     }
     if (wanted.size === 0) {
       reportNotice(
@@ -670,9 +806,7 @@ export function createRatings(
       );
       return;
     }
-    const claimed = [...wanted.values()].map(({ target, type }) =>
-      claim(target, type),
-    );
+    const claimed = [...wanted.values()].map((resolved) => claim(resolved));
     trimClaimed("");
     setRatings(claimed.map(({ key }) => [key, value]));
     const failures = await write(claimed, value, bulkSlot);
@@ -681,8 +815,12 @@ export function createRatings(
     const total = claimed.length;
     const items = total === 1 ? "item" : "items";
     if (failed > 0) {
+      const errors = [
+        ...new Set(failures.map((failure) => safeErrorMessage(failure.error))),
+      ];
+      const cause = errors.length === 1 ? ` ${errors[0]}` : "";
       reportActionError(
-        new Error(`Could not update ${failed} of ${total} ${items}.`),
+        new Error(`Could not update ${failed} of ${total} ${items}.${cause}`),
       );
       return;
     }
@@ -698,13 +836,17 @@ export function createRatings(
   ): Promise<RatableKind | undefined> => {
     const accountAtStart = accountGeneration;
     try {
-      const kind = ratableKind(target);
-      if (!kind) throw new Error("This item cannot be added to your library.");
+      const resolved = resolveTarget(target);
+      if (!resolved) {
+        throw new Error("This item cannot be added to your library.");
+      }
+      const kind = resolved.kind;
       if (isLibraryTarget(target)) {
         throw new Error("This item is already in your library.");
       }
-      const flight = `${kind}:${target.id}`;
-      if (added.has(flight)) {
+      const flight = `${kind}:${resolved.id}`;
+      const addedAt = added.get(flight);
+      if (addedAt !== undefined && Date.now() - addedAt < FRESH_WRITE_MS) {
         reportNotice("Already added to your library.");
         return undefined;
       }
@@ -712,11 +854,11 @@ export function createRatings(
       adding.add(flight);
       try {
         const ids: AddToLibraryIds = {};
-        ids[kind] = [target.id];
+        ids[kind] = [resolved.id];
         await addToLibraryRequest(request(), ids);
         if (accountGeneration !== accountAtStart) return undefined;
         added.delete(flight);
-        added.add(flight);
+        added.set(flight, Date.now());
         trimCache(added, flight, (key) => adding.has(key));
         reportNotice("Added to your library.");
         return kind;
@@ -733,11 +875,11 @@ export function createRatings(
   };
 
   // The ratings and favorites reads for one batch of ids of one type. Only ids
-  // with no stored value and no lookup in flight are requested. Returns what to
-  // store, with each key's generation from when the request went out.
+  // with no stored value or an old one, and no lookup in flight, are requested.
+  // Returns what to store, with each key's generation from when the request went out.
   const fetchBatch = async (
     type: RatingResourceType,
-    batch: readonly RatingTarget[],
+    ids: readonly string[],
     accountAtStart: number,
   ): Promise<
     {
@@ -747,7 +889,6 @@ export function createRatings(
       value: RatingValue;
     }[]
   > => {
-    const ids = batch.map((target) => target.id);
     let starts: { id: string; key: string; start: number }[] = [];
     const [values, favorites] = await Promise.all([
       lookupSlot(async () => {
@@ -772,23 +913,34 @@ export function createRatings(
       readFavorites(type, ids, accountAtStart, lookupSlot),
     ]);
     if (!values) return [];
-    for (const { key } of starts) failed.delete(key);
-    return starts.map(({ id, key, start }) => {
+    const results: {
+      key: string;
+      start: number;
+      rating: RatingValue;
+      value: RatingValue;
+    }[] = [];
+    for (const { id, key, start } of starts) {
       const rating = values.get(id) ?? 0;
-      return {
+      if (favorites.failed.has(id) && rating !== 1 && rating !== -1) {
+        markFailed(key);
+        continue;
+      }
+      failed.delete(key);
+      results.push({
         key,
         start,
         rating,
-        value: mergedValue(rating, favorites.get(id)),
-      };
-    });
+        value: mergedValue(rating, favorites.flags.get(id)),
+      });
+    }
+    return results;
   };
 
   /** Runs a few batches and stores their answers in one update. */
   const fetchGroup = async (
     group: readonly {
       type: RatingResourceType;
-      batch: readonly RatingTarget[];
+      batch: readonly string[];
     }[],
     accountAtStart: number,
   ): Promise<void> => {
@@ -803,6 +955,7 @@ export function createRatings(
       remember(rated, key, rating);
       if (contradictsWrite(key, value)) continue;
       remember(settled, key, value);
+      readAt.set(key, Date.now());
       entries.push([key, value]);
     }
     setRatings(entries);
@@ -812,16 +965,18 @@ export function createRatings(
     targets: readonly RatingTarget[],
   ): Promise<readonly string[]> => {
     const accountAtStart = accountGeneration;
-    const byType = new Map<RatingResourceType, RatingTarget[]>();
+    const byType = new Map<RatingResourceType, string[]>();
     const queued = new Set<string>();
     // Every key this call is responsible for, including in-flight lookups.
     const wanted = new Set<string>();
     const shared: Promise<void>[] = [];
     for (const target of targets) {
-      const type = ratingResourceType(target);
-      if (!type) continue;
-      const key = ratingKey(type, target.id);
-      if (queued.has(key) || getState().ratings[key] !== undefined) continue;
+      const resolved = resolveTarget(target);
+      if (!resolved) continue;
+      const key = ratingKey(resolved.type, resolved.id);
+      if (queued.has(key)) continue;
+      const stored = getState().ratings[key];
+      if (stored !== undefined && !staleChecker(key)) continue;
       const inFlight = lookups.get(key);
       if (inFlight) {
         wanted.add(key);
@@ -830,9 +985,9 @@ export function createRatings(
       }
       queued.add(key);
       wanted.add(key);
-      const list = byType.get(type) ?? [];
-      list.push(target);
-      byType.set(type, list);
+      const list = byType.get(resolved.type) ?? [];
+      list.push(resolved.id);
+      byType.set(resolved.type, list);
     }
     const batches = [...byType].flatMap(([type, list]) =>
       chunksOf(list, RATING_BATCH_IDS).map((batch) => ({ type, batch })),
@@ -841,7 +996,7 @@ export function createRatings(
     for (let start = 0; start < batches.length; start += RATING_CONCURRENCY) {
       const group = batches.slice(start, start + RATING_CONCURRENCY);
       const keys = group.flatMap(({ type, batch }) =>
-        batch.map((target) => ratingKey(type, target.id)),
+        batch.map((id) => ratingKey(type, id)),
       );
       const lookup = fetchGroup(group, accountAtStart);
       // Single lookups for these ids now share this request.
@@ -861,12 +1016,17 @@ export function createRatings(
   };
   batchLoader = loadRatings;
 
+  const markStale = (): void => {
+    for (const key of Object.keys(getState().ratings)) readAt.set(key, 0);
+  };
+
   const reset = (): void => {
     accountGeneration += 1;
     generations.clear();
     settled.clear();
     rated.clear();
     fresh.clear();
+    readAt.clear();
     favoritesLogged = false;
     lookups.clear();
     failed.clear();
@@ -885,6 +1045,7 @@ export function createRatings(
     loadRating,
     addToLibrary,
     syncCurrentTrack,
+    markStale,
     reset,
   };
 }

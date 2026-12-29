@@ -14,12 +14,14 @@ import {
   useRef,
   useState,
 } from "preact/hooks";
-import type { JSX } from "preact";
+import { Fragment, type JSX } from "preact";
 import {
   useAppController,
+  useAppRouter,
   useAppSelector,
   useAppSlices,
 } from "../app/context.tsx";
+import { nameArtistLinks } from "../components/artist-links.ts";
 import { Artwork } from "../components/Artwork.tsx";
 import {
   canEditOf,
@@ -33,7 +35,7 @@ import {
 } from "./CatalogPage.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { readCollection, readDetail, toTrack } from "./LibraryView.tsx";
-import type { AlbumShelves, Track } from "../domain/music.ts";
+import type { AlbumShelves, Playlist, Track } from "../domain/music.ts";
 import {
   ARTWORK_BACKDROP_BUCKET,
   normalizeArtworkUrl,
@@ -91,6 +93,13 @@ export function LibraryDetailView({
 }): JSX.Element {
   const state = useAppSlices("auth", "initialization", "library");
   const controller = useAppController();
+  const router = useAppRouter();
+  const route = router.getRoute();
+  const requestedSong =
+    kind === "album" && route.kind === "album" && route.id === id
+      ? route.song
+      : undefined;
+  const entry = router.getEntry();
   const sourceDetail =
     source === "catalog" ? readDetail(state, kind, `catalog:${id}`) : undefined;
   const detail =
@@ -285,13 +294,18 @@ export function LibraryDetailView({
     playbackSource,
     resource?.catalogId,
   );
-  // Only a catalog playlist's "Curated by" needs its curator's id.
+  // A saved page may lack the curator reference; only then read it on its own.
+  const detailCurator =
+    kind === "playlist" && resource
+      ? (resource.raw as Partial<Playlist>).curator
+      : undefined;
   const playlistCurator = usePlaylistCurator(
     controller,
     authorized &&
       kind === "playlist" &&
       source === "catalog" &&
-      Boolean(resource?.raw.curatorName),
+      Boolean(resource?.raw.curatorName) &&
+      !detailCurator,
     id,
   );
   const topSongs = (viewTopSongs ?? fallbackTopSongs ?? []).slice(
@@ -406,6 +420,10 @@ export function LibraryDetailView({
 
   const title = resource?.title ?? copy.fallback;
   const artist = resource?.artistName;
+  const headerArtists =
+    kind === "album" && resource?.artistRefs?.length
+      ? nameArtistLinks(resource.artistRefs, artist)
+      : undefined;
   const artworkTrack = resource ? toTrack(resource) : undefined;
   const isArtist = kind === "artist";
   // A saved list without an error is still being refreshed, unless offline.
@@ -496,15 +514,42 @@ export function LibraryDetailView({
         </div>
         <div className="library-detail-copy">
           <span className="eyebrow">{copy.eyebrow}</span>
-          <h1 tabIndex={-1}>{title}</h1>
-          {artist ? <p>{artist}</p> : null}
+          <h1 tabIndex={-1} title={title}>
+            {title}
+          </h1>
+          {artist ? (
+            <p className="library-detail-artist">
+              {headerArtists?.length
+                ? headerArtists.map((ref, index) => (
+                    <Fragment key={`${ref.source}:${ref.id}:${index}`}>
+                      {index > 0 ? ", " : null}
+                      <button
+                        className="curator-link"
+                        type="button"
+                        onClick={() =>
+                          router.navigate({
+                            kind: "artist",
+                            id: ref.id,
+                            ...(ref.source === "catalog"
+                              ? { source: "catalog" }
+                              : {}),
+                          })
+                        }
+                      >
+                        {ref.name ?? artist}
+                      </button>
+                    </Fragment>
+                  ))
+                : artist}
+            </p>
+          ) : null}
           {kind !== "artist" && resource ? (
             <DetailSummary
               kind={kind}
               resource={resource}
               tracks={resources}
               complete={complete}
-              curator={playlistCurator}
+              curator={detailCurator ?? playlistCurator}
             />
           ) : null}
           <div className="library-detail-actions">
@@ -513,8 +558,10 @@ export function LibraryDetailView({
                 className="primary-button"
                 type="button"
                 aria-busy={collectionBusy || undefined}
-                disabled={collectionBusy}
-                onClick={playAll}
+                aria-disabled={collectionBusy || undefined}
+                onClick={() => {
+                  if (!collectionBusy) playAll();
+                }}
               >
                 {collectionBusy ? (
                   <LoaderCircle className="spin" aria-hidden="true" size={16} />
@@ -529,8 +576,10 @@ export function LibraryDetailView({
                 className="secondary-button"
                 type="button"
                 aria-busy={collectionBusy || undefined}
-                disabled={collectionBusy}
-                onClick={shuffleAll}
+                aria-disabled={collectionBusy || undefined}
+                onClick={() => {
+                  if (!collectionBusy) shuffleAll();
+                }}
               >
                 <Shuffle aria-hidden="true" size={16} /> Shuffle
               </button>
@@ -645,6 +694,8 @@ export function LibraryDetailView({
             parentKind={kind === "playlist" ? "playlist" : "album"}
             parentId={id}
             parentSource={playbackSource}
+            revealSong={requestedSong}
+            revealEntry={entry}
           />
         )
       ) : shownError ? (

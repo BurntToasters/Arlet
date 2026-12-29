@@ -1,11 +1,19 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { DiagnosticsStore } from "../diagnostics/store.ts";
-import { createSupportReport } from "../diagnostics/support-report.ts";
+import {
+  createSupportReport,
+  type SupportReportState,
+} from "../diagnostics/support-report.ts";
 import type { GateEnvironment } from "../phase0/gate-session.ts";
 import { classifyPlaybackKind } from "../musickit/preview.ts";
 import { isSameTrack, type Track } from "../domain/music.ts";
 import { redactSensitive } from "../platform/redact.ts";
-import { appendDiagnosticLog, getState } from "../state.ts";
+import {
+  appendDiagnosticLog,
+  DEFAULT_SETTINGS,
+  getState,
+  type AppSettings,
+} from "../state.ts";
 import type { InvokeFunction } from "./settings.ts";
 import {
   errorMessage,
@@ -73,6 +81,51 @@ async function writeClipboardWithFallback(
     log(`Browser clipboard write failed: ${safeErrorMessage(error)}.`);
   }
   throw new Error(busyMessage);
+}
+
+function nonDefaultSettings(settings: AppSettings): Record<string, unknown> {
+  const changed: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(settings)) {
+    if (key === "schemaVersion") continue;
+    if (value !== DEFAULT_SETTINGS[key]) changed[key] = value;
+  }
+  return changed;
+}
+
+function musicKitVersion(): string {
+  const version = (
+    window.MusicKit as unknown as { version?: unknown } | undefined
+  )?.version;
+  return typeof version === "string" && version.trim() ? version : "v3";
+}
+
+function supportReportState(): SupportReportState {
+  const state = getState();
+  return {
+    initialization:
+      state.initialization.status === "error"
+        ? {
+            status: state.initialization.status,
+            message: state.initialization.message,
+          }
+        : { status: state.initialization.status },
+    auth: {
+      status: state.auth.status,
+      ...(state.auth.sessionExpired === true ? { sessionExpired: true } : {}),
+      ...(state.auth.pending === true ? { pending: true } : {}),
+      ...(state.auth.signingOut === true ? { signingOut: true } : {}),
+    },
+    settings: nonDefaultSettings(state.settings),
+    updates: {
+      status: state.updates.status,
+      channel: state.updates.channel,
+      ...(state.updates.resolvedChannel
+        ? { resolvedChannel: state.updates.resolvedChannel }
+        : {}),
+    },
+    online: navigator.onLine !== false,
+    musicKitVersion: musicKitVersion(),
+  };
 }
 
 /** Diagnostics log, playback metadata sync, and the copy and diagnostic-window actions. */
@@ -144,7 +197,11 @@ export function createControllerDiagnostics(deps: {
       }
       await writeClipboardWithFallback(
         writeClipboardTextFn,
-        createSupportReport(diagnosticsStore.getSnapshot()),
+        createSupportReport(
+          diagnosticsStore.getSnapshot(),
+          new Date(now()),
+          supportReportState(),
+        ),
         "Couldn't copy the report: the clipboard is busy. Try again.",
         log,
       );

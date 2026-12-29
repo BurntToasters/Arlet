@@ -3,6 +3,7 @@ import type { JSX } from "preact";
 import { useLayoutEffect, useRef } from "preact/hooks";
 import {
   SEARCH_OVERVIEW_LIMIT,
+  SEARCH_PAGE_LIMIT,
   type PagedSearchGroupKind,
 } from "../musickit/search.ts";
 import { GROUP_TITLES } from "./search-view-model.ts";
@@ -41,19 +42,20 @@ export function groupSection(
   kind: PagedSearchGroupKind,
   onSeeAll: (kind: PagedSearchGroupKind) => void,
 ): JSX.Element | null {
-  const { groups, source } = ctx;
+  const { groups, source, stale } = ctx;
   if (!groups[kind].length) return null;
-  const seeAll =
-    source === "catalog" ? (
-      <button
-        className="search-see-all"
-        type="button"
-        aria-label={`See all ${GROUP_TITLES[kind].toLowerCase()}`}
-        onClick={() => onSeeAll(kind)}
-      >
-        See all
-      </button>
-    ) : null;
+  const limit =
+    source === "library" ? SEARCH_PAGE_LIMIT : SEARCH_OVERVIEW_LIMIT;
+  const seeAll = stale ? null : (
+    <button
+      className="search-see-all"
+      type="button"
+      aria-label={`See all ${GROUP_TITLES[kind].toLowerCase()}`}
+      onClick={() => onSeeAll(kind)}
+    >
+      See all
+    </button>
+  );
   const heading = <h2 id={`search-${kind}-heading`}>{GROUP_TITLES[kind]}</h2>;
   if (kind === "songs") {
     return (
@@ -65,7 +67,7 @@ export function groupSection(
           {heading}
           {seeAll}
         </div>
-        {searchGroupItems(ctx, kind, SEARCH_OVERVIEW_LIMIT)}
+        {searchGroupItems(ctx, kind, limit)}
       </section>
     );
   }
@@ -78,7 +80,7 @@ export function groupSection(
         {heading}
         {seeAll}
       </div>
-      {searchGroupItems(ctx, kind, SEARCH_OVERVIEW_LIMIT)}
+      {searchGroupItems(ctx, kind, limit)}
     </section>
   );
 }

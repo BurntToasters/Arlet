@@ -1,7 +1,4 @@
-import {
-  loadRadioStations,
-  searchMusicResources,
-} from "../musickit/catalog.ts";
+import { loadRadioStations } from "../musickit/catalog.ts";
 import {
   BROWSE_PAGE_LIMIT,
   loadBrowseCharts,
@@ -14,13 +11,18 @@ import {
   type BrowseShelfResult,
 } from "../musickit/browse.ts";
 import {
+  LIBRARY_SEARCH_KINDS,
   SEARCH_GROUP_KINDS,
   SEARCH_OVERVIEW_LIMIT,
   SEARCH_PAGE_LIMIT,
   loadSearchSuggestions,
   searchCatalog,
   searchCatalogPage,
+  searchLibrary,
+  searchLibraryPage,
   type CatalogSearchResult,
+  type LibrarySearchKind,
+  type LibrarySearchResult,
   type SearchGroupKind,
   type SearchPage,
 } from "../musickit/search.ts";
@@ -94,6 +96,34 @@ function catalogGroups(result: CatalogSearchResult): SearchResourceGroups {
     status: "success",
   };
 }
+
+function libraryGroups(result: LibrarySearchResult): SearchResourceGroups {
+  const paging: SearchResourceGroups["paging"] = {};
+  for (const kind of LIBRARY_SEARCH_KINDS) {
+    const count = result.counts[kind];
+    paging[kind] = {
+      status: count < SEARCH_PAGE_LIMIT ? "done" : "idle",
+      offset: count,
+    };
+  }
+  return {
+    songs: result.songs,
+    albums: result.albums,
+    artists: result.artists,
+    playlists: result.playlists,
+    stations: [],
+    curators: [],
+    recordLabels: [],
+    activities: [],
+    paging,
+    status: "success",
+  };
+}
+
+const isLibrarySearchKind = (
+  kind: SearchGroupKind,
+): kind is LibrarySearchKind =>
+  (LIBRARY_SEARCH_KINDS as readonly SearchGroupKind[]).includes(kind);
 
 /** Keeps the first copy of each id, so a page that overlaps is harmless. */
 function mergeById<T extends { id: string }>(
@@ -571,8 +601,6 @@ export function createDiscovery(
             ...getState().search.catalog,
             status: "loading",
             error: undefined,
-            top: undefined,
-            paging: {},
           }
         : emptySearchGroups(),
       library: trimmed
@@ -596,8 +624,8 @@ export function createDiscovery(
           limit: SEARCH_OVERVIEW_LIMIT,
           signal,
         }),
-        searchMusicResources(instance, trimmed, {
-          limit: SEARCH_OVERVIEW_LIMIT,
+        searchLibrary(instance, trimmed, {
+          limit: SEARCH_PAGE_LIMIT,
           signal,
         }),
       ]);
@@ -617,18 +645,10 @@ export function createDiscovery(
               top: undefined,
               paging: {},
             };
-      // The library source has no stations, curators, top result, or paging.
+      // The library source has no stations, curators, or top result.
       const library: SearchResourceGroups =
         results[1].status === "fulfilled"
-          ? {
-              ...results[1].value,
-              stations: [],
-              curators: [],
-              recordLabels: [],
-              activities: [],
-              paging: {},
-              status: "success",
-            }
+          ? libraryGroups(results[1].value)
           : {
               ...keptGroups("library", currentSearch.library, trimmed),
               stations: [],
@@ -735,49 +755,59 @@ export function createDiscovery(
   };
 
   /**
-   * Appends the next "See all" page of one catalog group. Each group pages
-   * from its own offset; a search that starts meanwhile drops the response.
+   * Appends the next "See all" page of one group, catalog or Your Library.
+   * Each group pages from its own offset; a search that starts meanwhile
+   * drops the response.
    */
   const loadMoreSearch = async (kind: SearchGroupKind): Promise<void> => {
     const search = getState().search;
-    const paging = search.catalog.paging[kind];
-    if (
-      search.activeSource !== "catalog" ||
-      !paging ||
-      paging.status === "loading" ||
-      paging.status === "done"
-    ) {
+    if (search.status === "loading") return;
+    const source = search.activeSource;
+    const groups = source === "catalog" ? search.catalog : search.library;
+    const paging = groups.paging[kind];
+    if (!paging || paging.status === "loading" || paging.status === "done") {
       return;
     }
     const requestId = searchRequestId;
     const term = search.query;
     const setPaging = (next: SearchPagingState): void => {
-      const catalog = getState().search.catalog;
+      const current = getState().search[source];
       setSearchState({
-        catalog: { ...catalog, paging: { ...catalog.paging, [kind]: next } },
+        [source]: { ...current, paging: { ...current.paging, [kind]: next } },
       });
     };
     setPaging({ ...paging, status: "loading", error: undefined });
     try {
-      const page = await searchCatalogPage(
-        requireMusic(),
-        term,
-        kind,
-        paging.offset,
-      );
+      let page: SearchPage;
+      if (source === "catalog") {
+        page = await searchCatalogPage(
+          requireMusic(),
+          term,
+          kind,
+          paging.offset,
+        );
+      } else {
+        if (!isLibrarySearchKind(kind)) return;
+        page = await searchLibraryPage(
+          requireMusic(),
+          term,
+          kind,
+          paging.offset,
+        );
+      }
       if (requestId !== searchRequestId) return;
-      const next = appendPage(getState().search.catalog, page);
+      const next = appendPage(getState().search[source], page);
       const nextPaging: SearchPagingState = {
         status: page.count < SEARCH_PAGE_LIMIT ? "done" : "idle",
         offset: paging.offset + page.count,
       };
-      // The page is cached under catalog either way. Playback only follows it
-      // while catalog is still the selected source; otherwise a Library tab
-      // selected mid-request would show Library rows with catalog play indices.
+      // The page is cached under its source either way. Playback only follows
+      // it while that source is still selected; otherwise a tab selected
+      // mid-request would show rows with the other source's play indices.
       const updatesPlayback =
-        kind === "songs" && getState().search.activeSource === "catalog";
+        kind === "songs" && getState().search.activeSource === source;
       setSearchState({
-        catalog: {
+        [source]: {
           ...next,
           paging: { ...next.paging, [kind]: nextPaging },
         },

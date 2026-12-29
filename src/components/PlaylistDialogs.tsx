@@ -2,13 +2,11 @@ import { LoaderCircle, Plus, Search, X } from "lucide-preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { JSX, TargetedEvent } from "preact";
 import type { AppController } from "../app/controller.ts";
-import {
-  PLAYLIST_TRACK_CHUNK_SIZE,
-  PlaylistPartialSaveError,
-} from "../app/playlist-editing.ts";
+import { PlaylistPartialSaveError } from "../app/playlist-editing.ts";
 import { useAppController, useAppSlices } from "../app/context.tsx";
+import { safeErrorMessage } from "../app/controller-support.ts";
 import type { Track } from "../domain/music.ts";
-import type { LibraryEntity } from "../state.ts";
+import { getState, type LibraryEntity } from "../state.ts";
 import { reportActionError, reportNotice } from "./action-errors.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
 import {
@@ -43,6 +41,8 @@ const FOLDER_LEVEL_MARK = "— ";
 type PlaylistController = Pick<
   AppController,
   | "loadLibrarySection"
+  | "loadAllLibrarySection"
+  | "loadPlaylistFolder"
   | "searchPlaylists"
   | "createPlaylist"
   | "createPlaylistFolder"
@@ -95,17 +95,13 @@ function localPlaylists(items: readonly unknown[]): PlaylistOption[] {
     .filter((item) => item.canEdit !== false);
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 /** A save outlives its dialog, so a failure after closing is still told. */
 function reportLateFailure(action: string, reason: unknown): void {
   // A partial save already says how many songs arrived.
   reportActionError(
     reason instanceof PlaylistPartialSaveError
       ? reason
-      : `${action} ${errorMessage(reason)}`,
+      : `${action} ${safeErrorMessage(reason)}`,
   );
 }
 
@@ -193,6 +189,7 @@ export function PlaylistDialogs(): JSX.Element | null {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<PlaylistOption[]>([]);
   const [loadingPlaylists, setLoadingPlaylists] = useState(false);
+  const [loadingFolders, setLoadingFolders] = useState(false);
   const [searching, setSearching] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>();
@@ -234,17 +231,32 @@ export function PlaylistDialogs(): JSX.Element | null {
       setError(undefined);
       setBusy(false);
       setLoadingPlaylists(detail.mode === "picker");
+      const folder = getState().library.details.playlistFolder;
+      const needsFolder =
+        folder.lastUpdatedAt === undefined &&
+        folder.items.length === 0 &&
+        folder.status !== "loading";
+      setLoadingFolders(needsFolder);
+      if (needsFolder) {
+        void Promise.resolve()
+          .then(() => controller.loadPlaylistFolder())
+          .catch((reason: unknown) => {
+            if (isOpenDialog(generation)) setError(safeErrorMessage(reason));
+          })
+          .finally(() => {
+            if (isOpenDialog(generation)) setLoadingFolders(false);
+          });
+      }
       if (detail.mode === "picker") {
         void Promise.resolve()
           .then(() => controller.loadLibrarySection("playlists"))
+          .then(() => controller.loadAllLibrarySection("playlists"))
           .catch((reason: unknown) => {
-            if (isOpenDialog(generation)) setError(errorMessage(reason));
+            if (isOpenDialog(generation)) setError(safeErrorMessage(reason));
           })
           .finally(() => {
             if (isOpenDialog(generation)) setLoadingPlaylists(false);
           });
-      } else {
-        setLoadingPlaylists(false);
       }
       window.setTimeout(() => inputRef.current?.focus(), 0);
     };
@@ -296,7 +308,7 @@ export function PlaylistDialogs(): JSX.Element | null {
         .catch((reason: unknown) => {
           if (!active) return;
           setSearching(false);
-          setError(errorMessage(reason));
+          setError(safeErrorMessage(reason));
         });
     }, 180);
     return () => {
@@ -331,10 +343,7 @@ export function PlaylistDialogs(): JSX.Element | null {
     void controller
       .addTracksToPlaylist(playlist.id, dialog.tracks)
       .then(() => {
-        if (isOpenDialog(generation)) {
-          closeDialog();
-          return;
-        }
+        if (isOpenDialog(generation)) closeDialog();
         const songs = count === 1 ? "song" : "songs";
         reportNotice(`Added ${count} ${songs} to “${playlist.name}”.`);
       })
@@ -351,12 +360,13 @@ export function PlaylistDialogs(): JSX.Element | null {
           return;
         }
         setBusy(false);
-        setError(errorMessage(reason));
+        setError(safeErrorMessage(reason));
       });
   };
 
   const submitCreate = (event: TargetedEvent<HTMLFormElement>): void => {
     event.preventDefault();
+    if (busy) return;
     const generation = dialogGeneration.current;
     const trimmed = name.trim();
     if (dialog?.mode === "folder") {
@@ -370,7 +380,7 @@ export function PlaylistDialogs(): JSX.Element | null {
         .createPlaylistFolder(trimmed, selectedFolderId)
         .then(() => {
           if (isOpenDialog(generation)) closeDialog();
-          else reportNotice(`Created “${trimmed}”.`);
+          reportNotice(`Created “${trimmed}”.`);
         })
         .catch((reason: unknown) => {
           if (!isOpenDialog(generation)) {
@@ -378,7 +388,7 @@ export function PlaylistDialogs(): JSX.Element | null {
             return;
           }
           setBusy(false);
-          setError(errorMessage(reason));
+          setError(safeErrorMessage(reason));
         });
       return;
     }
@@ -397,12 +407,11 @@ export function PlaylistDialogs(): JSX.Element | null {
       selectedFolderId,
     )
       .then(() => {
-        const open = isOpenDialog(generation);
-        if (open) closeDialog();
+        if (isOpenDialog(generation)) closeDialog();
         const count = seedTracks.length;
-        if (count > PLAYLIST_TRACK_CHUNK_SIZE || (!open && count > 1)) {
+        if (count > 1) {
           reportNotice(`Saved ${count} songs to “${trimmed}”.`);
-        } else if (!open) {
+        } else {
           reportNotice(`Created “${trimmed}”.`);
         }
       })
@@ -419,13 +428,20 @@ export function PlaylistDialogs(): JSX.Element | null {
           return;
         }
         setBusy(false);
-        setError(errorMessage(reason));
+        setError(safeErrorMessage(reason));
       });
   };
 
   if (!dialog) return null;
   const picker = dialog.mode === "picker";
   const folder = dialog.mode === "folder";
+  const unfiltered = query.trim() === "";
+  const loadingList = unfiltered && loadingPlaylists && !searching;
+  const listError =
+    picker && unfiltered && !searching && !loadingPlaylists
+      ? state.library.collections.playlists.error
+      : undefined;
+  const shownError = error ?? listError;
   return (
     <div
       className="playlist-dialog-backdrop"
@@ -483,43 +499,64 @@ export function PlaylistDialogs(): JSX.Element | null {
               role="group"
               aria-label="Editable playlists"
             >
-              {searching || (loadingPlaylists && results.length === 0) ? (
+              {searching ||
+              (unfiltered && loadingPlaylists && results.length === 0) ? (
                 <p className="playlist-dialog-feedback" role="status">
                   <LoaderCircle className="spin" aria-hidden="true" size={16} />
-                  {loadingPlaylists
-                    ? "Loading playlists…"
-                    : "Searching playlists…"}
+                  {searching ? "Searching playlists…" : "Loading playlists…"}
                 </p>
               ) : results.length ? (
-                results.map((playlist) => (
-                  <button
-                    className="playlist-dialog-option"
-                    type="button"
-                    key={playlist.id}
-                    disabled={busy}
-                    onClick={() => addToPlaylist(playlist)}
-                  >
-                    <span>
-                      <strong>{playlist.name}</strong>
-                      {playlist.description ? (
-                        <small>{playlist.description}</small>
-                      ) : null}
-                    </span>
-                    <Plus aria-hidden="true" size={16} />
-                  </button>
-                ))
+                <>
+                  {results.map((playlist) => (
+                    <button
+                      className="playlist-dialog-option"
+                      type="button"
+                      key={playlist.id}
+                      aria-disabled={busy || undefined}
+                      onClick={() => {
+                        if (busy) return;
+                        addToPlaylist(playlist);
+                      }}
+                    >
+                      <span>
+                        <strong>{playlist.name}</strong>
+                        {playlist.description ? (
+                          <small>{playlist.description}</small>
+                        ) : null}
+                      </span>
+                      <Plus aria-hidden="true" size={16} />
+                    </button>
+                  ))}
+                  {loadingList ? (
+                    <p className="playlist-dialog-feedback" role="status">
+                      <LoaderCircle
+                        className="spin"
+                        aria-hidden="true"
+                        size={16}
+                      />
+                      Loading playlists…
+                    </p>
+                  ) : null}
+                </>
               ) : (
                 <p className="playlist-dialog-feedback">
                   No editable playlists found.
                 </p>
               )}
             </div>
+            {busy ? (
+              <p className="playlist-dialog-feedback" role="status">
+                <LoaderCircle className="spin" aria-hidden="true" size={16} />
+                Adding…
+              </p>
+            ) : null}
             <div className="playlist-dialog-footer">
               <button
                 className="secondary-button"
                 type="button"
-                disabled={busy}
+                aria-disabled={busy || undefined}
                 onClick={() => {
+                  if (busy) return;
                   setDialog({ ...dialog, mode: "create", fromPicker: true });
                   setError(undefined);
                   window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -569,6 +606,9 @@ export function PlaylistDialogs(): JSX.Element | null {
                   setParentFolderId(event.currentTarget.value)
                 }
               >
+                {loadingFolders ? (
+                  <option disabled>Loading folders…</option>
+                ) : null}
                 <option value="">Library</option>
                 {folderChoices.map((option) => (
                   <option key={option.id} value={option.id}>
@@ -588,8 +628,9 @@ export function PlaylistDialogs(): JSX.Element | null {
               <button
                 className="secondary-button"
                 type="button"
-                disabled={busy}
+                aria-disabled={busy || undefined}
                 onClick={() => {
+                  if (busy) return;
                   if (!dialog.fromPicker) {
                     closeDialog();
                     return;
@@ -597,11 +638,16 @@ export function PlaylistDialogs(): JSX.Element | null {
                   setDialog({ ...dialog, mode: "picker" });
                   setError(undefined);
                   setQuery("");
+                  window.setTimeout(() => inputRef.current?.focus(), 0);
                 }}
               >
                 {dialog.fromPicker ? "Back to playlists" : "Cancel"}
               </button>
-              <button className="primary-button" type="submit" disabled={busy}>
+              <button
+                className="primary-button"
+                type="submit"
+                aria-disabled={busy || undefined}
+              >
                 {busy
                   ? "Creating…"
                   : folder
@@ -611,9 +657,9 @@ export function PlaylistDialogs(): JSX.Element | null {
             </div>
           </form>
         )}
-        {error ? (
+        {shownError ? (
           <p className="playlist-dialog-error" role="alert">
-            {error}
+            {shownError}
           </p>
         ) : null}
       </section>

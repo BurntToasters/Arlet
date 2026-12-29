@@ -6,8 +6,27 @@ export const FOCUSABLE_SELECTOR =
 
 /** Open key layers, newest last. Only the newest acts on Tab and Escape. */
 const layers: object[] = [];
+/** Scrim dialogs leave the title bar's controls inert while they are open. */
+const blockingLayers = new Set<object>();
+const blockingSubscribers = new Set<(open: boolean) => void>();
 /** A press the top layer took, so closing it cannot pass the press down. */
 const taken = new WeakSet<Event>();
+
+function notifyBlocking(): void {
+  const open = blockingLayers.size > 0;
+  for (const listener of blockingSubscribers) listener(open);
+}
+
+/** Subscribes to scrim-dialog state; runs at once and before focus returns. */
+export function subscribeScrimDialogs(
+  listener: (open: boolean) => void,
+): () => void {
+  blockingSubscribers.add(listener);
+  listener(blockingLayers.size > 0);
+  return () => {
+    blockingSubscribers.delete(listener);
+  };
+}
 
 export function pushKeyLayer(): { isTop: () => boolean; release: () => void } {
   const layer = {};
@@ -68,8 +87,12 @@ function trapTab(
   const last = focusable[focusable.length - 1];
   if (!first || !last) return;
   const active = document.activeElement;
-  // The dialog itself counts as outside: Shift+Tab from it would leave.
-  const outside = !dialog.contains(active) || active === dialog;
+  // The dialog itself, or a control skipped as busy, counts as outside: Tab
+  // from it wraps instead of leaving.
+  const outside =
+    !dialog.contains(active) ||
+    active === dialog ||
+    !focusable.includes(active as HTMLElement);
   const wrap = event.shiftKey
     ? active === first || outside
     : active === last || outside;
@@ -117,6 +140,12 @@ export function useModalDialog<T extends HTMLElement>(
       focusTimer = window.setTimeout(focusInitial, 0);
     else focusInitial();
     const layer = pushKeyLayer();
+    const blocking =
+      dialog?.closest(".update-modal-scrim, .playlist-dialog-backdrop") != null;
+    if (blocking) {
+      blockingLayers.add(layer);
+      notifyBlocking();
+    }
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== "Escape" && event.key !== "Tab") return;
       if (taken.has(event) || !layer.isTop()) return;
@@ -137,6 +166,10 @@ export function useModalDialog<T extends HTMLElement>(
       if (focusTimer !== undefined) window.clearTimeout(focusTimer);
       document.removeEventListener("keydown", onKeyDown, capture);
       layer.release();
+      if (blocking) {
+        blockingLayers.delete(layer);
+        notifyBlocking();
+      }
       const current = document.activeElement;
       const lost =
         !current ||

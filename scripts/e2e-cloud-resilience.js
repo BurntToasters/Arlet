@@ -757,15 +757,15 @@ async function reconnectDuringDownload(page, check) {
         const url = new URL(String(input?.url ?? input));
         if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
       } catch {}
-      if (command === "plugin:updater|check") {
+      if (command === "check_update") {
         return answer({ rid: 999000001, currentVersion: "0.0.0", version: "999.0.0", body: "Fixture", rawJson: {} });
       }
-      if (command === "plugin:updater|download") return new Promise(() => {});
+      if (command === "download_update") return new Promise(() => {});
       return native.call(window, input, init);
     };
     location.hash = "#/settings";
     return true;`);
-  const checkNow = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
+  const checkNow = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled && node.getAttribute("aria-disabled") !== "true")`;
   const ready = await waitFor(page, checkNow, 45_000);
   await page.evaluate(`${checkNow}?.click(); return true;`);
   const downloading = await waitFor(
@@ -1134,6 +1134,100 @@ async function requiredUpdateLeavesMini(
     identifier: shortener.identifier,
   });
   state.injected.splice(state.injected.indexOf(shortener.identifier), 1);
+
+  // A busy Check for updates keeps focus and traps Shift+Tab in the dialog.
+  await page.evaluate(`
+    const native = window.fetch.bind(window);
+    window.__ARLET_CLOUD_CHECK__ = { native, release: null };
+    window.fetch = (input, init) => {
+      let command = "";
+      try {
+        const url = new URL(String(input?.url ?? input));
+        if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+      } catch {}
+      if (command === "check_update") {
+        return new Promise((resolve) => {
+          window.__ARLET_CLOUD_CHECK__.release = () =>
+            resolve(new Response("null", {
+              headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+            }));
+        });
+      }
+      return native(input, init);
+    };
+    return true;`);
+  const checkFocused = await page.evaluate(`
+    const button = [...document.querySelectorAll(".update-modal button")]
+      .find((node) => node.textContent.trim() === "Check for updates");
+    button?.focus();
+    button?.click();
+    return Boolean(button);`);
+  const busyFocus = await waitFor(
+    page,
+    `(() => {
+      const button = [...document.querySelectorAll(".update-modal button")]
+        .find((node) => node.textContent.trim() === "Check for updates");
+      return Boolean(button) && document.activeElement === button && button.getAttribute("aria-disabled") === "true";
+    })()`,
+    5000,
+  );
+  const busyState = await page.evaluate(`
+    const button = [...document.querySelectorAll(".update-modal button")]
+      .find((node) => node.textContent.trim() === "Check for updates");
+    return {
+      ariaDisabled: button?.getAttribute("aria-disabled") ?? null,
+      disabled: button?.disabled ?? null,
+      focused: document.activeElement === button,
+    };`);
+  await page.send("Input.dispatchKeyEvent", {
+    type: "rawKeyDown",
+    key: "Tab",
+    code: "Tab",
+    windowsVirtualKeyCode: 9,
+    modifiers: 8,
+  });
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Tab",
+    code: "Tab",
+    windowsVirtualKeyCode: 9,
+    modifiers: 8,
+  });
+  await sleep(150);
+  const shiftTabInside = await page.evaluate(`
+    return Boolean(document.querySelector(".update-modal")?.contains(document.activeElement));`);
+  check(
+    "a busy Check for updates keeps focus and Shift+Tab stays in the required-update dialog",
+    checkFocused &&
+      busyFocus &&
+      busyState.ariaDisabled === "true" &&
+      busyState.disabled === false &&
+      busyState.focused &&
+      shiftTabInside,
+    {
+      checkFocused,
+      busyFocus,
+      busyState,
+      shiftTabInside,
+      active: await page.evaluate(
+        "return document.activeElement?.textContent?.trim() ?? null;",
+      ),
+    },
+  );
+  await page.evaluate(`
+    window.__ARLET_CLOUD_CHECK__?.release?.();
+    return true;`);
+  await waitFor(
+    page,
+    `![...document.querySelectorAll(".update-modal button")].some((node) => node.textContent.trim() === "Check for updates" && node.getAttribute("aria-disabled") === "true")`,
+    8000,
+  );
+  await page.evaluate(`
+    if (window.__ARLET_CLOUD_CHECK__) {
+      window.fetch = window.__ARLET_CLOUD_CHECK__.native;
+      delete window.__ARLET_CLOUD_CHECK__;
+    }
+    return true;`);
 
   // Clears the gate the way mandatory-update does: a newer policy, then the
   // dialog's own Check for updates.

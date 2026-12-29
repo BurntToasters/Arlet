@@ -14,17 +14,16 @@ import {
   LoaderCircle,
   Minimize2,
   MonitorCog,
-  Moon,
   Palette,
   Play,
   RefreshCw,
   RotateCcw,
   Scale,
-  Sun,
   UserRound,
+  X,
 } from "lucide-preact";
 import type { JSX, TargetedEvent } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   useAppController,
   useAppSelector,
@@ -35,6 +34,8 @@ import { useOnline } from "../app/use-online.ts";
 import { lazyView } from "../components/lazy.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { ResetSettingsDialog } from "../components/ResetSettingsDialog.tsx";
+import { requestSignOut } from "../components/SignOutDialog.tsx";
+import { useModalDialog } from "../components/use-modal-dialog.ts";
 import {
   createTauriEnvironmentAdapter,
   type NativeDiagnosticsInfo,
@@ -57,6 +58,79 @@ interface LicensesDialogProps {
   onClose: () => void;
 }
 
+function LicensesDialogShell({
+  onClose,
+  retry,
+}: {
+  onClose: () => void;
+  retry?: () => void;
+}): JSX.Element {
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalDialog(dialogRef, {
+    escapeAnywhere: true,
+    initialFocus: () => dialogRef.current,
+    onEscape: (event) => {
+      event.preventDefault();
+      onClose();
+    },
+  });
+  return (
+    <div
+      className="playlist-dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section
+        ref={dialogRef}
+        className="playlist-dialog licenses-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-busy={retry ? undefined : true}
+        aria-label="Open-source licenses"
+        tabIndex={-1}
+      >
+        <header className="playlist-dialog-header">
+          <div>
+            <span className="eyebrow">Arlet</span>
+            <h2 id="licenses-dialog-title">Open-source licenses</h2>
+          </div>
+          <button
+            className="icon-button"
+            type="button"
+            aria-label="Close licenses"
+            onClick={onClose}
+          >
+            <X aria-hidden="true" size={17} />
+          </button>
+        </header>
+        {retry ? (
+          <EmptyState
+            compact
+            icon={AlertCircle}
+            title="Licenses couldn't be shown"
+            description="The license list didn't load. Try again, or close this dialog."
+            action={
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={retry}
+              >
+                Try again
+              </button>
+            }
+          />
+        ) : (
+          <p className="licenses-intro" role="status">
+            Loading licenses…
+          </p>
+        )}
+      </section>
+    </div>
+  );
+}
+
 // The licenses list is large and opened rarely, so its dialog is a separate
 // chunk. Loading and failure keep the dialog shell so Close still works.
 const LicensesDialogView = lazyView<LicensesDialogProps>(
@@ -66,61 +140,9 @@ const LicensesDialogView = lazyView<LicensesDialogProps>(
     ),
   {
     name: "Licenses",
-    loading: ({ onClose }) => (
-      <div
-        className="playlist-dialog-backdrop"
-        role="presentation"
-        onMouseDown={(event) => {
-          if (event.target === event.currentTarget) onClose();
-        }}
-      >
-        <section
-          className="playlist-dialog licenses-dialog"
-          role="dialog"
-          aria-modal="true"
-          aria-busy="true"
-          aria-label="Open-source licenses"
-        >
-          <p className="licenses-intro" role="status">
-            Loading licenses…
-          </p>
-        </section>
-      </div>
-    ),
+    loading: ({ onClose }) => <LicensesDialogShell onClose={onClose} />,
     failed: (retry, { onClose }) => (
-      <div className="playlist-dialog-backdrop" role="presentation">
-        <section
-          className="playlist-dialog licenses-dialog"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Open-source licenses"
-        >
-          <EmptyState
-            compact
-            icon={AlertCircle}
-            title="Licenses couldn't be shown"
-            description="The license list didn't load. Try again, or close this dialog."
-            action={
-              <>
-                <button
-                  className="secondary-button"
-                  type="button"
-                  onClick={retry}
-                >
-                  Try again
-                </button>
-                <button
-                  className="secondary-button"
-                  type="button"
-                  onClick={onClose}
-                >
-                  Close
-                </button>
-              </>
-            }
-          />
-        </section>
-      </div>
+      <LicensesDialogShell onClose={onClose} retry={retry} />
     ),
   },
 );
@@ -341,11 +363,12 @@ export function SettingsView(): JSX.Element {
                     sessionExpired ? "primary-button" : "secondary-button"
                   }
                   type="button"
-                  disabled={authorizationPending}
+                  aria-disabled={authorizationPending || undefined}
                   aria-describedby="sign-in-again-help"
-                  onClick={() =>
-                    void controller.reauthorize().catch(reportActionError)
-                  }
+                  onClick={() => {
+                    if (authorizationPending) return;
+                    void controller.reauthorize().catch(reportActionError);
+                  }}
                 >
                   {authorizationPending ? "Signing in…" : "Sign in again"}
                 </button>
@@ -362,9 +385,7 @@ export function SettingsView(): JSX.Element {
                 <button
                   className="secondary-button"
                   type="button"
-                  onClick={() =>
-                    void controller.signOut().catch(reportActionError)
-                  }
+                  onClick={requestSignOut}
                 >
                   Sign out
                 </button>
@@ -373,14 +394,12 @@ export function SettingsView(): JSX.Element {
               <button
                 className="primary-button"
                 type="button"
-                disabled={
-                  state.initialization.status !== "ready" ||
-                  authorizationPending ||
-                  signingOut
-                }
-                onClick={() =>
-                  void controller.authorize().catch(reportActionError)
-                }
+                disabled={state.initialization.status !== "ready"}
+                aria-disabled={authorizationPending || signingOut || undefined}
+                onClick={() => {
+                  if (authorizationPending || signingOut) return;
+                  void controller.authorize().catch(reportActionError);
+                }}
               >
                 {signingOut
                   ? "Signing out…"
@@ -493,16 +512,27 @@ export function SettingsView(): JSX.Element {
               <span>{updateStatusCopy(state.updates)}</span>
             </div>
             <div className="update-actions">
+              {state.updates.status === "ready" ? (
+                <button
+                  className="primary-button"
+                  type="button"
+                  onClick={() => controller.showPendingUpdate()}
+                >
+                  <Download aria-hidden="true" size={15} strokeWidth={1.8} />
+                  Install update
+                </button>
+              ) : null}
               <button
                 className="secondary-button"
                 type="button"
-                disabled={updateBusy || !updaterAvailable}
+                disabled={!updaterAvailable}
+                aria-disabled={updateBusy || undefined}
                 aria-describedby={
                   updaterAvailable ? undefined : "update-dev-note"
                 }
                 onClick={() => {
                   // The updater reports its own failures in this panel.
-                  if (updaterAvailable) {
+                  if (updaterAvailable && !updateBusy) {
                     void controller.checkForUpdates().catch(() => undefined);
                   }
                 }}
@@ -644,21 +674,34 @@ export function SettingsView(): JSX.Element {
             </span>
             <div>
               <h2 id="appearance-heading">Appearance</h2>
-              <p>Choose how Arlet sits in your Windows desktop.</p>
+              <p>
+                Choose how Arlet sits in your Windows desktop. It follows
+                Windows contrast and reduced-motion preferences.
+              </p>
             </div>
           </div>
           <div className="settings-fields">
-            <label className="settings-field">
-              <span>
-                <MonitorCog aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
-                Theme
-              </span>
-              <select value={settings.theme} onChange={updateTheme}>
-                <option value="system">Use system setting</option>
-                <option value="light">Light</option>
-                <option value="dark">Dark</option>
-              </select>
-            </label>
+            <div className="settings-item">
+              <label className="settings-field">
+                <span>
+                  <MonitorCog aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
+                  Theme
+                </span>
+                <select
+                  value={settings.theme}
+                  aria-describedby="theme-help"
+                  onChange={updateTheme}
+                >
+                  <option value="system">Use system setting</option>
+                  <option value="light">Light</option>
+                  <option value="dark">Dark</option>
+                </select>
+              </label>
+              <p id="theme-help" className="settings-field-help">
+                Use the system theme to keep Arlet in sync with Windows light
+                and dark mode.
+              </p>
+            </div>
             <label className="settings-field">
               <span>
                 <Palette aria-hidden="true" size={16} strokeWidth={1.8} />{" "}
@@ -749,30 +792,6 @@ export function SettingsView(): JSX.Element {
                 in the tray when Show tray icon is on.
               </p>
             </div>
-          </div>
-        </section>
-
-        <section
-          className="settings-section"
-          aria-labelledby="accessibility-heading"
-        >
-          <div className="settings-section-heading">
-            <span className="settings-icon">
-              <Sun aria-hidden="true" size={19} strokeWidth={1.8} />
-            </span>
-            <div>
-              <h2 id="accessibility-heading">Comfort</h2>
-              <p>
-                Arlet follows Windows contrast and reduced-motion preferences.
-              </p>
-            </div>
-          </div>
-          <div className="comfort-note">
-            <Moon aria-hidden="true" size={17} strokeWidth={1.8} />
-            <span>
-              Use the system theme to keep Arlet in sync with Windows light and
-              dark mode.
-            </span>
           </div>
         </section>
 
@@ -1005,9 +1024,10 @@ export function SettingsView(): JSX.Element {
                 </div>
                 <p id="debug-mode-help" className="settings-field-help">
                   Debug mode writes Arlet's log, including how long each song
-                  takes to start, to arlet.log in its app data folder. The log
-                  never contains your Apple Music tokens. Leave it off unless
-                  you are looking into a problem.
+                  takes to start, to
+                  %LOCALAPPDATA%\run.rosie.arlet\logs\arlet.log. The log never
+                  contains your Apple Music tokens. Leave it off unless you are
+                  looking into a problem.
                 </p>
               </div>
               <div className="settings-advanced-group">

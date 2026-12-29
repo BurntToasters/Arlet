@@ -548,18 +548,6 @@ export function searchLimit(
     : fallback;
 }
 
-/**
- * Never called. `ControllerDependencies` in app/controller.ts still names this
- * type; delete both together.
- */
-export function searchCatalogSongs(
-  _instance: MusicKit.MusicKitInstance,
-  _term: string,
-  _options: { limit?: number } = {},
-): Promise<Track[]> {
-  return Promise.resolve([]);
-}
-
 export interface CleanTrackResolution {
   tracks: Track[];
   originalIndices: number[];

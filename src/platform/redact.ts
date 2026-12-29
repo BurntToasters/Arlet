@@ -7,6 +7,8 @@ const TOKEN_PREFIXES = ["eyJ"];
 // that labels them and by exact value once the app has seen them.
 const TOKEN_KEY_PATTERN =
   /((?:music|media)[-_]?user[-_]?token|developer[-_]?token)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi;
+const WINDOWS_PROFILE_PATTERN =
+  /[A-Za-z]:[\\/]+Users[\\/]+[^\\/:*?"<>|\r\n]+/gi;
 const MIN_REGISTERED_LENGTH = 16;
 const registeredValues = new Set<string>();
 
@@ -60,5 +62,14 @@ export function redactSensitive(text: string): string {
     /(authorization\s*:\s*(?:bearer\s+)?)[^\s"']+/gi,
     "$1[REDACTED]",
   );
+  result = result.replace(WINDOWS_PROFILE_PATTERN, "%USERPROFILE%");
   return result;
+}
+
+/** One-line, redacted, length-bounded error text for UI and logs. */
+export function redactMessage(text: string, maxLength = 500): string {
+  return redactSensitive(text)
+    .replace(/[\r\n]+/gu, " ")
+    .trim()
+    .slice(0, maxLength);
 }

@@ -1068,6 +1068,201 @@ function contrast(a, b) {
   return Math.round(((high + 0.05) / (low + 0.05)) * 100) / 100;
 }
 
+function cssRgb(value) {
+  const match = String(value).match(/rgba?\(([^)]+)\)/u);
+  if (!match) return null;
+  return match[1]
+    .split(",")
+    .slice(0, 3)
+    .map((part) => Math.round(Number(part.trim())));
+}
+
+async function pixelAt(page, x, y) {
+  const { data } = await page.send("Page.captureScreenshot", {
+    format: "png",
+    clip: { x, y, width: 1, height: 1, scale: 1 },
+  });
+  return page.evaluate(`
+    const image = new Image();
+    image.src = "data:image/png;base64,${data}";
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(image, 0, 0);
+    return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);`);
+}
+
+const DETAIL_TEXT_SELECTORS = [
+  ".library-detail-copy .eyebrow",
+  ".library-detail-copy .library-detail-artist .curator-link",
+  ".library-detail-copy .library-detail-meta",
+];
+
+async function detailHeaderContrast(page, selectors) {
+  const results = [];
+  for (const theme of THEMES) {
+    await setTheme(page, theme);
+    for (const cover of ["#ffffff", "#000000"]) {
+      const prepared = await page.evaluate(`(async () => {
+        const hero = document.querySelector(".library-detail-hero");
+        const image = hero?.querySelector(
+          "img.detail-hero-backdrop, img.artist-hero-backdrop, img.artist-hero-banner",
+        );
+        if (!image) return false;
+        const svg = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16' fill='${cover}'/></svg>";
+        image.src = "data:image/svg+xml," + encodeURIComponent(svg);
+        if (!image.complete) {
+          await new Promise((resolve) =>
+            image.addEventListener("load", resolve, { once: true }),
+          );
+        }
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        );
+        return true;
+      })()`);
+      if (!prepared) continue;
+      await sleep(80);
+      const boxes = await page.evaluate(`
+        const selectors = ${JSON.stringify(selectors)};
+        return selectors.flatMap((selector) =>
+          [...document.querySelectorAll(selector)].map((node) => {
+            const style = getComputedStyle(node);
+            const rect = node.getBoundingClientRect();
+            return {
+              selector,
+              color: style.color,
+              x: Math.round(rect.left + Math.min(8, Math.max(1, rect.width / 4))),
+              y: Math.round(rect.top + rect.height / 2),
+              visible: rect.width > 0 && rect.height > 0,
+            };
+          }),
+        );`);
+      for (const box of boxes) {
+        if (!box.visible) continue;
+        await page.evaluate(`
+          const node = document.querySelector(${JSON.stringify(box.selector)});
+          if (node) node.style.visibility = "hidden";
+          return true;`);
+        await sleep(30);
+        const background = await pixelAt(page, box.x, box.y);
+        await page.evaluate(`
+          const node = document.querySelector(${JSON.stringify(box.selector)});
+          if (node) node.style.visibility = "";
+          return true;`);
+        const foreground = cssRgb(box.color);
+        results.push({
+          theme,
+          cover,
+          selector: box.selector,
+          ratio:
+            foreground && background.length === 3
+              ? contrast(foreground, background)
+              : 0,
+          foreground: box.color,
+          background,
+          point: [box.x, box.y],
+        });
+      }
+    }
+  }
+  return results;
+}
+
+async function checkDetailHeaders(page, check) {
+  const theme = await page.evaluate(
+    `return document.documentElement.dataset.theme ?? null;`,
+  );
+  try {
+    await fixtureCall(page, "reset");
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    await page.evaluate(
+      `location.hash = "#/album/album-polish?source=catalog"; return true;`,
+    );
+    const albumReady = await waitFor(
+      page,
+      `document.querySelector(".library-detail-hero h1")?.textContent === "Polish Fixture Album" && Boolean(document.querySelector("img.detail-hero-backdrop"))`,
+      15_000,
+    );
+    const album = await detailHeaderContrast(page, DETAIL_TEXT_SELECTORS);
+    const albumFailures = album.filter((item) => item.ratio < 4.5);
+    check(
+      "album header text reaches 4.5:1 over white and black covers in both themes",
+      albumReady && album.length >= 8 && albumFailures.length === 0,
+      { albumReady, failures: albumFailures, lowest: album },
+    );
+
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    await page.evaluate(
+      `location.hash = "#/artist/artist-views?source=catalog"; return true;`,
+    );
+    const artistReady = await waitFor(
+      page,
+      `document.querySelector(".artist-hero h1")?.textContent === "Discovery Artist" && Boolean(document.querySelector("img.artist-hero-banner, img.artist-hero-backdrop"))`,
+      15_000,
+    );
+    const artist = await detailHeaderContrast(page, [
+      ".artist-hero .eyebrow",
+      ".artist-hero h1",
+    ]);
+    const artistFailures = artist.filter((item) => item.ratio < 4.5);
+    check(
+      "artist header text reaches 4.5:1 over white and black banners in both themes",
+      artistReady && artist.length >= 8 && artistFailures.length === 0,
+      { artistReady, failures: artistFailures, lowest: artist },
+    );
+
+    await withViewport(page, 500, 700, async () => {
+      await page.evaluate(`location.hash = "#/home"; return true;`);
+      await page.evaluate(
+        `location.hash = "#/artist/artist-views?source=catalog"; return true;`,
+      );
+      await waitFor(
+        page,
+        `document.querySelector(".artist-hero h1")?.textContent === "Discovery Artist" && document.querySelector(".artist-hero .library-detail-art .artwork-hero")`,
+        15_000,
+      );
+      await sleep(200);
+      const layout = await page.evaluate(`
+        const art = document.querySelector(".artist-hero .library-detail-art");
+        const portrait = art?.querySelector(".artwork-hero");
+        const title = document.querySelector(".artist-hero h1");
+        const copy = document.querySelector(".artist-hero .library-detail-copy");
+        const artRect = art?.getBoundingClientRect();
+        const titleRect = title?.getBoundingClientRect();
+        const copyRect = copy?.getBoundingClientRect();
+        const portraitRect = portrait?.getBoundingClientRect();
+        return {
+          artLeft: artRect?.left ?? null,
+          titleLeft: titleRect?.left ?? null,
+          artWidth: artRect?.width ?? null,
+          portraitWidth: portraitRect?.width ?? null,
+          gap: artRect && copyRect ? copyRect.top - artRect.bottom : null,
+        };`);
+      check(
+        "a narrow artist header aligns the portrait with the title and keeps a gap above the label",
+        layout.artLeft !== null &&
+          Math.abs(layout.artLeft - layout.titleLeft) <= 1 &&
+          layout.artWidth >= 112 &&
+          layout.portraitWidth <= layout.artWidth + 1 &&
+          layout.gap >= 12,
+        layout,
+      );
+    });
+  } finally {
+    await page.evaluate(`
+      const theme = ${JSON.stringify(theme)};
+      if (theme === null) delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = theme;
+      document.activeElement?.blur();
+      location.hash = "#/home";
+      return true;`);
+    await fixtureCall(page, "reset");
+  }
+}
+
 const setVolumeSlider = (page, value) =>
   page.evaluate(`
     document.activeElement?.blur();
@@ -1361,6 +1556,39 @@ export async function runLayout({ page, check }) {
       { pinned, pinShown, pinBox },
     );
 
+    const longTitle = await withViewport(page, 1000, 700, async () => {
+      await waitFor(
+        page,
+        `document.querySelector(".library-detail-hero h1")?.textContent?.startsWith("Big Playlist")`,
+        5000,
+      );
+      await sleep(100);
+      return page.evaluate(`
+        const heading = document.querySelector(".library-detail-hero h1");
+        if (!heading) return null;
+        const style = getComputedStyle(heading);
+        const box = heading.getBoundingClientRect();
+        const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+        return {
+          title: heading.getAttribute("title"),
+          text: heading.textContent.trim(),
+          whiteSpace: style.whiteSpace,
+          overflowWrap: style.overflowWrap,
+          lineClamp: style.webkitLineClamp,
+          lines: box.height / lineHeight,
+        };`);
+    });
+    check(
+      "a long detail title wraps to at most three lines and carries its full title",
+      Boolean(longTitle) &&
+        longTitle.title === longTitle.text &&
+        longTitle.whiteSpace !== "nowrap" &&
+        longTitle.overflowWrap === "anywhere" &&
+        longTitle.lines > 1.5 &&
+        longTitle.lines <= 3.25,
+      longTitle,
+    );
+
     // The pin saves its name, so the sidebar can show it before the playlist
     // list loads (it is not in the fixture's list at all).
     const savedPinName = await (async () => {
@@ -1497,4 +1725,5 @@ export async function runLayout({ page, check }) {
   }
   await checkShell(page, check);
   await checkAccessibility(page, check);
+  await checkDetailHeaders(page, check);
 }

@@ -275,7 +275,9 @@ export function CuratorView({
             <span className="eyebrow">
               {page.kind === "apple" ? "Apple Music curator" : "Curator"}
             </span>
-            <h1 tabIndex={-1}>{page.name}</h1>
+            <h1 tabIndex={-1} title={page.name}>
+              {page.name}
+            </h1>
             {page.notes ? (
               <CatalogNotes
                 key={page.id}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-note-playlist-save-cutoff"
+description = "Enables the note_playlist_save_cutoff command without any pre-configured scope."
+commands.allow = ["note_playlist_save_cutoff"]
+
+[[permission]]
+identifier = "deny-note-playlist-save-cutoff"
+description = "Denies the note_playlist_save_cutoff command without any pre-configured scope."
+commands.deny = ["note_playlist_save_cutoff"]

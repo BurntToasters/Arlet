@@ -145,6 +145,12 @@ const clickNotice = (page, text) =>
     button?.click();
     return Boolean(button);`);
 
+async function pressEscape(page) {
+  const key = { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 };
+  await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+}
+
 const noticeShown = (page, timeoutMs = 10_000) =>
   waitFor(page, `Boolean(document.querySelector(${q(NOTICE)}))`, timeoutMs);
 const noticeGone = (page, timeoutMs = 15_000) =>
@@ -258,22 +264,44 @@ async function waitForAccountDataClearSettlement(
   return last;
 }
 
+/** The confirm button in the Sign out dialog, distinct from Settings' button. */
+export const SIGN_OUT_CONFIRM = 'button[data-action="confirm-sign-out"]';
+
+/** Waits for the Sign out dialog and confirms it. */
+export async function confirmSignOut(page, timeoutMs = 10_000) {
+  const shown = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(SIGN_OUT_CONFIRM)}))`,
+    timeoutMs,
+  );
+  if (!shown) return false;
+  return page.evaluate(`
+    const button = document.querySelector(${q(SIGN_OUT_CONFIRM)});
+    button?.click();
+    return Boolean(button);`);
+}
+
 export async function clickSignOut(page) {
   const hasNotice = await page.evaluate(
     `return Boolean(document.querySelector(${q(NOTICE)}));`,
   );
-  if (hasNotice) return clickNotice(page, "Sign out");
-  const ready = await openHash(
-    page,
-    "#/settings",
-    `[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign out")`,
-  );
-  if (!ready) return false;
-  return page.evaluate(`
-    const button = [...document.querySelectorAll("button")]
-      .find((node) => node.textContent.trim() === "Sign out");
-    button?.click();
-    return Boolean(button);`);
+  let clicked = false;
+  if (hasNotice) {
+    clicked = await clickNotice(page, "Sign out");
+  } else {
+    const ready = await openHash(
+      page,
+      "#/settings",
+      `[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign out")`,
+    );
+    if (!ready) return false;
+    clicked = await page.evaluate(`
+      const button = [...document.querySelectorAll("button")]
+        .find((node) => node.textContent.trim() === "Sign out");
+      button?.click();
+      return Boolean(button);`);
+  }
+  return clicked && (await confirmSignOut(page));
 }
 
 const openHash = async (page, hash, ready, timeoutMs = 10_000) => {
@@ -396,7 +424,7 @@ async function saveRecentSearch(page) {
   await pressEnter(page);
   await waitFor(
     page,
-    `Boolean(document.querySelector(".search-top-section .search-tile-featured"))`,
+    `document.querySelector('#search-source-panel')?.getAttribute("aria-busy") !== "true" && Boolean(document.querySelector(".search-top-section .search-tile-featured"))`,
     15_000,
   );
 }
@@ -1906,7 +1934,9 @@ async function signInWindow(page, check) {
     8000,
   );
   // The banner's Sign out is off while a sign-in waits; Settings' is not.
-  const signedOut = await clickButton(page, "Sign out", ".account-card");
+  const signedOut =
+    (await clickButton(page, "Sign out", ".account-card")) &&
+    (await confirmSignOut(page));
   const ready = await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
   const afterSignOut = await popupState(page);
   await drainHeldSignIns(page);
@@ -2071,7 +2101,7 @@ async function slowLogout(page, check) {
   const clicked = await clickSignOut(page);
   const signingOut = await waitFor(
     page,
-    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Signing out…" && node.disabled)`,
+    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Signing out…" && (node.disabled || node.getAttribute("aria-disabled") === "true"))`,
     1000,
   );
   const shown = await page.evaluate(`return {
@@ -2115,6 +2145,204 @@ async function oldQueueAfterSignOut(page, check) {
     `document.querySelector(${q(toggle)})?.click(); return true;`,
   );
   await signInFromSettings(page);
+}
+
+/** The Sign out confirmation: all three entry points, Cancel, then Confirm. */
+async function signOutConfirmation(page, check) {
+  const seeded = await seedAccountData(page);
+  await openHash(page, "#/settings");
+  const settingsClick = await page.evaluate(`
+    const button = [...document.querySelectorAll(".account-card button")]
+      .find((node) => node.textContent.trim() === "Sign out");
+    button?.click();
+    return Boolean(button);`);
+  const dialogShown = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(SIGN_OUT_CONFIRM)}))`,
+    8000,
+  );
+  const cancelFocused = await waitFor(
+    page,
+    `document.activeElement?.textContent.trim() === "Cancel" && Boolean(document.activeElement?.closest("[role='alertdialog']"))`,
+    3000,
+  );
+  const dialogText = await page.evaluate(
+    `return document.querySelector("[aria-labelledby='sign-out-title']")?.textContent ?? "";`,
+  );
+  const describesErased =
+    dialogText.includes("Pinned playlists") &&
+    dialogText.includes("Saved queue and playback position") &&
+    dialogText.includes("Recent searches") &&
+    dialogText.includes("Saved library data");
+  const cancelled = await page.evaluate(`
+    [...document.querySelectorAll("[aria-labelledby='sign-out-title'] button")]
+      .find((node) => node.textContent.trim() === "Cancel")?.click();
+    return true;`);
+  const closed = await waitFor(
+    page,
+    `!document.querySelector(${q(SIGN_OUT_CONFIRM)})`,
+    5000,
+  );
+  const keptAfterCancel =
+    (await storedPinIds(page))?.includes(FIXTURE_PIN_ID) === true &&
+    (await savedPlaybackSession(page)) !== null &&
+    (await pinKept(page));
+
+  await page.evaluate(
+    `document.querySelector(${q(STATUS)})?.click(); return true;`,
+  );
+  const menu = await waitFor(
+    page,
+    `Boolean(document.querySelector(".connection-popover"))`,
+    5000,
+  );
+  const titlebarClick =
+    menu &&
+    (await page.evaluate(`
+      [...document.querySelectorAll(".connection-popover [role='menuitem']")]
+        .find((node) => node.textContent.trim() === "Sign out")?.click();
+      return true;`));
+  const titlebarDialog = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(SIGN_OUT_CONFIRM)}))`,
+    5000,
+  );
+  await pressEscape(page);
+  const titlebarClosed = await waitFor(
+    page,
+    `!document.querySelector(${q(SIGN_OUT_CONFIRM)})`,
+    5000,
+  );
+  const titlebarFocus = await waitFor(
+    page,
+    `document.activeElement === document.querySelector(${q(STATUS)})`,
+    3000,
+  );
+  const titlebarUsable = await page.evaluate(`
+    return document.querySelector(".titlebar-navigation")?.inert === false &&
+      document.querySelector(".titlebar-status-wrap")?.inert === false;`);
+  await page.evaluate(
+    `document.querySelector(${q(STATUS)})?.click(); return true;`,
+  );
+  const titlebarMenuShown = await waitFor(
+    page,
+    `Boolean(document.querySelector(".connection-popover"))`,
+    3000,
+  );
+  await page.evaluate(
+    `document.querySelector(${q(STATUS)})?.click(); return true;`,
+  );
+  check(
+    "closing Sign out from the title bar returns focus to the status button and unlocks the title bar",
+    titlebarDialog &&
+      titlebarClosed &&
+      titlebarFocus &&
+      titlebarUsable &&
+      titlebarMenuShown,
+    {
+      titlebarDialog,
+      titlebarClosed,
+      titlebarFocus,
+      titlebarUsable,
+      titlebarMenuShown,
+    },
+  );
+
+  await fixtureCall(page, "emitAuthorizationStatus", [false]);
+  const notice = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(NOTICE)}))`,
+    8000,
+  );
+  const noticeClick = notice && (await clickNotice(page, "Sign out"));
+  const noticeDialog = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(SIGN_OUT_CONFIRM)}))`,
+    5000,
+  );
+  await page.evaluate(`
+    [...document.querySelectorAll("[aria-labelledby='sign-out-title'] button")]
+      .find((node) => node.textContent.trim() === "Cancel")?.click();
+    return true;`);
+  const noticeClosed = await waitFor(
+    page,
+    `!document.querySelector(${q(SIGN_OUT_CONFIRM)})`,
+    5000,
+  );
+  const keptAfterNotice =
+    (await storedPinIds(page))?.includes(FIXTURE_PIN_ID) === true &&
+    (await savedPlaybackSession(page)) !== null;
+  await fixtureCall(page, "emitAuthorizationStatus", [true]);
+
+  await openHash(page, "#/settings");
+  const confirmClick = await page.evaluate(`
+    [...document.querySelectorAll(".account-card button")]
+      .find((node) => node.textContent.trim() === "Sign out")?.click();
+    return true;`);
+  const confirmShown = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(SIGN_OUT_CONFIRM)}))`,
+    5000,
+  );
+  const confirmed = confirmShown && (await confirmSignOut(page));
+  const signedOut = await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
+  const pinsAfter = await storedPinIds(page);
+  const sessionAfter = await savedPlaybackSession(page);
+  const cleared =
+    Array.isArray(pinsAfter) && pinsAfter.length === 0 && sessionAfter === null;
+  check(
+    "Sign out asks first in Settings, the title bar and the banner; Cancel keeps pins and queue, Confirm clears them",
+    seeded.pinned &&
+      seeded.playing &&
+      settingsClick &&
+      dialogShown &&
+      cancelFocused &&
+      describesErased &&
+      cancelled &&
+      closed &&
+      keptAfterCancel &&
+      titlebarClick &&
+      titlebarDialog &&
+      titlebarClosed &&
+      notice &&
+      noticeClick &&
+      noticeDialog &&
+      noticeClosed &&
+      keptAfterNotice &&
+      confirmClick &&
+      confirmShown &&
+      confirmed &&
+      signedOut &&
+      cleared,
+    {
+      seeded,
+      settingsClick,
+      dialogShown,
+      cancelFocused,
+      describesErased,
+      cancelled,
+      closed,
+      keptAfterCancel,
+      titlebarClick,
+      titlebarDialog,
+      titlebarClosed,
+      notice,
+      noticeClick,
+      noticeDialog,
+      noticeClosed,
+      keptAfterNotice,
+      confirmClick,
+      confirmShown,
+      confirmed,
+      signedOut,
+      cleared,
+      pinsAfter,
+      sessionAfter,
+    },
+  );
+  const restored = await signInFromSettings(page);
+  await sleep(500);
+  check("Sign out confirmation check ends signed in", restored, { restored });
 }
 
 /** Reloads with MusicKit held at its start, after `options` reach the fixture. */
@@ -2540,6 +2768,9 @@ export async function runAccountSession({ page, check, artifactDir, dataDir }) {
     await group(check, "slow logout", () => slowLogout(page, check));
     await group(check, "queue after sign-out", () =>
       oldQueueAfterSignOut(page, check),
+    );
+    await group(check, "sign out confirmation", () =>
+      signOutConfirmation(page, check),
     );
     await group(check, "startup states", () => startupStates(page, check));
     await group(check, "search and sidebar", () =>

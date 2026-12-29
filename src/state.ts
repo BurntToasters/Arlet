@@ -39,7 +39,7 @@ import type {
   UpdateState,
   RuntimeAppState,
 } from "./state-types.ts";
-import { redactSensitive } from "./platform/redact.ts";
+import { redactMessage, redactSensitive } from "./platform/redact.ts";
 import { isSameTrack } from "./domain/music.ts";
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -58,6 +58,42 @@ export const DEFAULT_SETTINGS: AppSettings = {
   explicitContent: "auto",
   singleKeyShortcuts: true,
 };
+
+const DIAGNOSTIC_FAILURES_KEY = "arlet.diagnostics.failures.v1";
+const MAX_STORED_FAILURES = 100;
+
+function readStoredFailures(): string[] {
+  try {
+    const raw =
+      typeof sessionStorage === "undefined"
+        ? null
+        : sessionStorage.getItem(DIAGNOSTIC_FAILURES_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((value): value is string => typeof value === "string")
+      .slice(-MAX_STORED_FAILURES)
+      .map((value) => redactSensitive(value));
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredFailures(failures: readonly string[]): void {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    if (failures.length) {
+      sessionStorage.setItem(
+        DIAGNOSTIC_FAILURES_KEY,
+        JSON.stringify(failures.slice(-MAX_STORED_FAILURES)),
+      );
+    } else {
+      sessionStorage.removeItem(DIAGNOSTIC_FAILURES_KEY);
+    }
+  } catch {
+    // A failed write only loses failures across a reload.
+  }
+}
 
 const initialPlaybackState: PlaybackState = {
   status: "idle",
@@ -311,7 +347,7 @@ const initialState: RuntimeAppState = {
   playHistory: [],
 };
 
-function cloneInitialState(): RuntimeAppState {
+function cloneInitialState(restoreFailures = false): RuntimeAppState {
   return {
     ...initialState,
     playback: { ...initialPlaybackState },
@@ -331,7 +367,7 @@ function cloneInitialState(): RuntimeAppState {
     diagnostics: {
       ...initialState.diagnostics,
       logs: [],
-      failures: [],
+      failures: restoreFailures ? readStoredFailures() : [],
       sessionStartedAt: Date.now(),
     },
     library: createInitialLibraryState(),
@@ -344,7 +380,7 @@ function cloneInitialState(): RuntimeAppState {
   };
 }
 
-let state: RuntimeAppState = cloneInitialState();
+let state: RuntimeAppState = cloneInitialState(true);
 const subscribers = new Set<() => void>();
 // Playback ticks arrive several times a second. They notify only this
 // channel so library views do not re-render while music plays.
@@ -378,10 +414,7 @@ function update(next: RuntimeAppState): void {
 }
 
 function sanitizeRenderableError(message: string): string {
-  return redactSensitive(message)
-    .replace(/[\r\n]+/gu, " ")
-    .trim()
-    .slice(0, 500);
+  return redactMessage(message);
 }
 
 export function getState(): Readonly<RuntimeAppState> {
@@ -870,10 +903,14 @@ export function appendDiagnosticLog(line: string, failure = false): void {
   };
   // Only failures are rendered; notifying for every log line re-rendered
   // the whole shell.
-  if (failure) notify();
+  if (failure) {
+    writeStoredFailures(failures);
+    notify();
+  }
 }
 
 export function clearDiagnosticLogs(): void {
+  writeStoredFailures([]);
   update({
     ...state,
     diagnostics: { ...state.diagnostics, logs: [], failures: [] },
@@ -1083,6 +1120,7 @@ export function resetState(): void {
   const { volume, muted, modeCapabilities, shuffleMode, repeatMode, bitrate } =
     state.playback;
   const developerTokenExpiresAt = state.developerTokenExpiresAt;
+  writeStoredFailures([]);
   const initial = cloneInitialState();
   state = {
     ...initial,
@@ -1106,5 +1144,6 @@ export function resetState(): void {
 }
 
 export function resetApplicationState(): void {
+  writeStoredFailures([]);
   update(cloneInitialState());
 }

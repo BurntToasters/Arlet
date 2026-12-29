@@ -2,7 +2,8 @@
 .playlist-dialog-backdrop {
   position: fixed;
   z-index: 110;
-  inset: 0;
+  /* Leaves the title bar free to drag and close the window. */
+  inset: var(--titlebar-height) 0 0;
   display: grid;
   place-items: center;
   padding: 20px;
@@ -13,9 +14,10 @@
 .playlist-dialog {
   display: grid;
   width: min(440px, 100%);
-  max-height: min(650px, calc(100vh - 40px));
+  max-height: min(650px, calc(100vh - var(--titlebar-height) - 40px));
   gap: 14px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 19px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
@@ -162,6 +164,7 @@
 
 .playlist-dialog-form textarea {
   min-height: 74px;
+  max-height: 30vh;
   resize: vertical;
 }
 
@@ -223,58 +226,12 @@
 }
 
 @media (max-width: 720px) {
-  .library-heading-actions {
-    padding-top: 8px;
-  }
-
-  .library-detail-hero {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .library-detail-art,
-  .library-detail-art .artwork-hero,
-  .library-detail-icon {
-    width: 96px;
-    height: 96px;
-  }
-
-  .artist-hero .library-detail-art .artwork-hero,
-  .artist-hero .library-detail-icon {
-    width: 112px;
-    height: 112px;
-  }
-
-  .library-detail-copy h1 {
-    white-space: normal;
-  }
-
-  .library-track-row {
-    grid-template-columns: 22px 36px minmax(0, 1fr) 16px 42px;
-    gap: 8px;
-    padding-right: 8px;
-    padding-left: 8px;
-  }
-
-  .library-track-row .song-row-artwork {
-    width: 36px;
-    height: 36px;
-  }
-
-  .library-track-row .explicit-badge {
-    display: none;
-  }
-
   .home-discovery-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .home-feed-section > .section-heading {
     gap: 12px;
-  }
-
-  .library-heading {
-    display: block;
   }
 
   .update-footer {

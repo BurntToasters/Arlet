@@ -11,6 +11,8 @@ export interface SearchGroupsContext {
   groups: SearchResourceGroups;
   source: "catalog" | "library";
   canPlay: boolean;
+  /** True while the groups show an earlier term during a new search. */
+  stale: boolean;
   controller: AppController;
 }
 

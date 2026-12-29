@@ -7,6 +7,7 @@ import {
   sleep,
   waitFor as pollFor,
 } from "./e2e-helpers.js";
+import { confirmSignOut } from "./e2e-account-session.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
@@ -135,6 +136,9 @@ async function staleProbe(page, check) {
 
   await settings(page);
   await clickEnabled(page, "Sign out");
+  if (!(await confirmSignOut(page))) {
+    throw new Error("Sign out dialog did not open");
+  }
   await required(
     page,
     `window.__ARLET_E2E_MUSIC__.snapshot().authorized === false && [...document.querySelectorAll("button")].some((button) => button.textContent.trim() === "Sign in" && !button.disabled)`,
@@ -281,6 +285,9 @@ async function lateAuthorization(page, check) {
   let result;
   try {
     await clickEnabled(page, "Sign out");
+    if (!(await confirmSignOut(page))) {
+      throw new Error("Sign out dialog did not open");
+    }
     await required(
       page,
       `window.__ARLET_E2E_MUSIC__.snapshot().authorized === false && [...document.querySelectorAll("button")].some((button) => button.textContent.trim() === "Sign in")`,
@@ -803,6 +810,394 @@ async function settingsSave(page, check, dataDir, logDir, artifactDir) {
   return { before, volume, failedSave, recoveredTheme, afterRecovery };
 }
 
+async function installClipboardSpy(page) {
+  await page.evaluate(`
+    if (!window.__ARLET_AUDIT_INVOKE__) {
+      const original = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
+      window.__ARLET_AUDIT_INVOKE__ = original;
+      window.__ARLET_AUDIT_CLIPBOARD__ = [];
+      window.__TAURI_INTERNALS__.invoke = (command, args, ...rest) => {
+        if (command === "plugin:clipboard-manager|write_text") {
+          window.__ARLET_AUDIT_CLIPBOARD__.push(String(args?.text ?? ""));
+          return Promise.resolve(null);
+        }
+        return original(command, args, ...rest);
+      };
+    }
+    window.__ARLET_AUDIT_CLIPBOARD__.length = 0;
+    return true;`);
+}
+
+async function copyDiagnostics(page) {
+  await installClipboardSpy(page);
+  const clicked = await page.evaluate(`
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => node.textContent.includes("Copy diagnostics report"));
+    button?.click();
+    return Boolean(button);`);
+  if (!clicked) return null;
+  await waitFor(page, `window.__ARLET_AUDIT_CLIPBOARD__.length > 0`, 5000);
+  return page.evaluate(
+    `return window.__ARLET_AUDIT_CLIPBOARD__.at(-1) ?? null;`,
+  );
+}
+
+async function failHomeDate(page, message) {
+  await page.evaluate(`
+    window.__ARLET_AUDIT_DTF__ ??= Intl.DateTimeFormat;
+    const Original = window.__ARLET_AUDIT_DTF__;
+    const check = (options) => {
+      if (options && options.weekday === "long" && options.month === "long" && options.day === "numeric") {
+        throw new Error(${q(message)});
+      }
+    };
+    Intl.DateTimeFormat = new Proxy(Original, {
+      construct(target, args) { check(args[1]); return new target(...args); },
+      apply(target, thisArg, args) { check(args[1]); return new target(...args); },
+    });
+    return true;`);
+}
+
+async function restoreDateTimeFormat(page) {
+  await page.evaluate(`
+    if (window.__ARLET_AUDIT_DTF__) {
+      Intl.DateTimeFormat = window.__ARLET_AUDIT_DTF__;
+      delete window.__ARLET_AUDIT_DTF__;
+    }
+    return true;`);
+}
+
+async function survivesReload(page, expression, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (await page.evaluate(`return Boolean(${expression});`)) return true;
+    } catch {
+      // The old document is going away.
+    }
+    await sleep(100);
+  }
+  return false;
+}
+
+async function fatalRender(page, check) {
+  await fresh(page);
+  await route(
+    page,
+    "#/library/albums",
+    `document.querySelector(".library-card, .library-card-grid, .content-area .empty-state")`,
+    15_000,
+  );
+  await page.evaluate(`
+    window.__ARLET_AUDIT_DTF__ ??= Intl.DateTimeFormat;
+    const Original = window.__ARLET_AUDIT_DTF__;
+    const check = (options) => {
+      if (options && options.dateStyle === "medium" && options.timeStyle === "short") {
+        throw new Error("Fixture shell failure");
+      }
+    };
+    Intl.DateTimeFormat = new Proxy(Original, {
+      construct(target, args) { check(args[1]); return new target(...args); },
+      apply(target, thisArg, args) { check(args[1]); return new target(...args); },
+    });
+    return true;`);
+  await page.evaluate(`location.hash = "#/settings"; return true;`);
+  const shown = await waitFor(
+    page,
+    `Boolean(document.querySelector(".fatal-render-error"))`,
+    8000,
+  );
+  const screen = await page.evaluate(`
+    const node = document.querySelector(".fatal-render-error");
+    return {
+      text: node?.textContent ?? "",
+      copy: [...(node?.querySelectorAll("button") ?? [])].some((button) => button.textContent.includes("Copy diagnostics report")),
+      reload: [...(node?.querySelectorAll("button") ?? [])].some((button) => button.textContent.trim() === "Reload Arlet"),
+    };`);
+  const reportBefore = await copyDiagnostics(page);
+  const beforeOk =
+    typeof reportBefore === "string" &&
+    reportBefore.includes("Arlet failed to render") &&
+    reportBefore.includes("Fixture shell failure");
+  await page.evaluate(`
+    window.__ARLET_AUDIT_OLD__ = true;
+    [...document.querySelectorAll(".fatal-render-error button")]
+      .find((button) => button.textContent.trim() === "Reload Arlet")?.click();
+    return true;`);
+  const reloaded = await survivesReload(
+    page,
+    `!window.__ARLET_AUDIT_OLD__ && document.querySelector(".app-shell .player-bar")`,
+    30_000,
+  );
+  await route(
+    page,
+    "#/settings",
+    `[...document.querySelectorAll("button")].some((node) => node.textContent.includes("Copy diagnostics report"))`,
+    15_000,
+  );
+  const reportAfter = await copyDiagnostics(page);
+  const persisted =
+    typeof reportAfter === "string" &&
+    reportAfter.includes("Arlet failed to render") &&
+    reportAfter.includes("Fixture shell failure");
+  const truthful = !screen.text.includes("saved to Arlet's log");
+  check(
+    "the fatal error screen tells the truth and its Copy diagnostics report keeps the failure across Reload Arlet",
+    shown &&
+      screen.copy &&
+      screen.reload &&
+      truthful &&
+      beforeOk &&
+      reloaded &&
+      persisted,
+    {
+      shown,
+      screen,
+      beforeOk,
+      reloaded,
+      persisted,
+      reportBefore: reportBefore?.slice(0, 400) ?? null,
+    },
+  );
+  return { shown, screen, beforeOk, reloaded, persisted };
+}
+
+async function errorPages(page, check, logDir) {
+  await fresh(page);
+  await route(
+    page,
+    "#/search",
+    `Boolean(document.querySelector(".search-form input"))`,
+    15_000,
+  );
+  let detail = {};
+  try {
+    await failHomeDate(page, "Fixture date failure");
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    const errorShown = await waitFor(
+      page,
+      `Boolean([...document.querySelectorAll(".content-area .empty-state h2")].find((node) => node.textContent.trim() === "This page couldn't be shown"))`,
+      8000,
+    );
+    const shellKept = await page.evaluate(
+      `return Boolean(document.querySelector(".titlebar") && document.querySelector(".player-bar"));`,
+    );
+    const logPath = path.join(logDir, "arlet.log");
+    let logLine = false;
+    for (let attempt = 0; attempt < 60 && !logLine; attempt += 1) {
+      try {
+        logLine = fs
+          .readFileSync(logPath, "utf8")
+          .includes("Page failed to render (home): Fixture date failure");
+      } catch {
+        // The line is written asynchronously.
+      }
+      if (!logLine) await sleep(100);
+    }
+    await restoreDateTimeFormat(page);
+    const retryClicked = await page.evaluate(`
+      const button = [...document.querySelectorAll(".content-area .empty-state button")]
+        .find((node) => node.textContent.trim() === "Try again");
+      button?.click();
+      return Boolean(button);`);
+    const retriedHome = await waitFor(
+      page,
+      `document.querySelector(".page-heading h1")?.textContent.trim() === "Home" && Boolean(document.querySelector(".home-date")) && !document.querySelector(".content-area .empty-state")`,
+      8000,
+    );
+    await route(
+      page,
+      "#/browse",
+      `Boolean(document.querySelector('.content-area[data-route="browse"] .content-scroll h1'))`,
+      15_000,
+    );
+    await failHomeDate(page, "Fixture date failure");
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    const secondError = await waitFor(
+      page,
+      `Boolean([...document.querySelectorAll(".content-area .empty-state h2")].find((node) => node.textContent.trim() === "This page couldn't be shown"))`,
+      8000,
+    );
+    await page.evaluate(`location.hash = "#/search"; return true;`);
+    const searchShown = await waitFor(
+      page,
+      `Boolean(document.querySelector(".search-form input")) && !document.querySelector(".content-area .empty-state")`,
+      10_000,
+    );
+    detail = {
+      errorShown,
+      shellKept,
+      logLine,
+      retryClicked,
+      retriedHome,
+      secondError,
+      searchShown,
+    };
+    check(
+      "a page that fails to render keeps the shell, retries, and clears on another page",
+      errorShown &&
+        shellKept &&
+        logLine &&
+        retryClicked &&
+        retriedHome &&
+        secondError &&
+        searchShown,
+      detail,
+    );
+  } finally {
+    await restoreDateTimeFormat(page);
+  }
+  return detail;
+}
+
+async function privatePaths(page, check, logDir) {
+  await fresh(page);
+  await route(
+    page,
+    "#/search",
+    `Boolean(document.querySelector(".search-form input"))`,
+    15_000,
+  );
+  const pathText = "C:\\Users\\Jane Doe\\AppData\\Local\\arlet-library.db";
+  const doubledPath = pathText.replaceAll("\\", "\\\\");
+  const redactedSinglePath = "%USERPROFILE%\\AppData\\Local\\arlet-library.db";
+  const redactedDoubledPath = redactedSinglePath.replaceAll("\\", "\\\\");
+  const logRedactedSingle = `Library cache unavailable: CannotOpen ${redactedSinglePath}`;
+  let detail = {};
+  try {
+    await failHomeDate(page, `CannotOpen ${pathText} and ${doubledPath}`);
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    const failed = await waitFor(
+      page,
+      `Boolean([...document.querySelectorAll(".content-area .empty-state h2")].find((node) => node.textContent.trim() === "This page couldn't be shown"))`,
+      8000,
+    );
+    await restoreDateTimeFormat(page);
+    await route(
+      page,
+      "#/settings",
+      `[...document.querySelectorAll("button")].some((node) => node.textContent.includes("Copy diagnostics report"))`,
+      15_000,
+    );
+    const report = await copyDiagnostics(page);
+    const redacted =
+      typeof report === "string" &&
+      report.includes(redactedSinglePath) &&
+      report.includes(redactedDoubledPath) &&
+      !report.includes("Jane Doe");
+    await page.evaluate(`
+      return await window.__TAURI_INTERNALS__.invoke("append_local_log", { entry: ${q(`Library cache unavailable: CannotOpen ${pathText} and ${doubledPath}`)} });`);
+    const logPath = path.join(logDir, "arlet.log");
+    let logRedacted = false;
+    for (let attempt = 0; attempt < 60 && !logRedacted; attempt += 1) {
+      try {
+        const content = fs.readFileSync(logPath, "utf8");
+        logRedacted =
+          content.includes(logRedactedSingle) &&
+          content.includes(redactedDoubledPath);
+      } catch {
+        // The line is written asynchronously.
+      }
+      if (!logRedacted) await sleep(100);
+    }
+    const logLeaks =
+      fs.existsSync(logPath) &&
+      fs.readFileSync(logPath, "utf8").includes("Jane Doe");
+    detail = {
+      failed,
+      redacted,
+      logRedacted,
+      logLeaks,
+      report: report?.slice(0, 500) ?? null,
+    };
+    check(
+      "a Windows profile path is replaced with %USERPROFILE% in the report and the local log",
+      failed && redacted && logRedacted && !logLeaks,
+      detail,
+    );
+  } finally {
+    await restoreDateTimeFormat(page);
+  }
+  return detail;
+}
+
+async function supportReportState(page, check, dataDir) {
+  await fresh(page);
+  await settings(page);
+  const settingsPath = path.join(dataDir, "settings.json");
+  const before = readSettings(settingsPath);
+  const targetTheme = before.theme === "dark" ? "light" : "dark";
+  await selectTheme(page, targetTheme);
+  const saved = await waitForSettingsValue(settingsPath, "theme", targetTheme);
+  const report = await copyDiagnostics(page);
+  const stateBlock =
+    typeof report === "string"
+      ? (report.split("## Recent failures")[0].split("## State")[1] ?? "")
+      : "";
+  const checks = {
+    heading:
+      typeof report === "string" &&
+      report.startsWith("# Arlet diagnostics report"),
+    state: Boolean(stateBlock),
+    initialization: stateBlock.includes("Initialization: ready"),
+    auth: stateBlock.includes("Auth: authorized"),
+    settings: stateBlock.includes(`theme=${targetTheme}`),
+    updates: /Updates: .*\(auto/u.test(stateBlock),
+    online: stateBlock.includes("Online: yes"),
+    musicKit: stateBlock.includes("MusicKit: v3"),
+    private: !/storefront|Track A|Info Track|eyJ/iu.test(stateBlock),
+  };
+  const passed = saved && Object.values(checks).every(Boolean);
+  check(
+    "the support report has a redacted State block without storefront, song names or account data",
+    passed,
+    { ...checks, stateBlock },
+  );
+  return { ...checks, stateBlock };
+}
+
+async function restoreAuditSettings(page, check, initialSettings, dataDir) {
+  await fresh(page);
+  await settings(page);
+  const settingsPath = path.join(dataDir, "settings.json");
+  await selectTheme(page, initialSettings.theme);
+  const themeSaved = await waitForSettingsValue(
+    settingsPath,
+    "theme",
+    initialSettings.theme,
+  );
+  await page.evaluate(`
+    const slider = document.querySelector('input[aria-label="Volume"]');
+    if (!slider) throw new Error("Volume slider is missing");
+    slider.value = ${q(String(initialSettings.volume))};
+    slider.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;`);
+  const volumeSet = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().volume === ${initialSettings.volume}`,
+    5000,
+  );
+  const volumeSaved = await waitForSettingsValue(
+    settingsPath,
+    "volume",
+    initialSettings.volume,
+  );
+  check(
+    "audit regressions put the saved theme and volume back",
+    themeSaved && volumeSet && volumeSaved,
+    {
+      themeSaved,
+      volumeSet,
+      volumeSaved,
+      expected: {
+        theme: initialSettings.theme,
+        volume: initialSettings.volume,
+      },
+    },
+  );
+  return { themeSaved, volumeSet, volumeSaved };
+}
+
 function writeObservations(artifactDir, results) {
   fs.writeFileSync(
     path.join(artifactDir, "audit-regressions-observations.json"),
@@ -819,11 +1214,17 @@ export async function runAuditRegressions({
 }) {
   fs.mkdirSync(artifactDir, { recursive: true });
   const results = {};
+  const settingsPath = path.join(dataDir, "settings.json");
+  const initialSettings = readSettings(settingsPath);
   const cases = [
     ["stale-probe", (p, c) => staleProbe(p, c)],
     ["late-authorization", (p, c) => lateAuthorization(p, c)],
     ["stale-queue-retry", (p, c) => staleQueueRetry(p, c)],
     ["release-notes-work", (p, c) => releaseNotesWork(p, c)],
+    ["fatal-render", (p, c) => fatalRender(p, c)],
+    ["error-pages", (p, c) => errorPages(p, c, logDir)],
+    ["private-paths", (p, c) => privatePaths(p, c, logDir)],
+    ["support-report-state", (p, c) => supportReportState(p, c, dataDir)],
     [
       "settings-save",
       (p, c) => settingsSave(p, c, dataDir, logDir, artifactDir),
@@ -861,6 +1262,23 @@ export async function runAuditRegressions({
         );
       }
     }
+  }
+  try {
+    results.restore = await restoreAuditSettings(
+      page,
+      check,
+      initialSettings,
+      dataDir,
+    );
+    await page.evaluate(
+      `sessionStorage.removeItem("arlet.diagnostics.failures.v1"); return true;`,
+    );
+    await fresh(page);
+  } catch (error) {
+    results.restore = { setupError: String(error?.message ?? error) };
+    check("audit regressions put the saved theme and volume back", false, {
+      error: results.restore.setupError,
+    });
   }
   const final = await state(page);
   check(

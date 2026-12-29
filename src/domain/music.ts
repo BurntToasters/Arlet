@@ -107,6 +107,8 @@ export interface Album {
   id: MusicId;
   title: string;
   artistName: string;
+  /** Linked artists from Apple's artist relationship, when sent. */
+  artistRefs?: MusicEntityRef[];
   /** `YYYY-MM-DD` (or `YYYY`) from Apple, when known. */
   releaseDate?: string;
   /** ISO date-time from Apple `attributes.dateAdded`, library items only. */
@@ -172,6 +174,12 @@ export interface ArtistShelves {
   similarArtists?: Artist[];
 }
 
+/** Apple's curator for a catalog playlist, from its curator relationship. */
+export interface PlaylistCurator {
+  id: MusicId;
+  kind: "curator" | "apple" | "activity";
+}
+
 export interface Playlist {
   id: MusicId;
   name: string;
@@ -187,6 +195,7 @@ export interface Playlist {
   parentId?: MusicId;
   /** Apple's curator for a catalog playlist. */
   curatorName?: string;
+  curator?: PlaylistCurator;
   /** ISO date-time from Apple `attributes.dateAdded`, library items only. */
   dateAdded?: string;
   /** Apple Music web link from Apple; the context menu validates it on use. */

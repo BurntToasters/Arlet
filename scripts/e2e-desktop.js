@@ -684,7 +684,7 @@ const stubUpdateCheck = (page, on) =>
     const real = (window.__ARLET_E2E_UPDATE_FETCH__ ??= window.fetch);
     window.fetch = (input, init) => {
       const url = String(input?.url ?? input);
-      if (url.includes("ipc.localhost") && decodeURIComponent(url).endsWith("/plugin:updater|check")) {
+      if (url.includes("ipc.localhost") && decodeURIComponent(url).endsWith("/check_update")) {
         return Promise.resolve(new Response("null", {
           headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
         }));

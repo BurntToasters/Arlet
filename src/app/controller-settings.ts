@@ -38,6 +38,8 @@ export interface ControllerSettingsDependencies {
   configureUpdater(settings: AppSettings): void;
   /** Reloads the saved pins after settings load. */
   loadPins(): Promise<void>;
+  /** Waits for playlist saves in flight before a reset cuts them off. */
+  waitForPlaylistWrites(): Promise<void>;
 }
 
 /** Settings persistence, the debounced volume save, and settings setters. */
@@ -442,8 +444,11 @@ export function createControllerSettings(
     volumeSaveWaiters = [];
     for (const resolve of waiters) resolve();
     await volumeSaveQueue;
-    // The restart exits without the quit handshake; save the queue first.
-    await playbackSession.saveNow().catch(() => undefined);
+    // The restart exits without the quit handshake; save the queue and playlists.
+    await Promise.all([
+      playbackSession.saveNow().catch(() => undefined),
+      deps.waitForPlaylistWrites(),
+    ]);
     log("Resetting settings to defaults and restarting.");
     await resetPersistedSettings(invokeFn);
   };

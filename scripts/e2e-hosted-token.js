@@ -29,6 +29,8 @@ const TAURI_CLI = path.join(
 const TOKEN_PATH = "/arlet-token.json";
 // The fixture serves this unsigned file as bait; startup must not request it.
 const MINIMUM_PATH = "/min-version.json";
+// E2E builds check this feed instead of GitHub.
+const UPDATER_PATH = "/updater.json";
 const MINIMUM_DOMAIN = "arlet-minimum-version-v1";
 const HOUR_SECONDS = 3_600;
 const DAY_SECONDS = 86_400;
@@ -237,6 +239,34 @@ export async function startHostedTokenFixture({
     let minimumHeld = false;
     const heldMinimum = [];
     const stalledTokenTimes = [];
+    const updaterVersion = JSON.parse(
+      fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"),
+    ).version;
+    const updaterPlatforms = Object.fromEntries(
+      [
+        ["windows-x86_64", "x64"],
+        ["windows-x86_64-nsis", "x64"],
+        ["windows-aarch64", "arm64"],
+        ["windows-aarch64-nsis", "arm64"],
+        ["windows-beta-x86_64", "x64"],
+        ["windows-beta-x86_64-nsis", "x64"],
+        ["windows-beta-aarch64", "arm64"],
+        ["windows-beta-aarch64-nsis", "arm64"],
+      ].map(([target, arch]) => [
+        target,
+        {
+          url: `https://github.com/BurntToasters/Arlet/releases/download/v${updaterVersion}/Arlet-Windows-${arch}.exe`,
+          signature: "fixture-signature",
+        },
+      ]),
+    );
+    const updaterBody = JSON.stringify({
+      version: updaterVersion,
+      pub_date: "2026-01-01T00:00:00.000Z",
+      notes: "E2E update feed",
+      platforms: updaterPlatforms,
+    });
+    let updaterRequests = 0;
     const answerMinimum = (response) => {
       if (minimumUnavailable) {
         response.writeHead(503, { Connection: "close" });
@@ -260,6 +290,16 @@ export async function startHostedTokenFixture({
         minimumRequests += 1;
         if (minimumHeld) heldMinimum.push(response);
         else answerMinimum(response);
+        return;
+      }
+      if (request.method === "GET" && request.url === UPDATER_PATH) {
+        updaterRequests += 1;
+        response.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(updaterBody)),
+          Connection: "close",
+        });
+        response.end(updaterBody);
         return;
       }
       if (request.method !== "GET" || request.url !== TOKEN_PATH) {
@@ -295,10 +335,15 @@ export async function startHostedTokenFixture({
     const { port } = server.address();
     return {
       url: `http://127.0.0.1:${port}${TOKEN_PATH}`,
+      updaterUrl: `http://127.0.0.1:${port}${UPDATER_PATH}`,
       publicKey: signing.publicKey,
       tokens,
       requests,
       stalledTokenTimes,
+      updaterVersion,
+      get updaterRequests() {
+        return updaterRequests;
+      },
       get mode() {
         return mode;
       },

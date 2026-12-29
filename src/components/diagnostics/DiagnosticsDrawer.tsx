@@ -13,6 +13,7 @@ import {
   createNetworkReport,
 } from "../../diagnostics/reports.ts";
 import { fallbackDiagnosticsEnvironment } from "../../diagnostics/environment.ts";
+import { safeErrorMessage } from "../../app/controller-support.ts";
 import {
   sanitizeDiagnosticsEnvironment,
   sanitizeDiagnosticsHosts,
@@ -56,10 +57,6 @@ const EMPTY_STORE_SNAPSHOT: DiagnosticsSnapshot = {
   playbackKind: "unknown",
   playbackStatus: "idle",
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function formatTimestamp(timestamp: string): string {
   const date = new Date(timestamp);
@@ -268,7 +265,7 @@ export function DiagnosticsDrawer({
       await action();
       setActionMessage(success);
     } catch (error) {
-      const message = `${success} failed: ${errorMessage(error)}`;
+      const message = `${success} failed: ${safeErrorMessage(error)}`;
       setActionMessage(message);
       store?.log(message, { level: "error", source: "diagnostics" });
     }
@@ -287,7 +284,7 @@ export function DiagnosticsDrawer({
       }
       setActionMessage(success);
     } catch (error) {
-      const message = `${success} failed: ${errorMessage(error)}`;
+      const message = `${success} failed: ${safeErrorMessage(error)}`;
       setActionMessage(message);
       store?.log(message, { level: "error", source: "diagnostics" });
     }

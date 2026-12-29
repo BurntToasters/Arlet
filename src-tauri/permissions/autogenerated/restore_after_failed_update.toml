@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-restore-after-failed-update"
+description = "Enables the restore_after_failed_update command without any pre-configured scope."
+commands.allow = ["restore_after_failed_update"]
+
+[[permission]]
+identifier = "deny-restore-after-failed-update"
+description = "Denies the restore_after_failed_update command without any pre-configured scope."
+commands.deny = ["restore_after_failed_update"]

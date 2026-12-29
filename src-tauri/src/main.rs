@@ -27,6 +27,7 @@ mod system_events;
 mod thumbbar;
 mod token_policy;
 mod tray;
+mod updates;
 mod webview_recovery;
 mod window_fx;
 mod window_proc;
@@ -119,6 +120,12 @@ fn main() {
             }
         }
     }
+    #[cfg(feature = "e2e")]
+    if let Err(error) = updates::apply_e2e_updater_config(context.config_mut()) {
+        logging::write_native_log(&format!("E2E updater configuration failed: {error}"));
+        eprintln!("E2E updater configuration failed: {error}");
+        std::process::exit(1);
+    }
 
     builder
         // Tauri and the updater restart Arlet with these arguments; managed
@@ -139,12 +146,16 @@ fn main() {
                 std::process::exit(1);
             }
             // Release pages get neither grant. E2E builds are release builds
-            // whose tests resize the window.
+            // whose tests resize the window and read logs and cache sections.
             #[cfg(any(debug_assertions, feature = "e2e"))]
             app.add_capability(
                 tauri::ipc::CapabilityBuilder::new("main-resize")
                     .window(auth_popup::MAIN_WINDOW_LABEL)
-                    .permission("core:window:allow-set-size"),
+                    .permission("core:window:allow-set-size")
+                    .permission("allow-get-log-dir")
+                    .permission("allow-clear-logs")
+                    .permission("allow-library-cache-read-page")
+                    .permission("allow-library-cache-clear-section"),
             )?;
             #[cfg(debug_assertions)]
             app.add_capability(
@@ -276,6 +287,7 @@ fn main() {
             {
                 return;
             }
+            tray::reset_playlist_save_active();
             if let Some(window) = webview.get_webview_window(auth_popup::MAIN_WINDOW_LABEL) {
                 if let Err(error) = mini_player::restore_for_new_page(&window) {
                     logging::write_native_log(&format!(
@@ -335,6 +347,13 @@ fn main() {
             clipboard_paste::paste_clipboard_text,
             tray::quit_ready,
             tray::quit_app,
+            tray::set_playlist_save_active,
+            tray::note_playlist_save_cutoff,
+            tray::take_playlist_save_notice,
+            updates::check_update,
+            updates::download_update,
+            updates::install_update,
+            updates::restore_after_failed_update,
             #[cfg(debug_assertions)]
             music_diagnostic::open_music_diagnostic,
             settings::load_settings,
@@ -361,7 +380,6 @@ fn main() {
             window_proc::start_window_drag,
             window_proc::is_window_shown,
             window_fx::set_window_fx,
-            window_fx::supports_window_fx,
             window_snap::set_snap_overlay_bounds,
             windows_media::update_windows_media_session,
             windows_media::update_windows_media_timeline,

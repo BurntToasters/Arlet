@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronRight, Folder } from "lucide-preact";
 import type { JSX } from "preact";
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { useAppRouter } from "../app/context.tsx";
 import { sortItems, type LibrarySort } from "../library/view-options.ts";
 import type { ResourceLike } from "./library-view-convert.ts";
@@ -20,6 +20,9 @@ export function PlaylistTree({
   filtered: boolean;
 }): JSX.Element {
   const [, setToggles] = useState(0);
+  useEffect(() => {
+    if (!filtered) remembered.filterClosedFolders = {};
+  }, [filtered]);
   const folders = resources.filter((resource) => resource.isFolder);
   const playlists = resources.filter((resource) => !resource.isFolder);
   const folderIds = new Set(folders.map((folder) => folder.id));
@@ -60,7 +63,9 @@ export function PlaylistTree({
     />
   );
   const renderFolder = (folder: ResourceLike, depth = 0): JSX.Element => {
-    const isOpen = remembered.openFolders[folder.id] ?? true;
+    const isOpen = filtered
+      ? !remembered.filterClosedFolders[folder.id]
+      : (remembered.openFolders[folder.id] ?? true);
     const nestedPlaylists = childrenOf(folder.id).filter(
       (child) => !child.isFolder,
     );
@@ -79,7 +84,12 @@ export function PlaylistTree({
           aria-expanded={isOpen}
           {...contextData(folder, "folder")}
           onClick={() => {
-            remembered.openFolders[folder.id] = !isOpen;
+            if (filtered) {
+              if (isOpen) remembered.filterClosedFolders[folder.id] = true;
+              else delete remembered.filterClosedFolders[folder.id];
+            } else {
+              remembered.openFolders[folder.id] = !isOpen;
+            }
             setToggles((count) => count + 1);
           }}
         >

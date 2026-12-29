@@ -52,6 +52,16 @@ const CHECKS = {
   menuSearch: "Search Apple Music in the menu focuses the Search field",
   releaseDate:
     "Get info writes the release date out, as precisely as Apple gave it",
+  infoRetry: "a failed Get info offers Try again and keeps focus on the dialog",
+  settingsPanels:
+    "every Settings panel has a control, the Comfort panel is gone, and Debug mode names the log folder",
+  settingsBusy: "a busy Check now keeps keyboard focus on its button",
+  settingsLayout:
+    "Settings spacing, About values and the account card fit at 500, 1000 and 1400 px",
+  licensesShell:
+    "the licenses dialog shell keeps focus, shows Close and closes on Escape when its chunk fails",
+  dialogTitlebar:
+    "dialogs leave the title bar draggable, its controls inert and the playlist form scrollable",
   names:
     "every visible button or link names its visible text, and no image has an empty name",
   ready: "ui-audit's own checks leave the home screen as they found it",
@@ -86,7 +96,11 @@ const NAME_PAGES = [
   ["home", "#/home", ".home-feed"],
   ["browse", "#/browse", 'section[aria-labelledby="browse-songs-heading"]'],
   ["radio", "#/radio", ".content-scroll h1"],
-  ["search", "#/search?q=artwork", ".search-groups"],
+  [
+    "search",
+    "#/search?q=artwork",
+    '#search-source-panel:not([aria-busy="true"]) .search-groups',
+  ],
   ["recent", "#/library/recent", ".content-scroll h1"],
   ["songs", "#/library/songs", ".library-track-row"],
   ["albums", "#/library/albums", ".content-scroll h1"],
@@ -856,10 +870,25 @@ async function modalsCheck(page, check, trace) {
           detail.tab = await tabInside(page, entry.dialog, 14);
         }
         if (entry.name === "reset settings") {
-          // Cancel only; the reset itself is never confirmed.
+          detail.resetDetails = await readPage(
+            page,
+            `const node = document.getElementById("reset-settings-description");
+             return {
+               tabIndex: node?.tabIndex ?? null,
+               role: node?.getAttribute("role") ?? null,
+               label: node?.getAttribute("aria-label") ?? null,
+             };`,
+          );
+          // A click on the dialog text must not move focus out of it.
           await page.evaluate(`
-            [...document.querySelectorAll("[aria-labelledby='reset-settings-title'] button")].find((node) => node.textContent.trim() === "Cancel")?.click();
+            document.querySelector("#reset-settings-description p")?.click();
             return true;`);
+          await sleep(100);
+          detail.resetTextFocusInside = await readPage(
+            page,
+            `return Boolean(document.activeElement?.closest("[aria-labelledby='reset-settings-title']"));`,
+          );
+          await pressEscape(page);
         } else {
           await pressEscape(page);
         }
@@ -879,6 +908,12 @@ async function modalsCheck(page, check, trace) {
       } catch (error) {
         detail.error = String(error?.message ?? error);
       }
+      const resetDetailsOk =
+        entry.name !== "reset settings" ||
+        (detail.resetDetails?.tabIndex === 0 &&
+          detail.resetDetails?.role === "group" &&
+          Boolean(detail.resetDetails?.label) &&
+          detail.resetTextFocusInside === true);
       detail.passed =
         Boolean(detail.opener?.focused) &&
         Boolean(detail.opened) &&
@@ -887,6 +922,7 @@ async function modalsCheck(page, check, trace) {
         detail.tab.distinct >= 1 &&
         Boolean(detail.closed) &&
         Boolean(detail.focusReturned) &&
+        resetDetailsOk &&
         !detail.error;
       results[entry.name] = detail;
     }
@@ -1123,6 +1159,551 @@ async function releaseDate(page, check, trace) {
         cases.length === 3 &&
         cases.every((item) => item.shown === item.expected),
       detail: { cases },
+    };
+  });
+}
+
+async function infoRetry(page, check, trace) {
+  await runCheck(check, trace, CHECKS.infoRetry, async () => {
+    await fixtureCall(page, "reset");
+    await openHomeSettled(page);
+    await fixtureCall(page, "configure", [{ rejectPaths: [INFO_SONG] }]);
+    let detail = {};
+    try {
+      await fixtureCall(page, "selectContext", ["get-info-song"]);
+      const item = `document.querySelector('.context-menu [data-menu-item="get-info"]')`;
+      await waitFor(page, item);
+      await page.evaluate(`${item}?.click(); return true;`);
+      const failed = await waitFor(
+        page,
+        `!document.querySelector(".song-info-dialog .song-info-row") && [...document.querySelectorAll(".song-info-dialog button")].some((node) => node.textContent.trim() === "Try again")`,
+        10_000,
+      );
+      const errorShown = await readPage(
+        page,
+        `return document.querySelector(".song-info-dialog .playlist-dialog-error")?.textContent.trim() ?? null;`,
+      );
+      await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+      const clicked = await page.evaluate(`
+        const button = [...document.querySelectorAll(".song-info-dialog button")]
+          .find((node) => node.textContent.trim() === "Try again");
+        button?.focus();
+        button?.click();
+        return Boolean(button);`);
+      const focusOnDialog = await waitFor(
+        page,
+        `document.activeElement === document.querySelector(".song-info-dialog")`,
+        5000,
+      );
+      const loaded = await waitFor(
+        page,
+        `document.querySelectorAll(".song-info-dialog .song-info-row").length > 0 && ![...document.querySelectorAll(".song-info-dialog button")].some((node) => node.textContent.trim() === "Try again")`,
+        10_000,
+      );
+      detail = {
+        failed,
+        errorShown,
+        clicked,
+        focusOnDialog,
+        loaded,
+      };
+      return {
+        passed:
+          failed && Boolean(errorShown) && clicked && focusOnDialog && loaded,
+        detail,
+      };
+    } finally {
+      await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+      await closeOverlays(page);
+      await waitFor(page, `!document.querySelector(".song-info-dialog")`, 5000);
+    }
+  });
+}
+
+async function settingsPanels(page, check, trace) {
+  await runCheck(check, trace, CHECKS.settingsPanels, async () => {
+    await openSettings(page);
+    const result = await readPage(
+      page,
+      `
+      const sections = [...document.querySelectorAll(".settings-section:not(.settings-developer)")];
+      const withoutControl = sections
+        .filter((section) => !section.querySelector("button, input, select, textarea"))
+        .map((section) => section.getAttribute("aria-labelledby") ?? section.textContent.trim().slice(0, 40));
+      const headings = [...document.querySelectorAll(".settings-section h2")].map((node) => node.textContent.trim());
+      const appearance = document.querySelector('.settings-section[aria-labelledby="appearance-heading"]')?.textContent ?? "";
+      const debugHelp = document.getElementById("debug-mode-help")?.textContent ?? "";
+      const themeHelp = document.getElementById("theme-help")?.textContent ?? "";
+      return {
+        withoutControl,
+        headings,
+        comfortGone: !headings.includes("Comfort"),
+        appearanceText: appearance.includes("Use the system theme to keep Arlet in sync with Windows light and dark mode."),
+        themeHelp: themeHelp.includes("system theme"),
+        debugPath: debugHelp.includes("%LOCALAPPDATA%\\\\run.rosie.arlet\\\\logs\\\\arlet.log"),
+        debugHelp,
+        themeHelp,
+      };`,
+    );
+    const passed =
+      result.withoutControl.length === 0 &&
+      result.comfortGone &&
+      result.appearanceText &&
+      result.themeHelp &&
+      result.debugPath;
+    return { passed, detail: result };
+  });
+}
+
+async function settingsBusy(page, check, trace) {
+  await runCheck(check, trace, CHECKS.settingsBusy, async () => {
+    await openSettings(page);
+    await page.evaluate(`
+      const native = window.fetch.bind(window);
+      window.__UI_AUDIT_UPDATE_HOLD__ = { native, release: null };
+      window.fetch = (input, init) => {
+        let command = "";
+        try {
+          const url = new URL(String(input?.url ?? input));
+          if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+        } catch {}
+        if (command === "check_update") {
+          return new Promise((resolve) => {
+            window.__UI_AUDIT_UPDATE_HOLD__.release = () =>
+              resolve(new Response("null", {
+                headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+              }));
+          });
+        }
+        return native(input, init);
+      };
+      return true;`);
+    try {
+      const clicked = await page.evaluate(`
+        const button = [...document.querySelectorAll(".update-actions button")]
+          .find((node) => node.textContent.trim() === "Check now");
+        button?.focus();
+        button?.click();
+        return Boolean(button);`);
+      const during = await waitFor(
+        page,
+        `(() => {
+          const button = [...document.querySelectorAll(".update-actions button")]
+            .find((node) => node.textContent.trim() === "Checking…");
+          return Boolean(button) && document.activeElement === button && button.getAttribute("aria-disabled") === "true";
+        })()`,
+        5000,
+      );
+      const state = await page.evaluate(`
+        const button = document.activeElement;
+        return {
+          tag: button?.tagName ?? null,
+          text: button?.textContent?.trim() ?? null,
+          ariaDisabled: button?.getAttribute?.("aria-disabled") ?? null,
+          disabled: button?.disabled ?? null,
+        };`);
+      await page.evaluate(
+        `window.__UI_AUDIT_UPDATE_HOLD__?.release?.(); return true;`,
+      );
+      const after = await waitFor(
+        page,
+        `(() => {
+          const button = [...document.querySelectorAll(".update-actions button")]
+            .find((node) => node.textContent.trim() === "Check now");
+          return Boolean(button) && document.activeElement === button && button.getAttribute("aria-disabled") !== "true";
+        })()`,
+        8000,
+      );
+      return {
+        passed:
+          clicked &&
+          during &&
+          after &&
+          state.text === "Checking…" &&
+          state.ariaDisabled === "true" &&
+          state.disabled === false,
+        detail: { clicked, during, after, state },
+      };
+    } finally {
+      await page
+        .evaluate(
+          `
+          if (window.__UI_AUDIT_UPDATE_HOLD__) {
+            window.__UI_AUDIT_UPDATE_HOLD__.release?.();
+            window.fetch = window.__UI_AUDIT_UPDATE_HOLD__.native;
+            delete window.__UI_AUDIT_UPDATE_HOLD__;
+          }
+          return true;`,
+        )
+        .catch(() => undefined);
+    }
+  });
+}
+
+async function settingsLayout(page, check, trace) {
+  await runCheck(check, trace, CHECKS.settingsLayout, async () => {
+    await openSettings(page);
+    await page.evaluate(`
+      const toggle = document.querySelector('.settings-section[aria-labelledby="about-heading"] button[aria-controls="about-details"]');
+      if (toggle?.getAttribute("aria-expanded") !== "true") toggle?.click();
+      return true;`);
+    await waitFor(
+      page,
+      `document.querySelector("#about-details:not([hidden])")`,
+      5000,
+    );
+    const widths = [500, 1000, 1400];
+    const results = {};
+    try {
+      for (const width of widths) {
+        await page.send("Emulation.setDeviceMetricsOverride", {
+          width,
+          height: 760,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await waitFor(page, `window.innerWidth === ${width}`, 3000);
+        await sleep(250);
+        results[width] = await readPage(
+          page,
+          `
+          const support = document.querySelector('.settings-section[aria-labelledby="support-heading"]');
+          const supportCopy = support?.querySelector(".settings-section-heading p");
+          const actions = support?.querySelector(".settings-actions");
+          const gap = supportCopy && actions
+            ? actions.getBoundingClientRect().top - supportCopy.getBoundingClientRect().bottom
+            : null;
+          const about = document.querySelector('.settings-section[aria-labelledby="about-heading"]');
+          const summaryValues = [...(about?.querySelectorAll(".about-summary-fields strong") ?? [])];
+          const linkValues = [...(about?.querySelectorAll(".about-link strong") ?? [])];
+          const spread = (nodes) => {
+            if (!nodes.length) return null;
+            const rights = nodes.map((node) => node.getBoundingClientRect().right);
+            return Math.max(...rights) - Math.min(...rights);
+          };
+          const linkPushedRight = linkValues.every((node) => {
+            const field = node.closest(".about-link")?.getBoundingClientRect();
+            return field ? field.right - node.getBoundingClientRect().right <= 45 : false;
+          });
+          const copy = document.querySelector(".account-card-copy")?.getBoundingClientRect();
+          const account = document.querySelector(".account-card");
+          return {
+            width: window.innerWidth,
+            gap,
+            summarySpread: spread(summaryValues),
+            linkSpread: spread(linkValues),
+            linkPushedRight,
+            accountCopyWidth: copy ? Math.round(copy.width) : null,
+            accountOverflow: account ? account.scrollWidth > account.clientWidth + 1 : null,
+          };`,
+        );
+      }
+    } finally {
+      await page.send("Emulation.clearDeviceMetricsOverride", {});
+      await sleep(200);
+    }
+    const rows = Object.values(results);
+    const passed = rows.every(
+      (row) =>
+        row.gap !== null &&
+        row.gap >= 12 &&
+        row.summarySpread !== null &&
+        row.summarySpread <= 1 &&
+        row.linkSpread !== null &&
+        row.linkSpread <= 1 &&
+        row.linkPushedRight &&
+        row.accountCopyWidth >= 200 &&
+        row.accountOverflow === false,
+    );
+    return {
+      passed,
+      detail: { results, minimums: { gap: 12, accountCopy: 200 } },
+    };
+  });
+}
+
+async function licensesShell(page, check, trace) {
+  await runCheck(check, trace, CHECKS.licensesShell, async () => {
+    await blockFixtureUrls(page, ["*LicensesDialog*"]);
+    try {
+      await page.send("Page.reload", { ignoreCache: true });
+      await sleep(1000);
+      const shell = await waitFor(
+        page,
+        `document.querySelector(".app-shell .player-bar") && document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+        30_000,
+      );
+      await openSettings(page);
+      await waitFor(page, `document.activeElement?.tagName === "H1"`, 3000);
+      await page.evaluate(`
+        const opener = [...document.querySelectorAll("button")]
+          .find((node) => node.textContent.trim() === "Open-source licenses");
+        opener?.focus();
+        window.__uiAuditOpener = opener;
+        opener?.click();
+        return Boolean(opener);`);
+      const failed = await waitFor(
+        page,
+        `Boolean(document.querySelector(".licenses-dialog")) && document.body.textContent.includes("Licenses couldn't be shown")`,
+        10_000,
+      );
+      const focusInside = await readPage(
+        page,
+        `return Boolean(document.querySelector(".licenses-dialog")?.contains(document.activeElement));`,
+      );
+      const closeShown = await readPage(
+        page,
+        `return Boolean(document.querySelector('.licenses-dialog [aria-label="Close licenses"]'));`,
+      );
+      await pressEscape(page);
+      const closed = await waitFor(
+        page,
+        `!document.querySelector(".licenses-dialog")`,
+        5000,
+      );
+      const focusReturned = await readPage(
+        page,
+        `return document.activeElement === window.__uiAuditOpener;`,
+      );
+      return {
+        passed:
+          shell &&
+          failed &&
+          focusInside &&
+          closeShown &&
+          closed &&
+          focusReturned,
+        detail: {
+          shell,
+          failed,
+          focusInside,
+          closeShown,
+          closed,
+          focusReturned,
+        },
+      };
+    } finally {
+      await blockFixtureUrls(page);
+      await page
+        .send("Page.reload", { ignoreCache: true })
+        .catch(() => undefined);
+      await sleep(1000);
+      await waitFor(
+        page,
+        `document.querySelector(".app-shell .player-bar") && document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+        30_000,
+      );
+    }
+  });
+}
+
+async function dialogTitlebar(page, check, trace) {
+  await runCheck(check, trace, CHECKS.dialogTitlebar, async () => {
+    await openHomeSettled(page);
+    const geometry = (scrimSelector) =>
+      readPage(
+        page,
+        `
+        const scrim = document.querySelector(${q(scrimSelector)});
+        const titlebar = document.querySelector(".titlebar");
+        const minimize = document.querySelector('.window-control[aria-label="Minimize window"]');
+        const result = {
+          scrim: Boolean(scrim),
+          titlebarHeight: titlebar?.getBoundingClientRect().height ?? null,
+        };
+        if (scrim && minimize && titlebar) {
+          const rect = scrim.getBoundingClientRect();
+          const button = minimize.getBoundingClientRect();
+          const hit = document.elementFromPoint(button.left + button.width / 2, button.top + button.height / 2);
+          const spacer = document.querySelector(".titlebar-spacer").getBoundingClientRect();
+          const dragHit = document.elementFromPoint(spacer.left + spacer.width / 2, spacer.top + spacer.height / 2);
+          result.scrimTop = rect.top;
+          result.minimizeOnTop = hit === minimize || Boolean(hit?.closest?.('.window-control[aria-label="Minimize window"]'));
+          result.dragFree = !dragHit?.closest?.("[inert]") && dragHit !== scrim && !scrim.contains(dragHit);
+          result.navInert = document.querySelector(".titlebar-navigation")?.inert === true;
+          result.statusInert = document.querySelector(".titlebar-status-wrap")?.inert === true;
+          result.windowControlsInert = Boolean(minimize.closest("[inert]"));
+        }
+        return result;`,
+      );
+    await page.evaluate(`
+      window.dispatchEvent(new CustomEvent("arlet:playlist-dialog", { detail: { mode: "create", tracks: [] } }));
+      return true;`);
+    const playlistShown = await waitFor(
+      page,
+      `Boolean(document.querySelector(".playlist-dialog-backdrop"))`,
+      8000,
+    );
+    await waitFor(
+      page,
+      `document.querySelector(".titlebar-navigation")?.inert === true`,
+      3000,
+    );
+    const playlist = await geometry(".playlist-dialog-backdrop");
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 500,
+      height: 480,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(
+      page,
+      `window.innerWidth === 500 && window.innerHeight === 480`,
+      3000,
+    );
+    await sleep(200);
+    await page.evaluate(`
+      const textarea = document.querySelector(".playlist-dialog-form textarea");
+      if (textarea) textarea.style.height = "300px";
+      const name = document.querySelector(".playlist-dialog-form input[type='text']");
+      if (name) {
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(name), "value").set;
+        setter.call(name, "Layout Test");
+        name.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return true;`);
+    await fixtureCall(page, "configure", [
+      {
+        failPaths: [
+          {
+            path: "/v1/me/library/playlists",
+            method: "POST",
+            status: 500,
+            times: 1,
+          },
+        ],
+      },
+    ]);
+    await page.evaluate(`
+      document.querySelector(".playlist-dialog-form")?.requestSubmit();
+      return true;`);
+    const errorShown = await waitFor(
+      page,
+      `Boolean(document.querySelector(".playlist-dialog-error"))`,
+      8000,
+    );
+    const scrollState = await readPage(
+      page,
+      `
+      const dialog = document.querySelector(".playlist-dialog");
+      const textarea = dialog?.querySelector(".playlist-dialog-form textarea");
+      const style = dialog ? getComputedStyle(dialog) : null;
+      const create = [...(dialog?.querySelectorAll("button") ?? [])]
+        .find((node) => node.textContent.trim() === "Create playlist");
+      return {
+        overflowY: style?.overflowY ?? null,
+        maxHeight: style?.maxHeight ?? null,
+        textareaMaxHeight: textarea ? getComputedStyle(textarea).maxHeight : null,
+        textareaHeight: textarea ? textarea.getBoundingClientRect().height : null,
+        scrollable: dialog ? dialog.scrollHeight > dialog.clientHeight : false,
+        createFound: Boolean(create),
+      };`,
+    );
+    const createReachable = await page.evaluate(`
+      const dialog = document.querySelector(".playlist-dialog");
+      const create = [...(dialog?.querySelectorAll("button") ?? [])]
+        .find((node) => node.textContent.trim() === "Create playlist");
+      if (!create) return false;
+      create.scrollIntoView({ block: "center" });
+      const rect = create.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return hit === create || Boolean(hit?.closest?.("button"));`);
+    await fixtureCall(page, "configure", [{ failPaths: [] }]);
+    await page.evaluate(`
+      const dialog = document.querySelector(".playlist-dialog");
+      [...(dialog?.querySelectorAll("button") ?? [])]
+        .find((node) => node.textContent.trim() === "Cancel")?.click();
+      return true;`);
+    const playlistClosed = await waitFor(
+      page,
+      `!document.querySelector(".playlist-dialog-backdrop")`,
+      5000,
+    );
+    await sleep(150);
+    const inertCleared = await page.evaluate(`
+      return {
+        nav: document.querySelector(".titlebar-navigation")?.inert === false,
+        status: document.querySelector(".titlebar-status-wrap")?.inert === false,
+      };`);
+    await page.send("Emulation.clearDeviceMetricsOverride", {});
+    await sleep(200);
+    await openSettings(page);
+    await page.evaluate(`
+      const advanced = document.querySelector('.settings-section[aria-labelledby="advanced-heading"] button[aria-controls="advanced-details"]');
+      if (advanced?.getAttribute("aria-expanded") !== "true") advanced?.click();
+      return true;`);
+    await waitFor(
+      page,
+      `document.querySelector('.settings-section[aria-labelledby="advanced-heading"] button[aria-expanded="true"]')`,
+      5000,
+    );
+    await page.evaluate(`
+      [...document.querySelectorAll("button")]
+        .find((node) => node.textContent.trim() === "Reset settings…")?.click();
+      return true;`);
+    const resetShown = await waitFor(
+      page,
+      `Boolean(document.querySelector(".update-modal-scrim"))`,
+      5000,
+    );
+    await waitFor(
+      page,
+      `document.querySelector(".titlebar-navigation")?.inert === true`,
+      3000,
+    );
+    const updateScrim = await geometry(".update-modal-scrim");
+    await page.evaluate(`
+      [...document.querySelectorAll("[aria-labelledby='reset-settings-title'] button")]
+        .find((node) => node.textContent.trim() === "Cancel")?.click();
+      return true;`);
+    const resetClosed = await waitFor(
+      page,
+      `!document.querySelector(".update-modal-scrim")`,
+      5000,
+    );
+    const textareaClamped =
+      scrollState.textareaHeight !== null &&
+      scrollState.textareaMaxHeight !== null &&
+      parseFloat(scrollState.textareaMaxHeight) <= 145;
+    const passed =
+      playlistShown &&
+      playlist.scrimTop === playlist.titlebarHeight &&
+      playlist.minimizeOnTop &&
+      playlist.dragFree &&
+      playlist.navInert &&
+      playlist.statusInert &&
+      !playlist.windowControlsInert &&
+      errorShown &&
+      scrollState.overflowY === "auto" &&
+      scrollState.scrollable &&
+      scrollState.createFound &&
+      textareaClamped &&
+      createReachable &&
+      playlistClosed &&
+      inertCleared.nav &&
+      inertCleared.status &&
+      resetShown &&
+      updateScrim.scrimTop === updateScrim.titlebarHeight &&
+      updateScrim.minimizeOnTop &&
+      updateScrim.navInert &&
+      updateScrim.statusInert &&
+      !updateScrim.windowControlsInert &&
+      resetClosed;
+    return {
+      passed,
+      detail: {
+        playlistShown,
+        playlist,
+        errorShown,
+        scrollState,
+        textareaClamped,
+        createReachable,
+        playlistClosed,
+        inertCleared,
+        resetShown,
+        updateScrim,
+        resetClosed,
+      },
     };
   });
 }
@@ -1637,6 +2218,10 @@ export async function runUiAudit({ page, check, artifactDir, logDir }) {
     await menuFocus(page, check, trace);
     await menuSearch(page, check, trace);
     await releaseDate(page, check, trace);
+    await infoRetry(page, check, trace);
+    await settingsPanels(page, check, trace);
+    await settingsBusy(page, check, trace);
+    await settingsLayout(page, check, trace);
     await homeStatus(page, check, trace, artifactDir);
     await homeRetry(page, check, trace);
     await labelMore(page, check, trace);
@@ -1644,6 +2229,8 @@ export async function runUiAudit({ page, check, artifactDir, logDir }) {
     await textSize(page, check, trace);
     await contentWidth(page, check, trace);
     await accessibleNames(page, check, trace);
+    await licensesShell(page, check, trace);
+    await dialogTitlebar(page, check, trace);
   } finally {
     await readyForNext(page, check, trace, baseline);
     const fixture = await snapshot(page).catch((error) => ({

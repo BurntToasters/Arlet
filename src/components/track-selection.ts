@@ -5,7 +5,9 @@ import {
   useRef,
   useState,
 } from "preact/hooks";
+import { shortcutLetter } from "../app/shortcuts.ts";
 import type { Track } from "../domain/music.ts";
+import { focusFirstSongRow, moveSongRowFocus } from "./VirtualList.tsx";
 
 /** Drag type for song rows. Its payload is a JSON array of track ids. */
 export const TRACK_DRAG_TYPE = "application/x-arlet-tracks";
@@ -113,6 +115,42 @@ export function useTrackSelection(
   const [keys, setKeys] = useState<ReadonlySet<string>>(() => new Set());
   const anchorRef = useRef<string | undefined>(undefined);
   const panelRef = useRef<HTMLElement | null>(null);
+  const activeControl = useRef<HTMLElement | null>(null);
+  const activeRow = useRef<{ id?: string; role: string }>({ role: "play" });
+  const rovingTarget = (panel: HTMLElement): HTMLElement | null => {
+    const current = activeControl.current;
+    if (current?.isConnected && panel.contains(current)) return current;
+    const preferred = activeRow.current;
+    let fallback: HTMLElement | null = null;
+    for (const shell of panel.querySelectorAll<HTMLElement>(
+      ".song-row-shell",
+    )) {
+      const play = shell.querySelector<HTMLElement>(
+        '[data-row-control="play"]:not(:disabled)',
+      );
+      if (!play) continue;
+      const id = shell.getAttribute("data-context-id") ?? undefined;
+      if (preferred.id && id === preferred.id) {
+        const roleControl = shell.querySelector<HTMLElement>(
+          `[data-row-control="${preferred.role}"]:not(:disabled)`,
+        );
+        if (roleControl) return roleControl;
+      }
+      fallback ??= play;
+    }
+    return fallback;
+  };
+  const applyTabStop = (
+    panel: HTMLElement,
+    target: HTMLElement | null,
+  ): void => {
+    for (const control of panel.querySelectorAll<HTMLElement>(
+      "ol.library-track-list li .song-row-shell button",
+    )) {
+      const value = control === target ? 0 : -1;
+      if (control.tabIndex !== value) control.tabIndex = value;
+    }
+  };
   const setPanel = useCallback((node: HTMLElement | null) => {
     panelRef.current = node;
   }, []);
@@ -124,8 +162,52 @@ export function useTrackSelection(
 
   useLayoutEffect(() => {
     anchorRef.current = undefined;
+    activeControl.current = null;
+    activeRow.current = { role: "play" };
     setKeys((current) => (current.size ? new Set() : current));
   }, [scope]);
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return undefined;
+    const sync = (): void => {
+      const target = rovingTarget(panel);
+      activeControl.current = target;
+      applyTabStop(panel, target);
+    };
+    sync();
+    const onFocusIn = (event: Event): void => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || !panel.contains(target)) return;
+      const control = target.closest<HTMLElement>("[data-row-control]");
+      const shell = control?.closest<HTMLElement>(".song-row-shell");
+      if (!control || !shell) return;
+      activeControl.current = control;
+      activeRow.current = {
+        id: shell.getAttribute("data-context-id") ?? undefined,
+        role: control.getAttribute("data-row-control") ?? "play",
+      };
+      applyTabStop(panel, control);
+    };
+    panel.addEventListener("focusin", onFocusIn);
+    const scroller = panel.closest<HTMLElement>(".content-scroll");
+    let frame = 0;
+    const onScroll = (): void => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        const active = activeControl.current;
+        if (active?.isConnected && panel.contains(active)) return;
+        sync();
+      });
+    };
+    scroller?.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      panel.removeEventListener("focusin", onFocusIn);
+      scroller?.removeEventListener("scroll", onScroll);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  });
 
   // Drops selected rows that a filter or a new sort has hidden.
   useLayoutEffect(() => {
@@ -151,8 +233,22 @@ export function useTrackSelection(
   };
 
   const clear = (): void => {
+    const anchor = anchorRef.current;
     anchorRef.current = undefined;
     setKeys((current) => (current.size ? new Set() : current));
+    const panel = panelRef.current;
+    if (!panel) return;
+    const id = anchor?.slice(anchor.indexOf(":") + 1);
+    const shell = id
+      ? Array.from(panel.querySelectorAll<HTMLElement>(".song-row-shell")).find(
+          (node) => node.getAttribute("data-context-id") === id,
+        )
+      : undefined;
+    const control = shell?.querySelector<HTMLElement>(
+      '[data-row-control="play"]:not(:disabled), [data-row-control]:not(:disabled)',
+    );
+    if (control) control.focus({ preventScroll: true });
+    else focusFirstSongRow(panel);
   };
 
   const handleClick = (event: MouseEvent, index: number): boolean => {
@@ -193,7 +289,7 @@ export function useTrackSelection(
     if (
       (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
-      event.key.toLowerCase() === "a"
+      shortcutLetter(event) === "a"
     ) {
       if (!tracks.length) return;
       event.preventDefault();
@@ -203,7 +299,10 @@ export function useTrackSelection(
     if (event.key === "Escape" && keys.size > 0) {
       event.preventDefault();
       clear();
+      return;
     }
+    const panel = panelRef.current;
+    if (panel && moveSongRowFocus(panel, event)) event.preventDefault();
   };
 
   return {

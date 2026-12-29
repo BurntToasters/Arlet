@@ -298,6 +298,8 @@ export function LibraryView({
 
   useEffect(() => {
     if (!favoritesOn || !canAutoLoad) return undefined;
+    // Filters load every page; rate the complete list once.
+    if (collection.next && !collection.error) return undefined;
     const targets = resources
       .filter((resource) => !resource.isFolder)
       .map((resource) => ratingTargetOf(resource, section));
@@ -329,7 +331,14 @@ export function LibraryView({
     return () => {
       current = false;
     };
-  }, [favoritesOn, canAutoLoad, resources, section]);
+  }, [
+    favoritesOn,
+    canAutoLoad,
+    resources,
+    section,
+    collection.next,
+    collection.error,
+  ]);
 
   // Options are saved here; text is session-only.
   const changeOptions = (next: LibraryViewOptions): void => {
@@ -342,6 +351,7 @@ export function LibraryView({
   };
   // Clears text, favorites and content. The sort stays.
   const clearFilters = (): void => {
+    headingRef.current?.focus();
     changeOptions({ ...options, favorites: false, content: "all" });
     changeText("");
   };
@@ -421,6 +431,10 @@ export function LibraryView({
   // Like Apple Music: the clicked song plays first and the rest of the list
   // follows (the songs loaded so far; long queues continue as they play).
   const playTrack = (track: Track, index: number): void => {
+    if (section === "songs" && !controlsActive) {
+      act(() => controller.playLibrarySongs({ trackId: track.id }));
+      return;
+    }
     const tracks = trackResources
       .map(toTrack)
       .filter((item): item is Track => Boolean(item));

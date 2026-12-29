@@ -74,6 +74,25 @@ export const SEARCH_PAGE_LIMIT = 25;
 const SUGGESTION_LIMIT = 5;
 const SUGGESTION_TYPES = "songs,albums,artists,playlists,stations";
 
+/** Result groups Your Library search returns, all paged. */
+export const LIBRARY_SEARCH_KINDS = [
+  "songs",
+  "albums",
+  "artists",
+  "playlists",
+] as const;
+
+export type LibrarySearchKind = (typeof LIBRARY_SEARCH_KINDS)[number];
+
+export interface LibrarySearchResult {
+  songs: Track[];
+  albums: Album[];
+  artists: Artist[];
+  playlists: Playlist[];
+  /** Raw Apple item count per group; a full page means more may follow. */
+  counts: Record<LibrarySearchKind, number>;
+}
+
 export interface SearchCurator {
   id: string;
   name: string;
@@ -362,6 +381,114 @@ export async function searchCatalogPage(
         count,
       };
   }
+}
+
+function libraryResourcesAt(
+  results: Record<string, unknown> | undefined,
+  kind: LibrarySearchKind,
+): AppleMusicResource[] {
+  const prefixed = resourcesAt(results, `library-${kind}`);
+  return prefixed.length > 0 ? prefixed : resourcesAt(results, kind);
+}
+
+/** Your Library search: every paged group in one request, with raw counts. */
+export async function searchLibrary(
+  instance: MusicKit.MusicKitInstance,
+  term: string,
+  options: { limit?: number; offset?: number; signal?: AbortSignal } = {},
+): Promise<LibrarySearchResult> {
+  const trimmed = term.trim();
+  if (!trimmed) {
+    return {
+      songs: [],
+      albums: [],
+      artists: [],
+      playlists: [],
+      counts: { songs: 0, albums: 0, artists: 0, playlists: 0 },
+    };
+  }
+  const limit = searchLimit(options.limit, SEARCH_PAGE_LIMIT);
+  const raw = await resolveMusicKitMusicRequest(instance)(
+    "/v1/me/library/search",
+    {
+      term: trimmed,
+      types: LIBRARY_SEARCH_KINDS.map((kind) => `library-${kind}`).join(","),
+      limit,
+      offset: Math.max(0, Math.floor(options.offset ?? 0)),
+    },
+    ...abortable(options.signal),
+  );
+  const results = resultsOf(raw);
+  const songs = libraryResourcesAt(results, "songs");
+  const albums = libraryResourcesAt(results, "albums");
+  const artists = libraryResourcesAt(results, "artists");
+  const playlists = libraryResourcesAt(results, "playlists");
+  return {
+    songs: normalizeList(songs, normalizeTrackResource),
+    albums: normalizeList(albums, normalizeAlbumResource),
+    artists: normalizeList(artists, normalizeArtistResource),
+    playlists: normalizeList(playlists, normalizePlaylistResource),
+    counts: {
+      songs: songs.length,
+      albums: albums.length,
+      artists: artists.length,
+      playlists: playlists.length,
+    },
+  };
+}
+
+function libraryPage(
+  kind: LibrarySearchKind,
+  resources: AppleMusicResource[],
+): SearchPage {
+  const count = resources.length;
+  switch (kind) {
+    case "songs":
+      return {
+        kind,
+        items: normalizeList(resources, normalizeTrackResource),
+        count,
+      };
+    case "albums":
+      return {
+        kind,
+        items: normalizeList(resources, normalizeAlbumResource),
+        count,
+      };
+    case "artists":
+      return {
+        kind,
+        items: normalizeList(resources, normalizeArtistResource),
+        count,
+      };
+    case "playlists":
+      return {
+        kind,
+        items: normalizeList(resources, normalizePlaylistResource),
+        count,
+      };
+  }
+}
+
+/** One further page of a Your Library search group. */
+export async function searchLibraryPage(
+  instance: MusicKit.MusicKitInstance,
+  term: string,
+  kind: LibrarySearchKind,
+  offset: number,
+): Promise<SearchPage> {
+  const trimmed = term.trim();
+  if (!trimmed) return libraryPage(kind, []);
+  const raw = await resolveMusicKitMusicRequest(instance)(
+    "/v1/me/library/search",
+    {
+      term: trimmed,
+      types: `library-${kind}`,
+      limit: SEARCH_PAGE_LIMIT,
+      offset: Math.max(0, Math.floor(offset)),
+    },
+  );
+  return libraryPage(kind, libraryResourcesAt(resultsOf(raw), kind));
 }
 
 export function suggestionsFromResponse(raw: unknown): SearchSuggestion[] {

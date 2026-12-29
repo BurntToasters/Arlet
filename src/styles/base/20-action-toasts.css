@@ -9,6 +9,10 @@
   gap: 8px;
   pointer-events: none;
 }
+/* The selection bar's own buttons stay clickable under the toast. */
+body:has(.selection-bar) .action-toasts {
+  bottom: calc(var(--player-height) + 70px);
+}
 /* Notices sit bottom left: share the row, or move up when too narrow. */
 body:has(.notice-stack > *) .action-toasts {
   width: min(360px, calc(100vw - var(--sidebar-width) - 504px));

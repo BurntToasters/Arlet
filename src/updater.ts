@@ -1,7 +1,7 @@
 import { getVersion } from "@tauri-apps/api/app";
-import { invoke } from "@tauri-apps/api/core";
-import { check, type DownloadEvent } from "@tauri-apps/plugin-updater";
-import { redactSensitive } from "./platform/redact.ts";
+import { Channel, invoke, Resource } from "@tauri-apps/api/core";
+import type { DownloadEvent } from "@tauri-apps/plugin-updater";
+import { errorMessage, safeErrorMessage } from "./app/controller-support.ts";
 import {
   DEFAULT_SETTINGS,
   type AppSettings,
@@ -23,8 +23,13 @@ export const UPDATE_DOWNLOAD_RETRY_DELAYS_MS = [1_000, 3_000, 7_000] as const;
 export const MAX_RELEASE_NOTES_BYTES = 64 * 1024;
 
 export interface UpdateCheckOptions {
-  target?: string;
-  timeout?: number;
+  channel: "stable" | "beta";
+}
+
+interface UpdateMetadata {
+  rid: number;
+  version: string;
+  body?: string;
 }
 
 /** The small portion of the Tauri Update resource used by the app. */
@@ -64,6 +69,8 @@ export interface UpdaterService {
   configure(settings: AppSettings): void;
   startupCheck(): Promise<void>;
   checkNow(): Promise<void>;
+  /** Reopens the prompt for a downloaded update without another network check. */
+  showPending(): void;
   dismissPending(): void;
   /**
    * Installs the downloaded update. `prepare` runs first, with the state
@@ -78,17 +85,6 @@ const BETA_CHANNEL = "beta" as const;
 const BETA_TARGET_PATTERN = /^windows-beta-(x86_64|aarch64)-nsis$/u;
 const PUBLISHED_BETA_VERSION_PATTERN =
   /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-beta\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function safeErrorMessage(error: unknown): string {
-  return redactSensitive(errorMessage(error))
-    .replace(/[\r\n]+/gu, " ")
-    .trim()
-    .slice(0, 500);
-}
 
 function isWellFormedUtf16(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -192,7 +188,6 @@ export function compareVersions(a: string, b: string): number | undefined {
 export function createUpdaterService(
   options: UpdaterServiceOptions = {},
 ): UpdaterService {
-  const checkFn = options.checkFn ?? (check as unknown as UpdateCheck);
   const getVersionFn = options.getVersionFn ?? getVersion;
   const invokeFn = options.invokeFn ?? (invoke as unknown as UpdateInvoke);
   const now = options.now ?? Date.now;
@@ -200,6 +195,57 @@ export function createUpdaterService(
   const isDevelopment = options.isDevelopment ?? import.meta.env.DEV;
   const onStateChange = options.onStateChange ?? (() => undefined);
   const onLog = options.onLog ?? (() => undefined);
+  const updateFromMetadata = (metadata: UpdateMetadata): UpdaterUpdate => {
+    let bytesRid: number | undefined;
+    const updateResource = new Resource(metadata.rid);
+    return {
+      version: metadata.version,
+      body: metadata.body,
+      async download(onEvent) {
+        const channel = new Channel<DownloadEvent>();
+        if (onEvent) channel.onmessage = onEvent;
+        const downloaded = await invokeFn<number>("download_update", {
+          rid: metadata.rid,
+          onEvent: channel,
+        });
+        if (bytesRid !== undefined) {
+          const previous = new Resource(bytesRid);
+          bytesRid = undefined;
+          await previous.close().catch(() => undefined);
+        }
+        bytesRid = downloaded;
+      },
+      async install(installOptions) {
+        if (bytesRid === undefined) {
+          throw new Error("Update.install called before Update.download");
+        }
+        await invokeFn("install_update", {
+          updateRid: metadata.rid,
+          bytesRid,
+          ...(installOptions?.restartAfterInstall !== undefined
+            ? { restartAfterInstall: installOptions.restartAfterInstall }
+            : {}),
+        });
+        bytesRid = undefined;
+      },
+      async close() {
+        if (bytesRid !== undefined) {
+          const bytes = new Resource(bytesRid);
+          bytesRid = undefined;
+          await bytes.close().catch(() => undefined);
+        }
+        await updateResource.close();
+      },
+    };
+  };
+  const checkFn =
+    options.checkFn ??
+    (async ({ channel }: UpdateCheckOptions): Promise<UpdaterUpdate | null> => {
+      const metadata = await invokeFn<UpdateMetadata | null>("check_update", {
+        channel,
+      });
+      return metadata ? updateFromMetadata(metadata) : null;
+    });
 
   let settings: AppSettings = { ...DEFAULT_SETTINGS };
   let state: UpdateState = {
@@ -282,23 +328,21 @@ export function createUpdaterService(
     });
   };
 
-  const isNotFoundError = (error: unknown): boolean => {
-    if (typeof error === "object" && error !== null) {
-      const candidate = error as {
-        status?: unknown;
-        statusCode?: unknown;
-        code?: unknown;
-      };
-      if (
-        candidate.status === 404 ||
-        candidate.statusCode === 404 ||
-        candidate.code === 404 ||
-        candidate.code === "404"
-      ) {
-        return true;
-      }
-    }
-    return /\b404\b|not[ -]?found/iu.test(errorMessage(error));
+  const isSignatureOrVersionError = (error: unknown): boolean =>
+    /signature|minisign|signed for version|does not specify the version/iu.test(
+      errorMessage(error),
+    );
+
+  const updateFailureText = (
+    downloading: boolean,
+    version: string | undefined,
+  ): string => {
+    const reason = downloading
+      ? `Couldn't download version ${version ?? "the update"}.`
+      : "Couldn't check for updates.";
+    const offline =
+      typeof navigator !== "undefined" && navigator.onLine === false;
+    return offline ? `${reason} You're offline.` : reason;
   };
 
   const waitForDownloadRetry = (
@@ -360,12 +404,10 @@ export function createUpdaterService(
   };
 
   const checkFeed = async (
+    channel: "stable" | "beta",
     target: string | undefined,
   ): Promise<UpdaterUpdate | null> => {
-    const checkOptions: UpdateCheckOptions = {
-      timeout: UPDATE_CHECK_TIMEOUT_MS,
-      ...(target ? { target } : {}),
-    };
+    const checkOptions: UpdateCheckOptions = { channel };
     try {
       const update = await checkFn(checkOptions);
       // Beta manifests are synchronized onto the latest stable release. A
@@ -380,7 +422,6 @@ export function createUpdaterService(
 
   const downloadUpdate = async (
     update: UpdaterUpdate,
-    target: string | undefined,
     checkGeneration: number,
     onEvent: (event: DownloadEvent) => void,
   ): Promise<boolean> => {
@@ -391,8 +432,7 @@ export function createUpdaterService(
         return true;
       } catch (error) {
         if (
-          !target ||
-          !isNotFoundError(error) ||
+          isSignatureOrVersionError(error) ||
           retryIndex >= UPDATE_DOWNLOAD_RETRY_DELAYS_MS.length
         ) {
           throw error;
@@ -402,7 +442,7 @@ export function createUpdaterService(
         const delayMs = UPDATE_DOWNLOAD_RETRY_DELAYS_MS[retryIndex] ?? 0;
         retryIndex += 1;
         onLog(
-          `Beta update download returned 404; retrying in ${delayMs}ms (${retryIndex}/${UPDATE_DOWNLOAD_RETRY_DELAYS_MS.length}).`,
+          `Update download failed; retrying in ${delayMs}ms (${retryIndex}/${UPDATE_DOWNLOAD_RETRY_DELAYS_MS.length}): ${safeErrorMessage(error)}`,
         );
         if (!(await waitForDownloadRetry(delayMs, checkGeneration))) {
           return false;
@@ -422,10 +462,15 @@ export function createUpdaterService(
     });
   };
 
-  const runCheck = async (interactive: boolean): Promise<void> => {
+  const runCheck = async (
+    interactive: boolean,
+    keepError?: string,
+  ): Promise<void> => {
     let checkedUpdate: UpdaterUpdate | null = null;
     /** The downloaded update this check is replacing; it stays ready until the swap. */
     let replacedPending: UpdaterUpdate | null = null;
+    let downloadStarted = false;
+    let downloadVersion: string | undefined;
     const checkGeneration = generation;
     const checkChannel = settings.updateChannel;
     try {
@@ -433,15 +478,20 @@ export function createUpdaterService(
       // Mark the whole operation busy, including target/version resolution, so
       // settings controls cannot change underneath an in-flight check.
       emit({
-        status: "checking",
+        status: keepError === undefined ? "checking" : "ready",
         releaseNotes: pendingUpdate
           ? releaseNotesForUpdate(pendingUpdate)
           : undefined,
-        message: interactive ? undefined : "Checking for updates…",
-        error: undefined,
+        message:
+          keepError !== undefined
+            ? "Update is ready to install."
+            : interactive
+              ? undefined
+              : "Checking for updates…",
+        error: keepError,
         // An open prompt for a downloaded update stays open; a periodic
         // re-check must not close it under the user.
-        promptOpen: pendingUpdate ? state.promptOpen : false,
+        promptOpen: pendingUpdate ? state.promptOpen : keepError !== undefined,
       });
       const feed = await resolveFeed(checkChannel);
       if (disposed || checkGeneration !== generation) return;
@@ -467,7 +517,7 @@ export function createUpdaterService(
       onLog(
         `Update check started (interactive=${interactive}, target=${feed.target ?? "default"}).`,
       );
-      checkedUpdate = await checkFeed(feed.target);
+      checkedUpdate = await checkFeed(feed.resolvedChannel, feed.target);
       if (disposed || checkGeneration !== generation || installInFlight) {
         closeUpdate(checkedUpdate);
         checkedUpdate = null;
@@ -503,6 +553,21 @@ export function createUpdaterService(
             ? "No updates available."
             : "Auto-update check: no updates available.",
         );
+        if (keepError !== undefined) {
+          emit({
+            status: "error",
+            version: undefined,
+            progress: undefined,
+            downloadedBytes: undefined,
+            contentLength: undefined,
+            releaseNotes: undefined,
+            message: keepError,
+            error: keepError,
+            promptOpen: false,
+            lastCheckedAt: now(),
+          });
+          return;
+        }
         emit({
           status: "up-to-date",
           version: undefined,
@@ -521,8 +586,10 @@ export function createUpdaterService(
       onLog(`Update available: ${checkedUpdate.version}`);
       let downloadedBytes = 0;
       let contentLength: number | undefined;
+      downloadStarted = true;
+      downloadVersion = checkedUpdate.version;
       // A replacement downloads silently while the pending update stays ready.
-      if (!replacedPending) {
+      if (!replacedPending && keepError === undefined) {
         emit({
           status: "downloading",
           version: checkedUpdate.version,
@@ -537,10 +604,14 @@ export function createUpdaterService(
       }
       const downloaded = await downloadUpdate(
         checkedUpdate,
-        feed.target,
         checkGeneration,
         (event: DownloadEvent): void => {
-          if (disposed || checkGeneration !== generation || replacedPending) {
+          if (
+            disposed ||
+            checkGeneration !== generation ||
+            replacedPending ||
+            keepError !== undefined
+          ) {
             return;
           }
           if (event.event === "Started") {
@@ -600,13 +671,15 @@ export function createUpdaterService(
         contentLength,
         releaseNotes: releaseNotesForUpdate(pendingUpdate),
         message: "Update downloaded and ready to install.",
-        error: undefined,
+        error: keepError,
         promptOpen: true,
         lastCheckedAt: now(),
       });
     } catch (error) {
       if (disposed || checkGeneration !== generation) return;
       const message = safeErrorMessage(error);
+      const failure = updateFailureText(downloadStarted, downloadVersion);
+      const visibleError = keepError ?? failure;
       const pending = pendingUpdate;
       if (pending && !installInFlight) {
         // A failed check must not hide a downloaded update. Interactive checks
@@ -619,9 +692,7 @@ export function createUpdaterService(
           releaseNotes: releaseNotesForUpdate(pending),
           promptOpen: interactive || state.promptOpen,
           message: "Update downloaded and ready to install.",
-          error: interactive
-            ? `Failed to check for updates. ${message}`
-            : undefined,
+          error: interactive ? failure : undefined,
         });
         return;
       }
@@ -630,10 +701,8 @@ export function createUpdaterService(
       );
       emit({
         status: "error",
-        message: interactive
-          ? `Failed to check for updates. ${message}`
-          : "Unable to check for updates.",
-        error: message,
+        message: failure,
+        error: visibleError,
         releaseNotes: pendingUpdate
           ? releaseNotesForUpdate(pendingUpdate)
           : undefined,
@@ -647,21 +716,28 @@ export function createUpdaterService(
     }
   };
 
-  const startCheck = (interactive: boolean): Promise<void> => {
+  const startCheck = (
+    interactive: boolean,
+    keepError?: string,
+  ): Promise<void> => {
     if (disposed || isDevelopment || installInFlight) return Promise.resolve();
     if (checkInFlight) {
       const checkIsStale = checkInFlightGeneration !== generation;
-      if (checkIsStale || (interactive && !inFlightCheckIsInteractive)) {
+      if (
+        checkIsStale ||
+        keepError !== undefined ||
+        (interactive && !inFlightCheckIsInteractive)
+      ) {
         // A channel change invalidates the existing promise. Always queue a
         // fresh check for the current generation instead of handing the
         // caller the stale promise and swallowing its manual request.
-        return checkInFlight.then(() => startCheck(interactive));
+        return checkInFlight.then(() => startCheck(interactive, keepError));
       }
       return checkInFlight;
     }
     checkInFlightGeneration = generation;
     inFlightCheckIsInteractive = interactive;
-    checkInFlight = runCheck(interactive).finally(() => {
+    checkInFlight = runCheck(interactive, keepError).finally(() => {
       checkInFlight = null;
       checkInFlightGeneration = null;
       inFlightCheckIsInteractive = false;
@@ -690,6 +766,11 @@ export function createUpdaterService(
       return startCheck(true);
     },
 
+    showPending(): void {
+      if (!pendingUpdate || state.status === "installing") return;
+      emitPendingReady(true);
+    },
+
     dismissPending(): void {
       if (!pendingUpdate || state.status === "installing") return;
       emit({
@@ -712,6 +793,7 @@ export function createUpdaterService(
         message: `Installing version ${update.version}…`,
       });
       let installing = false;
+      let recoveryFailure: string | undefined;
       try {
         await prepare?.();
         // A channel change or dispose while preparing drops this update.
@@ -749,12 +831,35 @@ export function createUpdaterService(
         if (disposed || installGeneration !== generation) return;
         const message = safeErrorMessage(error);
         onLog(`Update install failed: ${message}`);
-        emit({
-          status: "ready",
-          promptOpen: true,
-          message: "Update is ready to install.",
-          error: installing ? `Failed to install update. ${message}` : message,
-        });
+        if (installing) {
+          const failure = `Failed to install update. ${message}`;
+          recoveryFailure = failure;
+          // The updater's exit hook hid the window, removed the tray and
+          // emptied the resource table, so the old update cannot be closed.
+          pendingUpdate = null;
+          pendingTarget = undefined;
+          pendingResolvedChannel = STABLE_CHANNEL;
+          emit({
+            status: "ready",
+            promptOpen: true,
+            message: "Update is ready to install.",
+            error: failure,
+          });
+          await invokeFn("restore_after_failed_update").catch(
+            (restoreError: unknown) => {
+              onLog(
+                `Restoring Arlet after a failed update failed: ${safeErrorMessage(restoreError)}`,
+              );
+            },
+          );
+        } else {
+          emit({
+            status: "ready",
+            promptOpen: true,
+            message: "Update is ready to install.",
+            error: message,
+          });
+        }
         throw error;
       } finally {
         installInFlight = false;
@@ -778,6 +883,15 @@ export function createUpdaterService(
               });
             }
           }
+        }
+        if (
+          recoveryFailure !== undefined &&
+          !disposed &&
+          installGeneration === generation
+        ) {
+          void startCheck(true, recoveryFailure).catch((error: unknown) => {
+            onLog(`Update recovery check failed: ${safeErrorMessage(error)}`);
+          });
         }
       }
     },

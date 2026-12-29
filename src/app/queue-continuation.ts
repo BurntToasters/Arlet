@@ -7,13 +7,15 @@ import {
 } from "../musickit/player.ts";
 import { normalizeTrack } from "../musickit/normalize.ts";
 import { resolveCleanTracks } from "../musickit/catalog.ts";
-import { editQueue, planRemoveRange } from "../musickit/queue-edit.ts";
+import { editQueue, planRemovePositions } from "../musickit/queue-edit.ts";
 import { isSameTrack, type Track } from "../domain/music.ts";
 import { errorMessage } from "./controller-support.ts";
+import { addedQueuePositions } from "./queue-memory.ts";
 import {
   QUEUE_REFILL_SIZE,
   QUEUE_REFILL_THRESHOLD,
   appendTargetIndex,
+  firstRepeatedQueueIndex,
   lastUserIndex,
   shuffledCopy,
   upcomingUserCount,
@@ -23,8 +25,8 @@ import { getState, setQueueRest } from "../state.ts";
 import type { PlaybackContext } from "./playback.ts";
 import type { InsertTracks } from "./playback-insert.ts";
 
-/** Pauses before a failed refill is tried again. After the last, its songs are given up. */
-const REFILL_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
+/** Pauses before a failed refill or later page is tried again. */
+export const REFILL_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
 
 /** `rest` less one copy of each sent song; a page or reshuffle may have moved them. */
 function withoutSent(rest: readonly Track[], sent: readonly Track[]): Track[] {
@@ -107,6 +109,8 @@ export function createQueueContinuation(
   let replaced = listEnd();
   // Play Later songs at the end of the rest; later pages go in before them.
   let playedLast = 0;
+  // True while later pages are still expected for this list.
+  let pagesExpected = false;
 
   const playLastLength = (): number =>
     Math.min(playedLast, session.queueRest.length);
@@ -135,7 +139,10 @@ export function createQueueContinuation(
   };
 
   const dropList = (keepPages = false): void => {
-    if (!keepPages) listToken = ++lastToken;
+    if (!keepPages) {
+      listToken = ++lastToken;
+      pagesExpected = false;
+    }
     dropRest();
     session.repeatCycle = undefined;
     session.repeatPass = undefined;
@@ -222,17 +229,18 @@ export function createQueueContinuation(
     ) {
       return false;
     }
-    // playLater lands before the autoplay songs, so the pass starts there.
-    const from = appendTargetIndex(queue);
-    // Once per last song, so a pass that failed is not retried on every event.
-    if (session.repeatPass?.from === from || !repeatsAll()) {
+    if (!repeatsAll()) return false;
+    // One pass per arrival at the last song, whether it failed or was emptied.
+    const from = appendTargetIndex(queue, queueIndex);
+    const pass = session.repeatPass;
+    if (pass && isSameTrack(pass.after, last) && pass.from === from) {
       return false;
     }
     session.repeatCycle ??= [
       ...session.startHistory,
       ...withoutUpcomingAutoplay(queue, lastIndex),
     ];
-    session.repeatPass = { from, anchor: last, count: 0 };
+    session.repeatPass = { after: last, songs: [], from };
     setRest([...session.repeatCycle], last);
     return true;
   };
@@ -245,7 +253,13 @@ export function createQueueContinuation(
       : heldByProvider(getMusic(), sent);
     // Counted from the chunk: the rest may have changed since it was taken.
     if (session.repeatPass) {
-      session.repeatPass.count += Math.min(added.length, own);
+      const confirmed = Math.min(added.length, own);
+      if (confirmed > 0) {
+        session.repeatPass = {
+          ...session.repeatPass,
+          songs: [...session.repeatPass.songs, ...added.slice(0, confirmed)],
+        };
+      }
     }
     setRest(withoutSent(session.queueRest, chunk), added.at(-1));
   };
@@ -262,6 +276,7 @@ export function createQueueContinuation(
     const collection = session.collection;
     const repeatCycle = session.repeatCycle;
     const repeatPass = session.repeatPass && { ...session.repeatPass };
+    const expected = pagesExpected;
     const inFlight =
       refill?.generation === session.restGeneration ? refill : undefined;
     dropList(options.keepPages);
@@ -273,6 +288,7 @@ export function createQueueContinuation(
         // Refills of the failed Play's list stop with it.
         dropRest();
         listToken = token;
+        pagesExpected = expected;
         session.collection = collection;
         session.repeatCycle = repeatCycle;
         session.repeatPass = repeatPass;
@@ -320,17 +336,35 @@ export function createQueueContinuation(
     }
     const instance = getMusic();
     // A parked queue has no MusicKit queue to edit.
-    if (!instance || pass.count === 0 || getState().playback.pendingRestore) {
+    if (
+      !instance ||
+      pass.songs.length === 0 ||
+      getState().playback.pendingRestore
+    ) {
       return;
     }
     const generation = session.restGeneration;
     void holdRefills(() =>
       editQueue(
         instance,
-        (queue, current) =>
-          current < pass.from && isSameTrack(queue[pass.from - 1], pass.anchor)
-            ? planRemoveRange(queue, current, pass.from, pass.count)
-            : undefined,
+        (queue, current) => {
+          const handAdded = addedQueuePositions(session, queue, current);
+          const remaining = [...pass.songs];
+          const positions: number[] = [];
+          for (
+            let position = current + 1;
+            position < queue.length;
+            position += 1
+          ) {
+            const track = queue[position];
+            if (!track || track.autoplay || handAdded.has(position)) continue;
+            const at = remaining.findIndex((song) => isSameTrack(song, track));
+            if (at < 0) continue;
+            remaining.splice(at, 1);
+            positions.push(position);
+          }
+          return planRemovePositions(queue, current, positions);
+        },
         undefined,
         () => generation === session.restGeneration,
       ),
@@ -394,13 +428,23 @@ export function createQueueContinuation(
     }
     endRetry();
     const generation = session.restGeneration;
-    const chunk = session.queueRest.slice(0, QUEUE_REFILL_SIZE);
+    const mixableTotal = session.queueRest.length - playLastLength();
+    // While later pages load, Play Later songs wait behind them unless the
+    // loaded queue is about to run out.
+    const holdLater = pagesExpected && upcomingUserCount(queue, queueIndex) > 0;
+    const sliceSize = holdLater
+      ? Math.min(mixableTotal, QUEUE_REFILL_SIZE)
+      : QUEUE_REFILL_SIZE;
+    if (sliceSize <= 0) return;
+    const slice = session.queueRest.slice(0, sliceSize);
     // MusicKit keeps playLater's order under a keep-order lease, so the chunk
     // is shuffled here. Play Later songs keep their place at the end.
-    const mixable = session.queueRest.length - playLastLength();
+    const mixable = Math.min(slice.length, mixableTotal);
     const ordered = shuffleOn()
-      ? [...shuffledCopy(chunk.slice(0, mixable)), ...chunk.slice(mixable)]
-      : chunk;
+      ? [...shuffledCopy(slice.slice(0, mixable)), ...slice.slice(mixable)]
+      : slice;
+    // MusicKit keeps one copy per ID in a call, so a repeat waits for the next.
+    const chunk = ordered.slice(0, firstRepeatedQueueIndex(ordered));
     const sending: Refill = {
       generation,
       chunk,
@@ -412,7 +456,7 @@ export function createQueueContinuation(
       let inserted: Track[] = [];
       try {
         // A background refill never toasts; the user did not start it.
-        inserted = await insertTracks("playLater", ordered, {
+        inserted = await insertTracks("playLater", chunk, {
           quiet: true,
           isCurrent: () => generation === session.restGeneration,
           superseded: (taken) => {
@@ -498,7 +542,16 @@ export function createQueueContinuation(
     token: number,
     tracks: readonly Track[],
   ): void => {
-    if (token !== listToken || tracks.length === 0) return;
+    if (token !== listToken) return;
+    if (tracks.length === 0) {
+      const settled = pages ?? Promise.resolve();
+      void settled.then(() => {
+        if (token !== listToken) return;
+        pagesExpected = false;
+        maybeRefillQueue();
+      });
+      return;
+    }
     void holdPages(() => appendPage(token, tracks)).catch((error: unknown) => {
       log(`Adding a later page failed: ${errorMessage(error)}`);
     });
@@ -510,15 +563,21 @@ export function createQueueContinuation(
    */
   const playLast = (tracks: readonly Track[]): boolean => {
     const { queue } = getState().playback;
+    if (session.repeatPass && playLastLength() === 0) return false;
+    const restPresent = session.queueRest.length > 0;
+    if (!restPresent && !pagesExpected) return false;
     if (
-      (session.repeatPass && playLastLength() === 0) ||
-      session.queueRest.length === 0 ||
+      restPresent &&
       !queue.some((track) => isSameTrack(track, session.restAnchor))
     ) {
       return false;
     }
+    const anchor = restPresent
+      ? session.restAnchor
+      : (queue[lastUserIndex(queue)] ?? queue.at(-1));
+    if (!anchor) return false;
     playedLast = playLastLength() + tracks.length;
-    setRest([...session.queueRest, ...tracks]);
+    setRest([...session.queueRest, ...tracks], anchor);
     maybeRefillQueue();
     return true;
   };
@@ -551,16 +610,28 @@ export function createQueueContinuation(
 
   /**
    * Waits for a refill in flight to land, so a shuffle toggle plans against
-   * the queue the refill leaves behind.
+   * the queue the refill leaves behind. A replaced list or a stuck call ends
+   * the wait so it cannot hold later commands forever.
    */
   const settleRefills = async (): Promise<void> => {
     for (let round = 0; round < 4 && isRefilling(); round += 1) {
-      await Promise.all(currentHolds().map((hold) => hold.settled));
+      let settled = false;
+      const holds = currentHolds().map((hold) => hold.settled);
+      await settledWithin(
+        Promise.race([Promise.all(holds), replaced]).then(() => {
+          settled = true;
+        }),
+        SET_QUEUE_WAIT_MS,
+      );
+      if (!settled) return;
     }
   };
 
   return {
     setRest,
+    setPagesExpected: (expected: boolean): void => {
+      pagesExpected = expected;
+    },
     clearContinuation,
     setAside,
     isCurrentList,

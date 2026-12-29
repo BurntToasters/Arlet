@@ -657,6 +657,119 @@ async function runFavoritesFailure(page, check) {
       favoriteTitles.includes("Library Album 45"),
     { favoritesBack, favoriteTitles },
   );
+
+  await fixtureCall(page, "configure", [
+    { ratings: { "library-albums:lib-library-albums-00044": 1 } },
+  ]);
+  const refreshMark = await requestMark(page);
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Refresh library"]')?.click(); return true;`,
+  );
+  const refreshRead = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${refreshMark}).some((request) => request.method === "GET" && request.path.includes("/v1/me/ratings/library-albums") && request.completedAt)`,
+    10_000,
+  );
+  const refreshed = await waitFor(
+    page,
+    `${resultCount} === "1 of ${ROAD_PLAYLISTS}"`,
+    15_000,
+  );
+  await sleep(200);
+  const refreshedTitles = await page.evaluate(`
+    return [...document.querySelectorAll(".library-card-copy strong")]
+      .map((node) => node.textContent);`);
+  check(
+    "Refresh reads favorite stars again after a change on another device",
+    refreshRead &&
+      refreshed &&
+      refreshedTitles.length === 1 &&
+      refreshedTitles[0] === "Library Album 45",
+    { refreshRead, refreshed, refreshedTitles },
+  );
+}
+
+// Failure modes: a failed inFavorites read stores "not a favorite", hides the
+// failure, or drops a rating of 1 that arrived in the same batch.
+async function runInFavoritesFailure(page, check) {
+  await page.evaluate(`localStorage.removeItem(${q(VIEW_KEY)}); return true;`);
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [
+    {
+      librarySize: ROAD_PLAYLISTS,
+      failFavoriteReads: true,
+      favorites: { "library-albums:lib-library-albums-00003": true },
+      ratings: { "library-albums:lib-library-albums-00044": 1 },
+    },
+  ]);
+  await open(page, "#/library/albums");
+  const albumsShown = await waitFor(
+    page,
+    `document.querySelector("button[data-library-favorites]") && document.querySelectorAll(".library-card").length === ${ROAD_PLAYLISTS}`,
+    15_000,
+  );
+  const before = await requestMark(page);
+  await toggleFavorites(page);
+  const failed = await waitFor(
+    page,
+    `(${toolbarStatus} ?? "") === "Could not check favorites"`,
+    15_000,
+  );
+  const ratingsRead = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.slice(${before}).some((request) => request.method === "GET" && request.path.includes("/v1/me/ratings/library-albums") && request.completedAt)`,
+    5_000,
+  );
+  const favoritesFailed = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.slice(${before}).some((request) => request.path.includes("/v1/me/library/albums") && request.query?.extend === "inFavorites" && request.error)`,
+    5_000,
+  );
+  const shown = await waitFor(
+    page,
+    `${resultCount} === "1 of ${ROAD_PLAYLISTS}"`,
+    10_000,
+  );
+  await sleep(200);
+  const failedTitles = await page.evaluate(`
+    return [...document.querySelectorAll(".library-card-copy strong")]
+      .map((node) => node.textContent);`);
+  check(
+    "a failed inFavorites read beside a good ratings read says so and keeps only rated stars",
+    albumsShown &&
+      failed &&
+      ratingsRead &&
+      favoritesFailed &&
+      shown &&
+      failedTitles.length === 1 &&
+      failedTitles[0] === "Library Album 45",
+    { albumsShown, failed, ratingsRead, favoritesFailed, shown, failedTitles },
+  );
+  await fixtureCall(page, "configure", [{ failFavoriteReads: false }]);
+  await toggleFavorites(page);
+  await waitFor(
+    page,
+    `document.querySelector("button[data-library-favorites]")?.getAttribute("aria-pressed") === "false"`,
+    5_000,
+  );
+  await toggleFavorites(page);
+  const recovered = await waitFor(
+    page,
+    `${resultCount} === "2 of ${ROAD_PLAYLISTS}"`,
+    10_000,
+  );
+  await sleep(200);
+  const recoveredTitles = await page.evaluate(`
+    return [...document.querySelectorAll(".library-card-copy strong")]
+      .map((node) => node.textContent);`);
+  check(
+    "the Favorites filter lists the favorite once the inFavorites read works",
+    recovered &&
+      recoveredTitles.includes("Library Album 4") &&
+      recoveredTitles.includes("Library Album 45"),
+    { recovered, recoveredTitles },
+  );
+  await page.evaluate(`localStorage.removeItem(${q(VIEW_KEY)}); return true;`);
 }
 
 // Failure modes: one 429 ends the load with "Refresh failed"; Retry-After is
@@ -2098,6 +2211,48 @@ async function runDetailRows(page, check) {
 // Failure modes: Recently Added mounts every card of a large list; "Updating…"
 // shows with no refresh running, or stays after it; a failed refresh reads as
 // "Load more" failing, or drops the saved list.
+// Failure modes: a repeated ID in the first in-order batch collapses, so the
+// queue loses the chosen song's place and skips the songs after it.
+async function runRepeatedStartSong(page, check) {
+  await clearSection(page, BIG_SECTION);
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [
+    { bigPlaylistDuplicate: { from: 3, to: 5 } },
+  ]);
+  try {
+    await open(page, "#/playlist/playlist-big");
+    const row = `document.querySelector('.library-track-list > li[aria-posinset="3"] .library-track-row')`;
+    const ready = await waitFor(page, row, 20_000);
+    const clicked = await page.evaluate(`
+      const target = ${row};
+      if (!target || target.disabled) return false;
+      target.click();
+      return true;`);
+    const started = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().queue.activeId === "big-0002" &&
+        document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+      15_000,
+    );
+    const trace = await snapshot(page);
+    const nextId = trace.queue.items[trace.queue.index + 1]?.id ?? null;
+    await fixtureCall(page, "finishCurrentTrack");
+    const advanced = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().queue.activeId === "big-0003" &&
+        document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Big Track 3"`,
+      10_000,
+    );
+    check(
+      "starting on a song before a repeated song plays the next row first",
+      ready && clicked && started && nextId === "big-0003" && advanced,
+      { ready, clicked, started, nextId, advanced, queue: trace.queue },
+    );
+  } finally {
+    await fixtureCall(page, "configure", [{ bigPlaylistDuplicate: null }]);
+    await clearSection(page, BIG_SECTION);
+  }
+}
 async function runRecentlyAdded(page, check) {
   const items = Array.from({ length: RECENT_SEED }, (_, index) => ({
     id: `recent-seed-${index}`,
@@ -2297,6 +2452,9 @@ export async function runLoaderRobustness({ page, check, dataDir }) {
     await runFavoritesFailure(page, check);
     await fixtureCall(page, "reset");
     await dismissToasts(page);
+    await runInFavoritesFailure(page, check);
+    await fixtureCall(page, "reset");
+    await dismissToasts(page);
     await runRateLimitedPage(page, check);
     await fixtureCall(page, "reset");
     await dismissToasts(page);
@@ -2329,6 +2487,7 @@ export async function runLoaderRobustness({ page, check, dataDir }) {
       runPartialPlaylistLookup,
       runDetailFailure,
       runDetailRows,
+      runRepeatedStartSong,
       runRecentlyAdded,
       runEmptySection,
       runShelfList,

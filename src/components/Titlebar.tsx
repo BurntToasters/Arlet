@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   ArrowLeft,
   ArrowRight,
@@ -43,7 +43,9 @@ import { IconButton } from "./IconButton.tsx";
 import { reconnect } from "./OfflineBanner.tsx";
 import { storefrontName } from "./Sidebar.tsx";
 import { reportActionError } from "./action-errors.ts";
+import { requestSignOut } from "./SignOutDialog.tsx";
 import { useMenuKeys } from "./use-menu-keys.ts";
+import { subscribeScrimDialogs } from "./use-modal-dialog.ts";
 import { closeNowPlayingLeavingFullscreen } from "./window-fullscreen.ts";
 
 function readLastRefresh(
@@ -84,6 +86,9 @@ export function Titlebar(): JSX.Element {
   const maximizeButton = useRef<HTMLButtonElement>(null);
   const statusButton = useRef<HTMLButtonElement>(null);
   const statusMenu = useRef<HTMLDivElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const navigation = useRef<HTMLDivElement>(null);
+  const statusWrap = useRef<HTMLDivElement>(null);
   const [maximized, setMaximized] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
   const showDiagnostics = import.meta.env.DEV;
@@ -91,6 +96,23 @@ export function Titlebar(): JSX.Element {
   const country = storefrontName(account.storefront);
   const online = useOnline();
   const lastRefresh = readLastRefresh(state);
+
+  // Dialogs leave the title bar free: dragging and the window buttons work,
+  // while the menu, history and connection controls stay inert. Applied
+  // synchronously so a closing dialog can return focus to the status button.
+  useLayoutEffect(() => {
+    const apply = (open: boolean): void => {
+      for (const node of [
+        menuButton.current,
+        navigation.current,
+        statusWrap.current,
+      ]) {
+        if (node) node.inert = open;
+      }
+      if (open) setStatusOpen(false);
+    };
+    return subscribeScrimDialogs(apply);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -221,6 +243,7 @@ export function Titlebar(): JSX.Element {
       onDblClick={onTitlebarDoubleClick}
     >
       <button
+        ref={menuButton}
         className="mobile-menu-button icon-button"
         type="button"
         aria-label={sidebarOpen ? "Close navigation" : "Open navigation"}
@@ -242,7 +265,7 @@ export function Titlebar(): JSX.Element {
         <span className="brand-name">Arlet</span>
       </div>
 
-      <div className="titlebar-navigation" data-no-drag>
+      <div ref={navigation} className="titlebar-navigation" data-no-drag>
         <IconButton
           icon={ArrowLeft}
           label="Go back"
@@ -259,7 +282,7 @@ export function Titlebar(): JSX.Element {
         />
       </div>
 
-      <div className="titlebar-status-wrap" data-no-drag>
+      <div ref={statusWrap} className="titlebar-status-wrap" data-no-drag>
         <button
           ref={statusButton}
           className="titlebar-status"
@@ -397,7 +420,10 @@ export function Titlebar(): JSX.Element {
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={() => runStatusAction(controller.signOut)}
+                  onClick={() => {
+                    closeStatusMenu();
+                    requestSignOut();
+                  }}
                 >
                   <LogOut aria-hidden="true" size={15} strokeWidth={1.8} />
                   Sign out

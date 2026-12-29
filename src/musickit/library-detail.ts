@@ -320,7 +320,7 @@ export function createDetailMethods(
    * failed read leaves them out.
    */
   async function catalogAlbumExtras(catalogId: string): Promise<
-    | (Pick<Album, "recordLabelId" | "recordLabelName"> & {
+    | (Pick<Album, "recordLabelId" | "recordLabelName" | "artistRefs"> & {
         shelves?: AlbumShelves;
       })
     | undefined
@@ -328,14 +328,16 @@ export function createDetailMethods(
     try {
       const raw = await request(await albumPath(catalogId, "catalog"), {
         views: ALBUM_PAGE_VIEWS.join(","),
-        include: "record-labels",
+        include: "record-labels,artists",
       });
       const resource = firstResource(raw);
       if (!resource) return undefined;
       const shelves = albumShelvesOf(resource);
+      const artistRefs = normalizeAlbumResource(resource)?.artistRefs;
       return {
         ...(shelves ? { shelves } : {}),
         ...recordLabelFieldsOf(resource),
+        ...(artistRefs ? { artistRefs } : {}),
       };
     } catch {
       return undefined;
@@ -379,13 +381,13 @@ export function createDetailMethods(
         normalizeAlbumResource,
         source === "catalog"
           ? {
-              include: "tracks,record-labels",
+              include: "tracks,record-labels,artists",
               views: ALBUM_PAGE_VIEWS,
               decorate,
             }
           : // Library albums have no record-labels relationship; the label
             // comes from the catalog twin below.
-            { include: "tracks,catalog", decorate },
+            { include: "tracks,catalog,artists", decorate },
       );
       const catalogId =
         source === "library" ? detail.item?.catalogId : undefined;
@@ -486,6 +488,7 @@ export function createDetailMethods(
       return getWithFirstTracks(
         await playlistPath(id, source),
         normalizeDetailPlaylist,
+        source === "catalog" ? { include: "tracks,curator" } : undefined,
       );
     },
     async getPlaylistsByIds(

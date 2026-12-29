@@ -120,13 +120,19 @@ function captureSession(session: PlaybackSession) {
     queueIndex: playback.queueIndex,
     positionSeconds: playback.positionSeconds,
     durationSeconds: playback.durationSeconds,
-    collection: session.collection,
+    collection: [...session.collection],
     collectionIntact: session.collectionIntact,
-    occurrences: session.occurrences,
+    occurrences: [...session.occurrences],
     startHistory: session.startHistory,
     historyAnchor: session.historyAnchor,
     station: session.station,
-    handAdded: [...session.keptPending, ...session.handAdded],
+    handAdded: [
+      ...session.keptPending.map((track) => ({
+        track,
+        where: "next" as const,
+      })),
+      ...session.handAdded,
+    ],
     waiting: waitingSongs(session),
   };
 }
@@ -361,7 +367,8 @@ export function createPlayTracks(
 ) {
   const { requireMusic, log, session } = context;
   const { beginPlayRequest, startAudio, reportPlayFailure } = requests;
-  const { clearContinuation, setRest, maybeRefillQueue } = continuation;
+  const { clearContinuation, setPagesExpected, setRest, maybeRefillQueue } =
+    continuation;
   const { setAside } = continuation;
 
   /**
@@ -586,14 +593,18 @@ export function createPlayTracks(
       session.collectionIntact &&
       session.collection.length > 0;
     // The chosen song's place in a kept collection, whose order is not the
-    // order of the list played here.
-    const keptChoice = keepsCollection
+    // order of the list played here, or in the collection a Clean rebuild
+    // filtered.
+    const labelCollection = keepsCollection
+      ? session.collection
+      : options.collection;
+    const keptChoice = labelCollection
       ? (labelOccurrences(
-          session.collection,
+          labelCollection,
           tracks,
           startIndex,
-          parkedLabels,
-          parkedLabels[startIndex],
+          keepsCollection ? parkedLabels : [],
+          keepsCollection ? parkedLabels[startIndex] : undefined,
         )[startIndex] ?? -1)
       : -1;
     // A first batch replaces the parked queue below; a save then would keep
@@ -745,7 +756,11 @@ export function createPlayTracks(
       setQueue([...batch], batchStart);
       // A Play starts a new collection, the whole list in the order it came,
       // unless it rebuilds the list already playing.
-      if (!keepsCollection) session.collection = [...tracks];
+      if (!keepsCollection) {
+        session.collection = options.collection
+          ? [...options.collection]
+          : [...tracks];
+      }
       session.collectionIntact = true;
       session.occurrences = [];
       // The previous song's position would otherwise show until MusicKit's
@@ -981,7 +996,12 @@ export function createPlayTracks(
       // Labels the chosen song's collection index on the queue MusicKit now
       // holds, after its own shuffle, so a duplicate names the copy playing.
       if (request.ownsList()) {
-        let choice = keepsCollection ? keptChoice : startIndex;
+        let choice =
+          keepsCollection || options.collection
+            ? keptChoice >= 0
+              ? keptChoice
+              : startIndex
+            : startIndex;
         if (restricted) {
           // MusicKit takes no explicit song under this restriction, so none is
           // kept for Shuffle or Previous either.
@@ -1005,6 +1025,9 @@ export function createPlayTracks(
         session.beforePlay = undefined;
       }
       if (generation === session.restGeneration) {
+        if (options.pagesPending !== undefined) {
+          setPagesExpected(options.pagesPending);
+        }
         setRest(rest, heldByProvider(instance, queue).at(-1));
         // The first batch is under the refill threshold; append the next
         // songs now rather than on MusicKit's next event.
@@ -1024,6 +1047,9 @@ export function createPlayTracks(
       // A superseded or signed-out play reports nothing.
       if (!request.current()) return undefined;
       if (failPlay(error) && generation === session.restGeneration) {
+        if (options.pagesPending !== undefined) {
+          setPagesExpected(options.pagesPending);
+        }
         const shown = getState().playback.queue.filter(
           (track) => !track.autoplay,
         );

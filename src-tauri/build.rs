@@ -40,7 +40,6 @@ fn main() {
         "start_window_drag",
         "is_window_shown",
         "set_window_fx",
-        "supports_window_fx",
         "set_snap_overlay_bounds",
         "update_windows_media_session",
         "update_windows_media_timeline",
@@ -49,6 +48,13 @@ fn main() {
         "set_mini_player_on_top",
         "quit_ready",
         "quit_app",
+        "set_playlist_save_active",
+        "note_playlist_save_cutoff",
+        "take_playlist_save_notice",
+        "check_update",
+        "download_update",
+        "install_update",
+        "restore_after_failed_update",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

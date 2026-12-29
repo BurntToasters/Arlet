@@ -584,6 +584,40 @@ export function buildItems({
     }
   }
 
+  if (target.kind === "album" && target.artistRefs?.length) {
+    const artists = nameArtistLinks(
+      target.artistRefs,
+      target.artistName,
+    ).filter(
+      (artist, index, all) =>
+        all.findIndex(
+          (other) => other.id === artist.id && other.source === artist.source,
+        ) === index,
+    );
+    const artistCounts = new Map<string, number>();
+    for (const artist of artists) {
+      artistCounts.set(artist.id, (artistCounts.get(artist.id) ?? 0) + 1);
+    }
+    for (const artist of artists) {
+      goToItems.push({
+        id: `go-to-artist-${encodeURIComponent(artist.id)}${
+          artistCounts.get(artist.id) === 1 ? "" : `-${artist.source}`
+        }`,
+        label: artist.name ? `Go to artist: ${artist.name}` : "Go to artist",
+        icon: UserRound,
+        targetId: artist.id,
+        action: run(() => {
+          leaveNowPlaying();
+          router.navigate({
+            kind: "artist",
+            id: artist.id,
+            ...(artist.source === "catalog" ? { source: "catalog" } : {}),
+          });
+        }),
+      });
+    }
+  }
+
   const ratingTarget = ratingTargetOf(target);
   const ratingType = ratingTarget && ratingResourceType(ratingTarget);
   if (ratingTarget && ratingType) {

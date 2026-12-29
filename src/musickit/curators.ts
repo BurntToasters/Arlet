@@ -9,6 +9,7 @@ import {
 } from "./catalog.ts";
 import {
   artworkFromUnknown,
+  normalizePlaylistCurator,
   normalizePlaylistResource,
   plainTextFromHtml,
   viewBlockOf,
@@ -287,20 +288,5 @@ export async function loadPlaylistCurator(
       { include: "curator" },
     ),
   )[0];
-  const curator = [
-    ...refsIn(relationshipOf(resource, "curator")),
-    ...refsIn(relationshipOf(resource, "curators")),
-  ][0];
-  const id = stringValue(asRecord(curator)?.id);
-  if (!id) return undefined;
-  const type = asRecord(curator)?.type;
-  return {
-    id,
-    kind:
-      type === "apple-curators"
-        ? "apple"
-        : type === "activities"
-          ? "activity"
-          : "curator",
-  };
+  return resource ? normalizePlaylistCurator(resource) : undefined;
 }

@@ -87,6 +87,8 @@ const CHECKS = {
     "a library album page offers Copy link from its catalog album",
   search: "Search shows record labels and activities",
   info: "Get info shows the song's composer, ISRC, and label as plain text",
+  infoScroll:
+    "Get info details are focusable and scroll by keyboard in a short window",
   folder: "New playlist can be created inside a folder",
   editShown:
     "Edit in Apple Music shows for an editable library playlist in the sidebar, the playlist list, and the playlist page, and opens its music.apple.com library link once",
@@ -988,7 +990,7 @@ async function checkSearchGroups(page, check) {
   if (searched) await sleep(300);
   const shown = await waitFor(
     page,
-    `document.querySelectorAll('[data-search-group="record-labels"] a.search-tile').length === 2 && document.querySelectorAll('[data-search-group="activities"] a.search-tile').length === 2`,
+    `document.querySelector("#search-source-panel")?.getAttribute("aria-busy") !== "true" && document.querySelectorAll('[data-search-group="record-labels"] a.search-tile').length === 2 && document.querySelectorAll('[data-search-group="activities"] a.search-tile').length === 2`,
     15_000,
   );
   const rendered = await readPage(
@@ -1122,6 +1124,109 @@ async function checkGetInfo(page, check, artifactDir) {
       valueOf("Record label") === LABEL_1.name,
     { requests: requests.map(summarize) },
   );
+}
+
+async function pressKey(page, key, code, keyCode) {
+  await page.send("Input.dispatchKeyEvent", {
+    type: "rawKeyDown",
+    key,
+    code,
+    windowsVirtualKeyCode: keyCode,
+  });
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key,
+    code,
+    windowsVirtualKeyCode: keyCode,
+  });
+}
+
+async function checkInfoScroll(page, check) {
+  await closeOverlays(page);
+  await go(page, "#/home");
+  let detail = {};
+  try {
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 500,
+      height: 480,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(
+      page,
+      `window.innerWidth === 500 && window.innerHeight === 480`,
+      3000,
+    );
+    const opened = await clickMenuItem(page, SONG_ID, "get-info");
+    const shown = await waitFor(
+      page,
+      `document.querySelectorAll(".song-info-dialog .song-info-row").length > 0`,
+      15_000,
+    );
+    const attributes = await readPage(
+      page,
+      `const list = document.querySelector(".song-info-list");
+       return {
+         role: list?.getAttribute("role") ?? null,
+         label: list?.getAttribute("aria-label") ?? null,
+         tabIndex: list?.tabIndex ?? null,
+       };`,
+    );
+    await page.evaluate(`
+      const list = document.querySelector(".song-info-list");
+      if (list) list.style.maxHeight = "96px";
+      return true;`);
+    const focusable = await waitFor(
+      page,
+      `document.querySelector(".song-info-dialog [aria-label='Close song info']") === document.activeElement`,
+      3000,
+    );
+    await pressKey(page, "Tab", "Tab", 9);
+    const onList = await waitFor(
+      page,
+      `document.activeElement === document.querySelector(".song-info-list")`,
+      3000,
+    );
+    const scrollable = await readPage(
+      page,
+      `const list = document.querySelector(".song-info-list");
+       return Boolean(list) && list.scrollHeight > list.clientHeight;`,
+    );
+    await pressKey(page, "PageDown", "PageDown", 34);
+    const scrolled = await waitFor(
+      page,
+      `document.querySelector(".song-info-list")?.scrollTop > 0`,
+      3000,
+    );
+    detail = {
+      opened,
+      shown,
+      attributes,
+      focusable,
+      onList,
+      scrollable,
+      scrolled,
+    };
+    check(
+      CHECKS.infoScroll,
+      opened &&
+        shown &&
+        attributes.role === "group" &&
+        attributes.label === "Song details" &&
+        attributes.tabIndex === 0 &&
+        focusable &&
+        onList &&
+        scrollable &&
+        scrolled,
+      detail,
+    );
+  } finally {
+    await page
+      .send("Emulation.clearDeviceMetricsOverride", {})
+      .catch(() => undefined);
+    await closeOverlays(page);
+  }
+  return detail;
 }
 
 const folderOf = (id) =>
@@ -1540,7 +1645,11 @@ async function checkEditAbsent(page, check, profileRoot) {
     // only for a term containing "polish"; "fixture" returns none.
     const catalogTile = `.content-scroll [data-context-kind="playlist"][data-context-source="catalog"]`;
     await go(page, "#/search?q=polish");
-    await waitFor(page, `document.querySelector(${q(catalogTile)})`, 15_000);
+    await waitFor(
+      page,
+      `document.querySelector("#search-source-panel")?.getAttribute("aria-busy") !== "true" && document.querySelector(${q(catalogTile)})`,
+      15_000,
+    );
     probes.push(
       await probeAbsentArea(page, "search: catalog playlist", catalogTile),
     );
@@ -1776,6 +1885,9 @@ export async function runCatalogExtras({
     );
     await tracked(page, check, traces, "info", CHECKS.info, () =>
       checkGetInfo(page, check, artifactDir),
+    );
+    await tracked(page, check, traces, "infoScroll", CHECKS.infoScroll, () =>
+      checkInfoScroll(page, check),
     );
     await tracked(page, check, traces, "folder", CHECKS.folder, () =>
       checkFolderPlaylist(page, check),

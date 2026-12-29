@@ -370,11 +370,11 @@ async function staleQueueEdit(page, check) {
   const initial = await startRow(page, 0, "Track A");
   await fixtureCall(page, "configure", [{ nativeQueueEdit: false }]);
   await openQueueDrawer(page);
-  // MusicKit queues five: it keeps one copy of the repeated ID.
+  // The repeated song is split into its own batch, so all six rows queue.
   await required(
     page,
-    'document.querySelectorAll(".queue-drawer .queue-list > li").length === 5',
-    "Five-song queue did not render",
+    'document.querySelectorAll(".queue-drawer .queue-list > li").length === 6',
+    "Six-song queue did not render",
   );
   const beforeEdit = await state(page);
   const removeAccepted = await page.evaluate(`return (() => {
@@ -433,6 +433,7 @@ async function staleQueueEdit(page, check) {
       JSON.stringify(beforeEdit.queueIds) ===
         JSON.stringify([
           "song-a",
+          "song-duplicate",
           "song-c",
           "song-duplicate",
           "song-e",
@@ -444,7 +445,13 @@ async function staleQueueEdit(page, check) {
       removeAccepted &&
       heldEdit.held &&
       JSON.stringify(heldEdit.ids) ===
-        JSON.stringify(["song-a", "song-c", "song-duplicate", "song-f"]),
+        JSON.stringify([
+          "song-a",
+          "song-duplicate",
+          "song-c",
+          "song-e",
+          "song-f",
+        ]),
     newerPlayOwnsQueue:
       newerPlay.clicked && beforeFailure.activeId === "album-c",
   };
@@ -989,8 +996,7 @@ async function commandsDuringSlowPlay(page, check) {
       "next",
       "Next during a slow Play moves on in the new queue",
       button("Next song"),
-      // MusicKit keeps the later copy of the repeated song, after Track C.
-      (after) => after.activeId === "song-c" && after.queueIndex === 1,
+      (after) => after.activeId === "song-duplicate" && after.queueIndex === 1,
     ],
     [
       "clear",
@@ -1033,7 +1039,145 @@ async function commandsDuringSlowPlay(page, check) {
     check(label, accepted && expected(after), results[name]);
   }
   results.heldPlay = await nextWhilePlayIsHeld(page, check);
+  results.slowShuffle = await shuffleDuringSlowPlay(page, check);
+  results.slowShuffleReplaced = await shuffleDuringReplacedPlay(page, check);
   return results;
+}
+
+/** Shuffle pressed while a Play is starting waits for it, then restores order. */
+async function shuffleDuringSlowPlay(page, check) {
+  await fresh(page);
+  await route(page, "#/album/album-1", ALBUM_TRACK_A_READY);
+  await startRow(page, 0, "Album Track A");
+  await route(
+    page,
+    "#/playlist/playlist-big",
+    'document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")',
+  );
+  await fixtureCall(page, "configure", [{ setQueueDelayMs: 1500 }]);
+  await clickTrackRow(page, 0);
+  const clicked = await page.evaluate(`
+    const button = document.querySelector('button[aria-label="Toggle shuffle"]');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;`);
+  await sleep(4500);
+  const afterOn = await state(page);
+  const pressedOn = await page.evaluate(
+    `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed")`,
+  );
+  const uniqueOn = new Set(afterOn.queueIds).size === afterOn.queueIds.length;
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Toggle shuffle"]')?.click(); return true;`,
+  );
+  const restored = await waitFor(
+    page,
+    `(() => {
+      const s = ${FIXTURE}.snapshot();
+      return s.modes.shuffle === false &&
+        s.queue.items[0]?.id === "big-0000" &&
+        s.queue.items[1]?.id === "big-0002" &&
+        document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed") === "false";
+    })()`,
+    15_000,
+  );
+  const afterOff = await state(page);
+  const pressedOff = await page.evaluate(
+    `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed")`,
+  );
+  const uniqueOff =
+    new Set(afterOff.queueIds).size === afterOff.queueIds.length;
+  await fixtureCall(page, "configure", [{ setQueueDelayMs: 0 }]);
+  const result = {
+    clicked,
+    afterOn: {
+      active: afterOn.activeId,
+      ids: afterOn.queueIds.slice(0, 20),
+      count: afterOn.queueIds.length,
+    },
+    pressedOn,
+    uniqueOn,
+    restored,
+    afterOff: {
+      active: afterOff.activeId,
+      ids: afterOff.queueIds.slice(0, 5),
+      count: afterOff.queueIds.length,
+    },
+    pressedOff,
+    uniqueOff,
+  };
+  check(
+    "Shuffle pressed while a Play is starting waits for it and Shuffle off restores the playlist order",
+    clicked &&
+      afterOn.activeId === "big-0000" &&
+      afterOn.title === "Big Track 0" &&
+      pressedOn === "true" &&
+      uniqueOn &&
+      restored &&
+      afterOff.activeId === "big-0000" &&
+      pressedOff === "false" &&
+      uniqueOff,
+    result,
+  );
+  return result;
+}
+
+/** Shuffle pressed during a slow Play still applies after a newer Play takes over. */
+async function shuffleDuringReplacedPlay(page, check) {
+  await fresh(page);
+  await route(page, "#/playlist/playlist-1", PLAYLIST_TRACK_A_READY);
+  await fixtureCall(page, "configure", [
+    { setQueueDelayMs: 1500, prepareDelayMs: 3000 },
+  ]);
+  const beforeStarts = (await state(page)).queueEdit.setQueueStarts;
+  await clickTrackRow(page, 0);
+  const firstSent = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().queueEdit.setQueueStarts > ${beforeStarts}`,
+    5000,
+  );
+  const shuffleClicked = await page.evaluate(`
+    const button = document.querySelector('button[aria-label="Toggle shuffle"]');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;`);
+  await sleep(100);
+  await clickTrackRow(page, 2);
+  const switched = await waitFor(
+    page,
+    `${CURRENT_TITLE} === "Track C"`,
+    15_000,
+  );
+  const applied = await waitFor(
+    page,
+    `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed") === "true" && ${FIXTURE}.snapshot().modes.shuffle === true`,
+    8000,
+  );
+  const after = await state(page);
+  await fixtureCall(page, "configure", [
+    { setQueueDelayMs: 0, prepareDelayMs: 0 },
+  ]);
+  const result = {
+    firstSent,
+    shuffleClicked,
+    switched,
+    applied,
+    activeId: after.activeId,
+    title: after.title,
+    queueIndex: after.queueIndex,
+  };
+  check(
+    "Shuffle pressed while a Play starts survives a newer Play replacing it",
+    firstSent &&
+      shuffleClicked &&
+      switched &&
+      applied &&
+      after.activeId === "song-c" &&
+      after.title === "Track C" &&
+      after.queueIds.includes("song-c"),
+    result,
+  );
+  return result;
 }
 
 /** MusicKit's play() can wait on the network long after the song is chosen. */
@@ -1076,7 +1220,10 @@ async function nextWhilePlayIsHeld(page, check) {
   const result = { held, accepted, after };
   check(
     "Next does not wait for the chosen song's play() to settle",
-    held && accepted && after.activeId === "song-c" && after.queueIndex === 1,
+    held &&
+      accepted &&
+      after.activeId === "song-duplicate" &&
+      after.queueIndex === 1,
     result,
   );
   return result;
@@ -1090,7 +1237,9 @@ async function seekDuringRebuild(page, check) {
   await fixtureCall(page, "emitPlaybackTime", [30]);
   await openQueueDrawer(page);
   const before = await state(page);
-  await fixtureCall(page, "configure", [{ setQueueDelayMs: 1500 }]);
+  await fixtureCall(page, "configure", [
+    { nativeQueueEdit: false, setQueueDelayMs: 1500 },
+  ]);
   const removed = await page.evaluate(`
     const item = [...document.querySelectorAll(".queue-drawer .queue-list > li")]
       .find((entry) => entry.querySelector("strong")?.textContent === "Track E");

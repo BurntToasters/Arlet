@@ -93,11 +93,14 @@ import { createQueueInsert } from "./playback-insert.ts";
 import { createPlayHistory } from "./play-history.ts";
 import { createQueueContinuation } from "./queue-continuation.ts";
 import {
+  addedQueuePositions,
   forgetAdded,
+  forgetAddedEntry,
   pruneAdded,
   rememberAdded,
   waitingSongs,
   watchAddedSongs,
+  type AddedSong,
 } from "./queue-memory.ts";
 import {
   beginQueueSetup,
@@ -153,13 +156,13 @@ export interface PlaybackSession {
   // With Repeat All, the whole collection in Play order (`startHistory`,
   // then the first pass), kept for each next pass of that Play.
   repeatCycle: Track[] | undefined;
-  // The pass added on the last song: where it starts in the queue, the song
-  // before it, and how many of its songs are in the queue so far.
-  repeatPass: { from: number; anchor: Track; count: number } | undefined;
+  // The pass added on the last song: the song before it, the pass songs
+  // confirmed in the queue so far, and the queue boundary of that arrival.
+  repeatPass: { after: Track; songs: Track[]; from: number } | undefined;
   // The station the latest play started, so a handoff can restart it.
   station: Station | undefined;
   // Songs added with Play next or Play later that have not played yet.
-  handAdded: Track[];
+  handAdded: AddedSong[];
   // Added songs a Play answered with Keep is still putting back.
   keptPending: Track[];
   // Whether the next Play that replaces the queue takes them along.
@@ -205,6 +208,8 @@ const STATION_CLEAR_MESSAGE =
   "Clear Playing Next isn't available while a station is playing.";
 const AUTOPLAY_MODE_MESSAGE =
   "Shuffle and Repeat aren't available while an Autoplay song is playing.";
+/** Bounded waits for shuffle presses that land while newer Plays replace setup. */
+const MAX_SHUFFLE_SETUP_ROUNDS = 4;
 
 /** Queue and transport commands over the MusicKit instance. */
 export function createPlayback(context: ControllerContext & PlaybackHooks) {
@@ -515,7 +520,6 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
     const intent = session.playIntent;
     const isCurrent = (): boolean => session.playIntent === intent;
     try {
-      breakCollection();
       // One insert is limited. Each lands after the current song, so the last
       // part goes in first.
       for (
@@ -534,7 +538,7 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
           isCurrent,
           added: (kept) => {
             settle();
-            rememberAdded(session, kept);
+            rememberAdded(session, kept, "next");
           },
         });
         // A part Clean left nothing of is not waiting either.
@@ -605,7 +609,7 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
       if (session.queuePlaced === placed) return false;
     }
     // The Play's first refill starts with its setup, and goes in first.
-    await settledWithin(continuation.settleRefills(), SET_QUEUE_WAIT_MS);
+    await continuation.settleRefills();
     return (
       session.queueSetupGeneration === generation &&
       session.playFailures === failures &&
@@ -613,7 +617,7 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
     );
   };
 
-  /** A user edit or a station ends the collection the queue was built from. */
+  /** A queue change that cannot be mapped ends the collection it was built from. */
   const breakCollection = (): void => {
     session.collectionIntact = false;
   };
@@ -624,6 +628,69 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
     session.collection.length > 0 &&
     session.station === undefined &&
     !getState().playback.pendingRestore;
+
+  /**
+   * Drops removed collection occurrences and relabels the current queue.
+   * `priorLabels` are the old occurrence labels of the rows that remain, in
+   * their current order.
+   */
+  const removeCollectionOccurrences = (
+    removed: ReadonlySet<number>,
+    priorLabels: readonly number[],
+  ): void => {
+    if (removed.size === 0 || !session.collectionIntact) return;
+    const oldCollection = session.collection;
+    const remap = new Map<number, number>();
+    const nextCollection: Track[] = [];
+    oldCollection.forEach((track, occurrence) => {
+      if (removed.has(occurrence)) return;
+      remap.set(occurrence, nextCollection.length);
+      nextCollection.push(track);
+    });
+    if (nextCollection.length === oldCollection.length) return;
+    session.collection = nextCollection;
+    const { queue, queueIndex } = getState().playback;
+    const previous = priorLabels.map((label) =>
+      label >= 0 ? (remap.get(label) ?? -1) : -1,
+    );
+    session.occurrences = labelOccurrences(
+      session.collection,
+      queue,
+      queueIndex,
+      previous,
+    );
+  };
+
+  /** Collection occurrences Clear Playing Next removes from the list. */
+  const collectionOccurrencesClearedBy = (
+    queue: readonly Track[],
+    current: number,
+  ): Set<number> => {
+    const removed = new Set<number>();
+    if (!session.collectionIntact || session.collection.length === 0) {
+      return removed;
+    }
+    const kept = new Set<number>();
+    for (
+      let position = 0;
+      position <= current && position < queue.length;
+      position += 1
+    ) {
+      const label = session.occurrences[position];
+      if (label !== undefined && label >= 0) kept.add(label);
+    }
+    for (const track of session.startHistory) {
+      const at = session.collection.findIndex(
+        (candidate, occurrence) =>
+          !kept.has(occurrence) && isSameTrack(candidate, track),
+      );
+      if (at >= 0) kept.add(at);
+    }
+    session.collection.forEach((_, occurrence) => {
+      if (!kept.has(occurrence)) removed.add(occurrence);
+    });
+    return removed;
+  };
 
   /** The last song the user queued: the song the rest is appended after. */
   const lastUserSong = (queue: readonly Track[]): Track | undefined =>
@@ -1132,15 +1199,57 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
         );
       if (alreadyVerified) return;
 
+      // Keep the collection's own order (not the queue's heard order) and drop
+      // only the occurrences Clean skipped.
+      let filteredCollection: Track[] | undefined;
+      if (session.collectionIntact && session.collection.length > 0) {
+        const labels = labelOccurrences(
+          session.collection,
+          full.tracks,
+          full.index,
+          session.occurrences,
+          session.occurrences[before.queueIndex],
+        );
+        const keptFull = new Set(result.originalIndices);
+        const skippedOccurrences = new Set<number>();
+        const replacement = new Map<number, Track>();
+        result.tracks.forEach((clean, position) => {
+          const original = result.originalIndices[position];
+          if (original === undefined) return;
+          const occurrence = labels[original];
+          if (occurrence !== undefined && occurrence >= 0) {
+            replacement.set(occurrence, clean);
+          }
+        });
+        full.tracks.forEach((_, position) => {
+          const occurrence = labels[position];
+          if (
+            occurrence !== undefined &&
+            occurrence >= 0 &&
+            !keptFull.has(position)
+          ) {
+            skippedOccurrences.add(occurrence);
+          }
+        });
+        const filtered = session.collection
+          .map((track, occurrence) => replacement.get(occurrence) ?? track)
+          .filter((_, occurrence) => !skippedOccurrences.has(occurrence));
+        if (filtered.length > 0) filteredCollection = filtered;
+      }
+
       const currentSurvived = result.originalIndices[startIndex] === full.index;
       if (before.pendingRestore) {
         setQueueSnapshot(result.tracks, startIndex, false);
         session.queueRest = [];
         session.restAnchor = undefined;
         setQueueRest(0);
-        session.collection = [...result.tracks];
+        session.collection = filteredCollection
+          ? [...filteredCollection]
+          : [...result.tracks];
         session.collectionIntact = true;
-        session.occurrences = [];
+        session.occurrences = filteredCollection
+          ? labelOccurrences(filteredCollection, result.tracks, startIndex, [])
+          : [];
         session.startHistory = [];
         session.historyAnchor = undefined;
         if (!currentSurvived) {
@@ -1164,6 +1273,7 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
           resumeSeconds: currentSurvived
             ? getState().playback.positionSeconds
             : 0,
+          ...(filteredCollection ? { collection: filteredCollection } : {}),
         });
         cleanResumeIntent = undefined;
         return;
@@ -1191,7 +1301,9 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
           ? result.tracks[fullPosition - 1]
           : undefined;
       setQueueRest(session.queueRest.length);
-      session.collection = [...result.tracks];
+      session.collection = filteredCollection
+        ? [...filteredCollection]
+        : [...result.tracks];
       setQueueSnapshot(verifiedQueue, before.queueIndex, false);
       if (
         resumePlayback &&
@@ -1390,18 +1502,16 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
     playNextTracks: async (
       tracks: readonly Track[] | readonly string[],
     ): Promise<void> => {
-      breakCollection();
       await insertTracks("playNext", tracks, {
-        added: (kept) => rememberAdded(session, kept),
+        added: (kept) => rememberAdded(session, kept, "next"),
       });
     },
 
     playLaterTracks: async (
       tracks: readonly Track[] | readonly string[],
     ): Promise<void> => {
-      breakCollection();
       await insertTracks("playLater", tracks, {
-        added: (kept) => rememberAdded(session, kept),
+        added: (kept) => rememberAdded(session, kept, "later"),
       });
     },
 
@@ -1420,7 +1530,6 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
       }
       const [added] = await insertTracks("playNext", [track]);
       if (!added) return;
-      breakCollection();
       const { queue, queueIndex } = getState().playback;
       const index = queue.findIndex(
         (item, at) => at > queueIndex && isSameTrack(item, added),
@@ -1594,18 +1703,114 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
       trackId?: string,
     ): Promise<QueueEditTier> {
       if (session.queueSetup && !(await afterPlaySetup())) return "noop";
-      breakCollection();
-      return editQueueLogged(
-        "Queue remove failed",
-        requireMusic(),
-        (queue, current) => {
-          const target =
-            trackId === undefined
-              ? index
-              : nearestTrackIndex(queue, index, trackId);
-          return target < 0 ? undefined : planRemove(queue, current, target);
-        },
-      );
+      const instance = requireMusic();
+      const intent = session.playIntent;
+      const anchorBefore = session.restAnchor;
+      const removed: {
+        track?: Track;
+        added?: AddedSong;
+        occurrence?: number;
+        previousOccurrences?: number[];
+        anchorChanged?: boolean;
+      } = {};
+      const tier = await continuation.holdRefills(async () => {
+        try {
+          return await editQueueLogged(
+            "Queue remove failed",
+            instance,
+            (queue, current) => {
+              const target =
+                trackId === undefined
+                  ? index
+                  : nearestTrackIndex(queue, index, trackId);
+              if (target < 0) return undefined;
+              const edit = planRemove(queue, current, target);
+              removed.track = queue[target];
+              removed.added = addedQueuePositions(session, queue, current).get(
+                target,
+              );
+              removed.occurrence = removed.added
+                ? undefined
+                : session.occurrences[target];
+              if (!removed.added) {
+                removed.previousOccurrences = session.occurrences.filter(
+                  (_, position) => position !== target,
+                );
+              }
+              const anchor = session.restAnchor;
+              if (
+                anchor &&
+                removed.track &&
+                isSameTrack(removed.track, anchor) &&
+                !edit.next.some((track) => isSameTrack(track, anchor))
+              ) {
+                const last = lastUserIndex(edit.next);
+                session.restAnchor = last >= 0 ? edit.next[last] : undefined;
+                removed.anchorChanged = true;
+              }
+              return edit;
+            },
+          );
+        } catch (error) {
+          if (session.playIntent === intent && removed.anchorChanged) {
+            session.restAnchor = anchorBefore;
+          }
+          throw error;
+        }
+      });
+      if (tier === "noop" || session.playIntent !== intent) {
+        if (
+          tier === "noop" &&
+          session.playIntent === intent &&
+          removed.anchorChanged
+        ) {
+          session.restAnchor = anchorBefore;
+        }
+        if (tier === "noop" && session.playIntent === intent) {
+          maybeRefillQueue();
+        }
+        return tier;
+      }
+      if (removed.track) {
+        if (removed.added) {
+          forgetAddedEntry(session, removed.added);
+        } else {
+          const track = removed.track;
+          if (session.repeatCycle) {
+            const at = session.repeatCycle.findIndex((song) =>
+              isSameTrack(song, track),
+            );
+            if (at >= 0) {
+              session.repeatCycle = [
+                ...session.repeatCycle.slice(0, at),
+                ...session.repeatCycle.slice(at + 1),
+              ];
+            }
+          }
+          if (session.repeatPass) {
+            const at = session.repeatPass.songs.findIndex((song) =>
+              isSameTrack(song, track),
+            );
+            if (at >= 0) {
+              session.repeatPass = {
+                ...session.repeatPass,
+                songs: [
+                  ...session.repeatPass.songs.slice(0, at),
+                  ...session.repeatPass.songs.slice(at + 1),
+                ],
+              };
+            }
+          }
+          if (removed.occurrence !== undefined && removed.occurrence >= 0) {
+            removeCollectionOccurrences(
+              new Set([removed.occurrence]),
+              removed.previousOccurrences ?? [],
+            );
+          }
+        }
+      }
+      maybeRefillQueue();
+      return tier;
     },
 
     /**
@@ -1619,11 +1824,9 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
       trackId?: string,
     ): Promise<QueueEditTier> {
       if (session.queueSetup && !(await afterPlaySetup())) return "noop";
-      breakCollection();
-      return editQueueLogged(
-        "Queue move failed",
-        requireMusic(),
-        (queue, current) => {
+      const instance = requireMusic();
+      const tier = await continuation.holdRefills(() =>
+        editQueueLogged("Queue move failed", instance, (queue, current) => {
           if (trackId === undefined) {
             return planMove(queue, current, from, to);
           }
@@ -1636,8 +1839,10 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
           return actual === target
             ? undefined
             : planMove(queue, current, actual, target);
-        },
+        }),
       );
+      maybeRefillQueue();
+      return tier;
     },
 
     async clearUpNext(): Promise<QueueEditTier> {
@@ -1645,18 +1850,33 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
       // A station has no MusicKit queue to edit, so a clear would only fail.
       if (session.station !== undefined) throw new Error(STATION_CLEAR_MESSAGE);
       const instance = requireMusic();
-      breakCollection();
       // A clear takes ownership from older inserts and queue rebuilds.
       cancelPendingPlayback();
       const clearIntent = session.playIntent;
+      let clearedOccurrences = new Set<number>();
+      let clearedPreviousOccurrences: number[] = [];
       // No refill may add songs while the upcoming ones are being removed.
       const tier = await continuation.holdRefills(() =>
-        editQueueLogged("Queue clear failed", instance, planClear),
+        editQueueLogged("Queue clear failed", instance, (queue, current) => {
+          const plan = planClear(queue, current);
+          clearedOccurrences = collectionOccurrencesClearedBy(queue, current);
+          clearedPreviousOccurrences = session.occurrences.filter(
+            (_, position) =>
+              position <= current || queue[position]?.autoplay === true,
+          );
+          return plan;
+        }),
       );
       // Clearing Up Next also drops the rest of a capped playlist and any
-      // Repeat All pass; a failed clear keeps them. A newer Play owns its
-      // own continuation.
-      if (session.playIntent === clearIntent) clearContinuation();
+      // Repeat All pass, even when nothing loaded is upcoming; a failed clear
+      // keeps them. A newer Play owns its own continuation.
+      if (session.playIntent === clearIntent) {
+        clearContinuation();
+        removeCollectionOccurrences(
+          clearedOccurrences,
+          clearedPreviousOccurrences,
+        );
+      }
       return tier;
     },
 
@@ -1740,9 +1960,19 @@ export function createPlayback(context: ControllerContext & PlaybackHooks) {
         throw new Error(STATION_SHUFFLE_MESSAGE);
       if (autoplayPlaying()) throw new Error(AUTOPLAY_MODE_MESSAGE);
       // Toggles run one at a time, so each reads the collection the last left.
-      const toggle = session.shuffleChain.then(() =>
-        continuation.holdPages(() => toggleShuffle(mode)),
-      );
+      const toggle = session.shuffleChain.then(async () => {
+        for (let round = 0; round < MAX_SHUFFLE_SETUP_ROUNDS; round += 1) {
+          if (session.queueSetup === undefined) break;
+          const generation = session.queueSetupGeneration;
+          await afterPlaySetup();
+          if (session.station !== undefined)
+            throw new Error(STATION_SHUFFLE_MESSAGE);
+          if (autoplayPlaying()) throw new Error(AUTOPLAY_MODE_MESSAGE);
+          if (session.queueSetup === undefined) break;
+          if (session.queueSetupGeneration === generation) break;
+        }
+        await continuation.holdPages(() => toggleShuffle(mode));
+      });
       session.shuffleChain = toggle.then(
         () => undefined,
         () => undefined,

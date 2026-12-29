@@ -9,6 +9,7 @@ import type {
   MusicResourceType,
   MusicSource,
   Playlist,
+  PlaylistCurator,
   PlaylistFolder,
   PlaylistTrackResourceType,
   SongInfo,
@@ -642,6 +643,13 @@ export function normalizeAlbumResource(
   if (playable !== undefined) album.playable = playable;
   if (playable === false) unplayableAlbumIds.add(id);
   else unplayableAlbumIds.delete(id);
+  const artistRefs = relationRefs(
+    resource,
+    "artists",
+    resourceSource(resourceType(resource) ?? "albums"),
+    [],
+  );
+  if (artistRefs.length) album.artistRefs = artistRefs;
   const catalogId = firstResourceId(relationshipData(resource, "catalog"));
   if (catalogId) album.catalogId = catalogId;
   const catalogUrl = catalogUrlOf(attributes) ?? linkedCatalogUrlOf(resource);
@@ -733,6 +741,32 @@ function positiveInteger(value: unknown): number | undefined {
     : undefined;
 }
 
+/** The curator a catalog playlist's relationship names, when there is one. */
+export function normalizePlaylistCurator(
+  resource: AppleMusicResource,
+): PlaylistCurator | undefined {
+  const entries = [
+    ...relationValues(relationshipData(resource, "curator")),
+    ...relationValues(relationshipData(resource, "curators")),
+  ];
+  for (const entry of entries) {
+    const record = asRecord(entry);
+    const id = stringValue(record?.id);
+    if (!id) continue;
+    const type = stringValue(record?.type);
+    return {
+      id,
+      kind:
+        type === "apple-curators"
+          ? "apple"
+          : type === "activities"
+            ? "activity"
+            : "curator",
+    };
+  }
+  return undefined;
+}
+
 export function normalizePlaylistResource(
   resource: AppleMusicResource,
 ): Playlist | undefined {
@@ -750,6 +784,8 @@ export function normalizePlaylistResource(
   if (description) playlist.description = description;
   const curatorName = stringValue(attributes.curatorName);
   if (curatorName) playlist.curatorName = curatorName;
+  const curator = normalizePlaylistCurator(resource);
+  if (curator) playlist.curator = curator;
   const trackCount =
     positiveNumber(attributes.trackCount) ??
     relationshipTotal(resource, "tracks");

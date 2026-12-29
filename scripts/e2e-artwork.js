@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fixtureCall, waitFor } from "./e2e-helpers.js";
+import { confirmSignOut } from "./e2e-account-session.js";
 
 const q = (value) => JSON.stringify(value);
 const round = (value) => Math.round(value * 10) / 10;
@@ -383,8 +384,9 @@ async function leaveSignedOut(page) {
   await page.evaluate(`
     [...document.querySelectorAll(".session-expired-notice button")]
       .find((node) => node.textContent.trim() === "Sign out")?.click();
-    location.hash = "#/library/recent";
     return true;`);
+  await confirmSignOut(page);
+  await page.evaluate(`location.hash = "#/library/recent"; return true;`);
   await waitFor(
     page,
     `document.body.innerText.includes("Sign in to view your library")`,

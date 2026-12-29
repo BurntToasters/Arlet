@@ -319,6 +319,213 @@ async function checkStuckRefill(page, check) {
 }
 
 /**
+ * Failure modes: with the last loaded song playing, Clear has no loaded rows to
+ * remove while the rest waits for a failed refill's retry; it must still drop
+ * the rest and its unplayed songs so nothing arrives, even after Shuffle on.
+ */
+async function checkClearDropsRetryingRest(page, check) {
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    ${FIXTURE}.configure({ rejectPlayLater: 2 });
+    return true;
+  `);
+  const started = await playBigPlaylist(page);
+  const rejected = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().transitions.filter((item) => item.type === "playLaterRejected").length >= 2`,
+    15_000,
+  );
+  const before = await snapshotOf(page);
+  const beforeRest = await page.evaluate(`return ${REST_NOTE};`);
+  const mark = before.transitions.length;
+  const clearAttempt = await page.evaluate(`
+    const instance = window.MusicKit.getInstance();
+    await instance.changeToMediaAtIndex(instance.queueItems.length - 1);
+    const button = document.querySelector('button[aria-label="Clear Playing Next"]');
+    if (!button) return { cleared: false, activeId: null };
+    // Clear is disabled while only waiting rest songs remain; invoke its handler for this path.
+    button.disabled = false;
+    button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    return {
+      cleared: true,
+      activeId: instance.queueItems[instance.currentPlaybackQueueItemIndex]?.id ?? null,
+    };
+  `);
+  const restGone = await waitFor(
+    page,
+    `document.querySelector(".queue-rest-note") === null`,
+    1200,
+  );
+  await sleep(2300);
+  const after = await snapshotOf(page);
+  const afterIds = ids(after);
+  const expectedIds = [
+    "big-0000",
+    ...Array.from({ length: 14 }, (_, index) => bigId(index + 2)),
+  ];
+  const late = after.transitions
+    .slice(mark)
+    .filter((item) => item.type === "playLater");
+  const quiet =
+    after.queue.activeId === "big-0015" &&
+    sameSet(afterIds, expectedIds) &&
+    late.length === 0;
+  const shuffleClicked = await page.evaluate(`
+    const button = document.querySelector('button[aria-label="Toggle shuffle"]');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  `);
+  const shufflePressed = await waitFor(
+    page,
+    `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed") === "true" && ${FIXTURE}.snapshot().modes.shuffle === true`,
+    5000,
+  );
+  await sleep(400);
+  const shuffled = await snapshotOf(page);
+  const shuffledIds = ids(shuffled);
+  const lateAfterShuffle = shuffled.transitions
+    .slice(mark)
+    .filter((item) => item.type === "playLater");
+  const restStillGone = await page.evaluate(
+    `return document.querySelector(".queue-rest-note") === null;`,
+  );
+  check(
+    "Clear at the last loaded song drops a failed refill's rest and Shuffle on adds none of it",
+    started &&
+      rejected &&
+      before.queue.items.length === 15 &&
+      before.queue.activeId === "big-0000" &&
+      beforeRest.includes("1,184 more songs") &&
+      clearAttempt.cleared &&
+      clearAttempt.activeId === "big-0015" &&
+      restGone &&
+      quiet &&
+      shuffleClicked &&
+      shufflePressed &&
+      restStillGone &&
+      sameSet(shuffledIds, expectedIds) &&
+      lateAfterShuffle.length === 0,
+    {
+      started,
+      rejected,
+      beforeIds: ids(before),
+      beforeRest,
+      clearAttempt,
+      restGone,
+      quiet,
+      late: late.map((item) => item.ids),
+      shuffledIds,
+      expectedIds,
+      lateAfterShuffle: lateAfterShuffle.map((item) => item.ids),
+    },
+  );
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Toggle shuffle"][aria-pressed="true"]')?.click();
+    return true;
+  `);
+  await waitFor(page, `${FIXTURE}.snapshot().modes.shuffle === false`, 5000);
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    ${FIXTURE}.reset();
+    return true;
+  `);
+}
+
+/**
+ * Failure mode: a refill chunk that contains a repeated song sends the whole
+ * slice, MusicKit keeps one copy of the repeat, and the rest sends the rows
+ * after it again. Every playlist row must end up queued exactly once.
+ */
+async function checkRefillRepeatedChunk(page, check) {
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    ${FIXTURE}.configure({ bigPlaylistDuplicate: { from: 20, to: 30 } });
+    location.hash = "#/home";
+    return true;
+  `);
+  await page.evaluate(
+    `location.hash = "#/playlist/playlist-big"; return true;`,
+  );
+  const listed = await waitFor(
+    page,
+    `document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")`,
+    15_000,
+  );
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+  );
+  const started = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().transitions.some((item) => item.type === "play")`,
+    15_000,
+  );
+  await openQueueDrawer(page);
+  const restCount = `(() => {
+    const note = document.querySelector(".queue-rest-note")?.textContent ?? "";
+    const match = /([0-9,]+) more songs?/.exec(note);
+    return match ? Number(match[1].replace(/,/g, "")) : 0;
+  })()`;
+  const initialRest = await waitFor(page, `${restCount} > 0`, 15_000);
+  await sleep(300);
+  let queuedState = await page.evaluate(
+    `return { length: window.MusicKit.getInstance().queueItems.length, rest: ${restCount} };`,
+  );
+  let rounds = 0;
+  while (rounds < 30 && (queuedState.rest > 0 || queuedState.length < 1199)) {
+    await page.evaluate(`
+      const instance = window.MusicKit.getInstance();
+      const length = instance.queueItems.length;
+      if (length > 0) await instance.changeToMediaAtIndex(Math.max(0, length - 10));
+      return true;
+    `);
+    await waitFor(
+      page,
+      `(() => {
+        const length = window.MusicKit.getInstance().queueItems.length;
+        return length > ${queuedState.length} || ${restCount} < ${queuedState.rest};
+      })()`,
+      5000,
+    );
+    await sleep(100);
+    queuedState = await page.evaluate(
+      `return { length: window.MusicKit.getInstance().queueItems.length, rest: ${restCount} };`,
+    );
+    rounds += 1;
+  }
+  const queued = ids(await snapshotOf(page));
+  const expected = Array.from({ length: 1200 }, (_, index) =>
+    index === 30 ? "big-0020" : bigId(index),
+  ).filter((id) => id !== "big-0001");
+  const counts = {};
+  for (const id of queued) counts[id] = (counts[id] ?? 0) + 1;
+  const wrongCounts = Object.entries(counts)
+    .filter(([id, count]) => count !== (id === "big-0020" ? 2 : 1))
+    .map(([id, count]) => ({ id, count }));
+  check(
+    "a repeated song inside one refill chunk queues every row once with no doubles",
+    listed &&
+      started &&
+      initialRest &&
+      sameIds(queued, expected) &&
+      wrongCounts.length === 0,
+    {
+      rounds,
+      length: queued.length,
+      expectedLength: expected.length,
+      rest: queuedState.rest,
+      duplicated: wrongCounts,
+      aroundRepeat: queued.slice(14, 36),
+    },
+  );
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    ${FIXTURE}.reset();
+    return true;
+  `);
+}
+
+/**
  * Failure mode: with Shuffle turned on while pages are loading, later pages join
  * the end of the rest in order, so their songs cannot come up early.
  */
@@ -786,6 +993,318 @@ async function checkDroppedAnchor(page, check) {
   }
 }
 
+/** Opens Settings > Explicit content and selects Auto or Clean. */
+async function chooseExplicit(page, value) {
+  await page.evaluate(`location.hash = "#/settings"; return true;`);
+  const selector = `.settings-layout select[aria-label="Explicit content"]`;
+  const ready = await waitFor(
+    page,
+    `Boolean(document.querySelector('.settings-layout select[aria-label="Explicit content"]'))`,
+    10_000,
+  );
+  if (!ready) return false;
+  await page.evaluate(`
+    const select = document.querySelector(${JSON.stringify(selector)});
+    if (!select) return false;
+    select.value = ${JSON.stringify(value)};
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;`);
+  return waitFor(
+    page,
+    `document.querySelector(${JSON.stringify(selector)})?.value === ${JSON.stringify(value)}`,
+  );
+}
+
+/** Starts an album Play and answers Clear to drop any waiting hand-added songs. */
+async function clearAddedWithAlbum(page) {
+  await page.evaluate(`location.hash = "#/album/album-1"; return true;`);
+  const ready = await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-row").length >= 4`,
+    10_000,
+  );
+  if (!ready) return false;
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+  );
+  const answered = await answerQueueQuestion(page, "Clear");
+  const playing = await waitFor(page, `${PLAYER_TITLE} === "Album Track A"`);
+  return answered && playing;
+}
+
+/** A failed later page is retried until it loads, or reported once. */
+async function checkLaterPageRetry(page, check) {
+  await page.evaluate(
+    `location.hash = "#/playlist/playlist-big"; return true;`,
+  );
+  await waitFor(
+    page,
+    `document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")`,
+    15_000,
+  );
+  for (const [times, label, expectLoaded] of [
+    [
+      2,
+      "a later playlist page that fails twice is retried until the rest loads",
+      true,
+    ],
+    [20, "a later playlist page that keeps failing shows one notice", false],
+  ]) {
+    await page.evaluate(`
+      ${FIXTURE}.reset();
+      location.hash = "#/home";
+      return true;`);
+    await page.evaluate(`
+      ${FIXTURE}.configure({
+        failPaths: [{ path: "playlist-big/tracks?offset=300", status: 500, times: ${times} }],
+      });
+      return true;`);
+    await dismissToasts(page);
+    await page.evaluate(
+      `location.hash = "#/playlist/playlist-big"; return true;`,
+    );
+    await waitFor(
+      page,
+      `document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")`,
+      15_000,
+    );
+    await page.evaluate(
+      `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+    );
+    await openQueueDrawer(page);
+    const loaded = expectLoaded
+      ? await waitFor(
+          page,
+          `${QUEUED} === 115 && ${REST_NOTE}.includes("1,084 more songs")`,
+          30_000,
+        )
+      : await waitFor(
+          page,
+          `${TOASTS}.some((text) => text.includes("The rest of the playlist couldn't be loaded."))`,
+          35_000,
+        );
+    await sleep(300);
+    const toasts = await page.evaluate(`return ${TOASTS};`);
+    const rest = await page.evaluate(`return ${REST_NOTE};`);
+    const notices = toasts.filter((text) =>
+      text.includes("couldn't be loaded"),
+    );
+    check(
+      label,
+      expectLoaded
+        ? loaded && notices.length === 0
+        : loaded && notices.length === 1 && rest.includes("184 more songs"),
+      { loaded, rest, notices },
+    );
+    await page.evaluate(`
+      ${FIXTURE}.configure({ failPaths: [] });
+      document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+      return true;`);
+  }
+  await page.evaluate(
+    `${FIXTURE}.reset(); location.hash = "#/home"; return true;`,
+  );
+}
+
+/** A stuck refill does not block Shuffle on a new Play, or Next with Clean on. */
+async function checkStuckRefillControls(page, check) {
+  const installHang = `
+    const instance = window.MusicKit.getInstance();
+    const original = instance.playLater;
+    window.__ARLET_PLAY_LATER_ORIGINAL__ = original;
+    ${PLAY_LATER_CALLS} = 0;
+    instance.playLater = function (options) {
+      ${PLAY_LATER_CALLS} += 1;
+      if (${PLAY_LATER_CALLS} === 1) return new Promise(() => {});
+      return original.call(this, options);
+    };`;
+  const restoreHang = `
+    if (window.__ARLET_PLAY_LATER_ORIGINAL__) {
+      window.MusicKit.getInstance().playLater = window.__ARLET_PLAY_LATER_ORIGINAL__;
+      delete window.__ARLET_PLAY_LATER_ORIGINAL__;
+    }
+    delete ${PLAY_LATER_CALLS};`;
+  // Shuffle pressed while the first refill hangs, then a new Play and Shuffle again.
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    ${installHang}
+    return true;`);
+  try {
+    const first = await playBigPlaylist(page);
+    const stuck = await waitFor(page, `${PLAY_LATER_CALLS} === 1`);
+    await page.evaluate(
+      `document.querySelector('button[aria-label="Toggle shuffle"]')?.click(); return true;`,
+    );
+    await sleep(300);
+    const mark = (await snapshotOf(page)).transitions.length;
+    await page.evaluate(
+      `document.querySelectorAll(".library-track-row")[5]?.click(); return true;`,
+    );
+    const second = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().transitions.slice(${mark}).some((item) => item.type === "setQueue") && ${FIXTURE}.snapshot().queue.activeId === "big-0005"`,
+      15_000,
+    );
+    const shuffleMark = (await snapshotOf(page)).transitions.length;
+    await page.evaluate(
+      `document.querySelector('button[aria-label="Toggle shuffle"]')?.click(); return true;`,
+    );
+    const toggled = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().transitions.slice(${shuffleMark}).some((item) => item.type === "shuffleMode")`,
+      15_000,
+    );
+    const after = await snapshotOf(page);
+    check(
+      "a stuck refill does not block Shuffle after a new Play",
+      first &&
+        stuck &&
+        second &&
+        toggled &&
+        after.queue.activeId === "big-0005",
+      { stuck, second, toggled, active: after.queue.activeId },
+    );
+  } finally {
+    await page.evaluate(`
+      ${restoreHang}
+      const button = document.querySelector('button[aria-label="Toggle shuffle"]');
+      if (button?.getAttribute("aria-pressed") === "true") button.click();
+      return true;`);
+    await sleep(300);
+  }
+
+  // Clean on, then Next while the first refill hangs.
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    ${installHang}
+    return true;`);
+  try {
+    await page.evaluate(`
+      ${FIXTURE}.configure({
+        cleanSongIds: ["song-a", "song-duplicate", "song-c", "song-e", "song-f"],
+      });
+      location.hash = "#/playlist/playlist-1";
+      return true;`);
+    await waitFor(
+      page,
+      `document.querySelectorAll(".library-track-row").length >= 4`,
+    );
+    await dismissToasts(page);
+    await page.evaluate(
+      `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+    );
+    const stuck = await waitFor(page, `${PLAY_LATER_CALLS} === 1`, 15_000);
+    const clean = await chooseExplicit(page, "clean");
+    await sleep(500);
+    const before = await snapshotOf(page);
+    const at = before.transitions.length;
+    await page.evaluate(
+      `document.querySelector('button[aria-label="Next song"]')?.click(); return true;`,
+    );
+    const moved = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().transitions.slice(${at}).some((item) => item.type === "next" || item.type === "selectIndex" || item.type === "selectStop") && ${FIXTURE}.snapshot().queue.activeId !== ${JSON.stringify(before.queue.activeId)}`,
+      20_000,
+    );
+    const after = await snapshotOf(page);
+    check(
+      "a stuck refill does not block Next with Clean on",
+      stuck && clean && moved && after.queue.activeId !== before.queue.activeId,
+      {
+        stuck,
+        clean,
+        moved,
+        before: before.queue.activeId,
+        after: after.queue.activeId,
+      },
+    );
+  } finally {
+    await page.evaluate(`${restoreHang} return true;`);
+    await chooseExplicit(page, "auto");
+    await page.evaluate(
+      `${FIXTURE}.reset(); location.hash = "#/home"; return true;`,
+    );
+  }
+}
+
+/** Play later pressed while later pages load waits behind them. */
+async function checkPlayLaterWhilePagesLoad(page, check) {
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    ${FIXTURE}.configure({
+      tenThousandPlaylist: true,
+      delayPaths: ["playlist-10000/tracks?offset=100&limit"],
+      delayMs: 4000,
+    });
+    location.hash = "#/playlist/playlist-10000";
+    return true;`);
+  await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-row").length >= 4`,
+    15_000,
+  );
+  await dismissToasts(page);
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
+  );
+  await openQueueDrawer(page);
+  const loaded = await waitFor(page, `${QUEUED} === 100`, 15_000);
+  const added = await pickFromMenu(page, "song-e", "play-later");
+  await sleep(300);
+  const earlyIds = ids(await snapshotOf(page));
+  const queuedEarly = earlyIds.includes("song-e");
+  const pagesIn = await waitFor(
+    page,
+    `${REST_NOTE}.includes("9,901 more songs")`,
+    25_000,
+  );
+  const mark = (await snapshotOf(page)).transitions.length;
+  await page.evaluate(`
+    const instance = window.MusicKit.getInstance();
+    await instance.changeToMediaAtIndex(instance.queueItems.length - 10);
+    return true;`);
+  const refilled = await waitFor(page, `${QUEUED} === 200`, 15_000);
+  const addedIds = (await snapshotOf(page)).transitions
+    .slice(mark)
+    .filter((item) => item.type === "playLater")
+    .flatMap((item) => item.ids);
+  const restAfter = await page.evaluate(`return ${REST_NOTE};`);
+  const scheduled = await clearAddedWithAlbum(page);
+  await page.evaluate(`
+    ${FIXTURE}.configure({
+      tenThousandPlaylist: false,
+      delayPaths: [],
+      delayMs: 800,
+    });
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    return true;`);
+  check(
+    "Play later while later pages are loading waits behind them",
+    loaded &&
+      added &&
+      !queuedEarly &&
+      pagesIn &&
+      refilled &&
+      addedIds.length === 100 &&
+      !addedIds.includes("song-e") &&
+      addedIds[0] === "tenk-00100" &&
+      restAfter.includes("9,801 more songs") &&
+      scheduled,
+    {
+      loaded,
+      added,
+      queuedEarly,
+      pagesIn,
+      refilled,
+      firstAdded: addedIds[0] ?? null,
+      addedCount: addedIds.length,
+      restAfter,
+      scheduled,
+    },
+  );
+  await page.evaluate(`${FIXTURE}.reset(); return true;`);
+}
+
 /** Exercises the real detail rows and player against the injected MusicKit fixture. */
 export async function runPlaylistPlayback({ page, check }) {
   await page.evaluate(`
@@ -834,6 +1353,11 @@ export async function runPlaylistPlayback({ page, check }) {
     page,
     `document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Duplicate Occurrence"`,
   );
+  // The repeated song's other copy joins from the rest after setQueue.
+  const playlistFilled = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().queue.items.length === 6`,
+  );
   const playlistSnapshot = await snapshotOf(page);
   const expectedPlaylistIds = [
     "song-a",
@@ -843,7 +1367,15 @@ export async function runPlaylistPlayback({ page, check }) {
     "song-e",
     "song-f",
   ];
-  // MusicKit keeps one copy of a repeated ID, at its last occurrence.
+  // The batch avoids a repeated ID: MusicKit would keep only one copy of it.
+  const shuffleRequestIds = [
+    "song-a",
+    "song-duplicate",
+    "song-c",
+    "song-e",
+    "song-f",
+  ];
+  // Once shuffle turns off, MusicKit keeps the last of the repeated copies.
   const keptPlaylistIds = [
     "song-a",
     "song-c",
@@ -851,26 +1383,27 @@ export async function runPlaylistPlayback({ page, check }) {
     "song-e",
     "song-f",
   ];
-  // Arlet's request: the whole paginated playlist in playlist order, started at
-  // the clicked song in the list MusicKit keeps, with shuffle on. MusicKit's
-  // order is checked separately below: with shuffle on it reshuffles on
-  // setQueue.
+  // Arlet's request: the unique playlist songs in playlist order, started at
+  // the clicked song, with shuffle on. MusicKit's order is checked separately:
+  // with shuffle on it reshuffles on setQueue.
   const playlistRequest = setQueuesIn(playlistSnapshot)[0];
   const playlistPlay = lastPlay(playlistSnapshot);
   check(
     "middle playlist occurrence keeps the full paginated queue and selects that duplicate",
     playlistStarted &&
+      playlistFilled &&
       clicked.count >= 4 &&
-      sameIds(playlistRequest?.ids, keptPlaylistIds) &&
+      sameIds(playlistRequest?.ids, shuffleRequestIds) &&
       playlistRequest?.ids?.[playlistRequest?.options?.startWith] ===
         "song-duplicate" &&
       playlistRequest?.shuffle === true &&
-      sameSet(ids(playlistSnapshot), keptPlaylistIds) &&
+      sameSet(ids(playlistSnapshot), expectedPlaylistIds) &&
       playlistSnapshot.queue?.activeId === "song-duplicate" &&
       playlistPlay?.id === "song-duplicate" &&
       playlistPlay?.index === currentIndex(playlistSnapshot),
     {
       clicked,
+      playlistFilled,
       request: playlistRequest,
       queue: playlistSnapshot.queue,
       transitions: playlistSnapshot.transitions,
@@ -883,7 +1416,7 @@ export async function runPlaylistPlayback({ page, check }) {
   await openQueueDrawer(page);
   const drawerReady = await waitFor(
     page,
-    `document.querySelectorAll(".queue-drawer .queue-list li").length === ${keptPlaylistIds.length}`,
+    `document.querySelectorAll(".queue-drawer .queue-list li").length === ${expectedPlaylistIds.length}`,
   );
   const drawerSnapshot = await snapshotOf(page);
   const drawer = await page.evaluate(`
@@ -900,7 +1433,7 @@ export async function runPlaylistPlayback({ page, check }) {
   check(
     "Playing Next shows all playlist occurrences in MusicKit's shuffled order with the selected occurrence active",
     drawerReady &&
-      drawer.count === keptPlaylistIds.length &&
+      drawer.count === expectedPlaylistIds.length &&
       drawer.activeIndex === currentIndex(drawerSnapshot) &&
       sameIds(drawer.rowIds, ids(drawerSnapshot)) &&
       sameIds(
@@ -908,7 +1441,7 @@ export async function runPlaylistPlayback({ page, check }) {
         drawerSnapshot.queue.items.map((item) => item.title),
       ) &&
       drawer.titles.filter((title) => title === "Duplicate Occurrence")
-        .length === 1,
+        .length === 2,
     drawer,
   );
 
@@ -1130,7 +1663,7 @@ export async function runPlaylistPlayback({ page, check }) {
   await dismissToasts(page);
   await playFromPlaylistMenu(page);
   // The songs added above are still waiting, so these Plays ask first.
-  await answerQueueQuestion(page);
+  const clearedForRepeated = await answerQueueQuestion(page);
   await waitForPlaylistLoadSettled(page, workingQueue.requests.length);
   const repeatedToast = await waitFor(
     page,
@@ -1141,7 +1674,8 @@ export async function runPlaylistPlayback({ page, check }) {
   );
   check(
     "repeated playlist cursor stops safely without replacing the current queue",
-    secondPageAsked(afterRepeatedCursor, workingQueue.requests.length) &&
+    clearedForRepeated &&
+      secondPageAsked(afterRepeatedCursor, workingQueue.requests.length) &&
       repeatedToast &&
       JSON.stringify(ids(afterRepeatedCursor)) ===
         JSON.stringify(ids(workingQueue)) &&
@@ -1169,7 +1703,7 @@ export async function runPlaylistPlayback({ page, check }) {
   `);
   await dismissToasts(page);
   await playFromPlaylistMenu(page);
-  await answerQueueQuestion(page);
+  const clearedForFailure = await answerQueueQuestion(page);
   await waitForPlaylistLoadSettled(page, requestsBeforeFailure);
   const failureToast = await waitFor(page, `${TOASTS}.length > 0`);
   const afterPageFailure = await page.evaluate(
@@ -1177,7 +1711,8 @@ export async function runPlaylistPlayback({ page, check }) {
   );
   check(
     "failed playlist page leaves the working queue intact",
-    secondPageAsked(afterPageFailure, requestsBeforeFailure) &&
+    clearedForFailure &&
+      secondPageAsked(afterPageFailure, requestsBeforeFailure) &&
       failureToast &&
       JSON.stringify(ids(afterPageFailure)) ===
         JSON.stringify(ids(workingQueue)) &&
@@ -1210,7 +1745,7 @@ export async function runPlaylistPlayback({ page, check }) {
     document.querySelectorAll(".library-track-row")[1]?.click();
     return true;
   `);
-  await answerQueueQuestion(page);
+  const clearedForAlbum = await answerQueueQuestion(page);
   const albumStarted = await waitFor(
     page,
     `document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Album Track B"`,
@@ -1220,7 +1755,8 @@ export async function runPlaylistPlayback({ page, check }) {
   );
   check(
     "album detail row starts its selected track in the full paginated album queue",
-    albumStarted &&
+    clearedForAlbum &&
+      albumStarted &&
       JSON.stringify(ids(albumSnapshot)) ===
         JSON.stringify(["album-b", "album-c", "album-d"]) &&
       currentIndex(albumSnapshot) === 0,
@@ -1849,7 +2385,12 @@ export async function runPlaylistPlayback({ page, check }) {
 
   await checkRowClickDuringRefill(page, check);
   await checkRefillRetry(page, check);
+  await checkClearDropsRetryingRest(page, check);
   await checkStuckRefill(page, check);
+  await checkStuckRefillControls(page, check);
+  await checkLaterPageRetry(page, check);
+  await checkPlayLaterWhilePagesLoad(page, check);
+  await checkRefillRepeatedChunk(page, check);
   await checkShuffleBeforeLaterPages(page, check);
   await checkFailedPlayKeepsQueue(page, check);
   await checkPagesDuringFailedPlay(page, check);

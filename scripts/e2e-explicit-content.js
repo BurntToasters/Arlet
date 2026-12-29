@@ -1,4 +1,4 @@
-﻿// Synthetic end-to-end coverage for legacy setting normalization, Clean filtering, and restricted-account Auto Play.
+// Synthetic end-to-end coverage for legacy setting normalization, Clean filtering, and restricted-account Auto Play.
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -661,6 +661,133 @@ async function checkCleanWhileLoading(page, check) {
   await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
 }
 
+/**
+ * Clean turned on during a shuffled playlist keeps the collection order, so
+ * Shuffle off returns to playlist order. The second run starts from unrated
+ * songs that Clean proves clean, so it takes the verified-queue path.
+ */
+async function checkCleanDuringShuffleOrder(page, check) {
+  const playlistIds = [
+    "song-a",
+    "song-duplicate",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+  ];
+  const deduped = ["song-a", "song-c", "song-duplicate", "song-e", "song-f"];
+  const run = async ({ explicitIds, cleanIds, lateCleanIds }) => {
+    await fixtureCall(page, "reset");
+    await fixtureCall(page, "configure", [
+      { explicitSongIds: explicitIds, cleanSongIds: cleanIds },
+    ]);
+    const ratings = await refreshPlaylistRatings(page, explicitIds);
+    const auto = await chooseExplicit(page, "auto");
+    await setShuffle(page, false);
+    const clicked = await clickTrackRow(page, "song-a");
+    const playing = await waitFor(
+      page,
+      `document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Track A" && document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+      10_000,
+    );
+    const queuedAll = await waitFor(
+      page,
+      `JSON.stringify(${FIXTURE}.snapshot().queue.items.map((item) => item.id)) === ${q(JSON.stringify(playlistIds))}`,
+      10_000,
+    );
+    const shuffled = await setShuffle(page, true);
+    await sleep(500);
+    if (lateCleanIds) {
+      await fixtureCall(page, "configure", [
+        { explicitSongIds: explicitIds, cleanSongIds: lateCleanIds },
+      ]);
+    }
+    const cleaned = await chooseExplicit(page, "clean");
+    const filtered = await waitFor(
+      page,
+      `(() => {
+        const ids = ${FIXTURE}.snapshot().queue.items.map((item) => item.id);
+        return ids.length > 0 && ids.every((id) => !${q(explicitIds)}.includes(id));
+      })()`,
+      10_000,
+    );
+    await sleep(500);
+    const shuffledOff = await setShuffle(page, false);
+    const order = deduped.filter((id) => !explicitIds.includes(id));
+    const ordered = await waitFor(
+      page,
+      `(() => {
+        const s = ${FIXTURE}.snapshot();
+        return JSON.stringify(s.queue.items.map((item) => item.id)) === ${q(JSON.stringify(order))} && s.queue.activeId === "song-a";
+      })()`,
+      10_000,
+    );
+    const after = await snapshot(page);
+    const ids = after.queue.items.map((item) => item.id);
+    const title = await page.evaluate(
+      `document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null`,
+    );
+    const pressed = await page.evaluate(
+      `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed")`,
+    );
+    return {
+      ratings,
+      auto,
+      clicked,
+      playing,
+      queuedAll,
+      shuffled,
+      cleaned,
+      filtered,
+      shuffledOff,
+      title,
+      pressed,
+      ids,
+      ordered,
+      sameOrder:
+        ordered &&
+        JSON.stringify(ids) === JSON.stringify(order) &&
+        after.queue.activeId === "song-a",
+      order,
+    };
+  };
+  const skipped = await run({
+    explicitIds: ["song-duplicate"],
+    cleanIds: ["song-a", "song-c", "song-e", "song-f"],
+    lateCleanIds: null,
+  });
+  const allClean = await run({
+    explicitIds: [],
+    cleanIds: [],
+    lateCleanIds: ["song-a", "song-duplicate", "song-c", "song-e", "song-f"],
+  });
+  check(
+    "Clean during shuffled playback keeps playlist order when Shuffle turns off",
+    skipped.ratings &&
+      skipped.playing &&
+      skipped.queuedAll &&
+      skipped.shuffled &&
+      skipped.cleaned &&
+      skipped.filtered &&
+      skipped.shuffledOff &&
+      skipped.title === "Track A" &&
+      skipped.pressed === "false" &&
+      skipped.sameOrder &&
+      allClean.ratings &&
+      allClean.playing &&
+      allClean.queuedAll &&
+      allClean.shuffled &&
+      allClean.cleaned &&
+      allClean.filtered &&
+      allClean.shuffledOff &&
+      allClean.title === "Track A" &&
+      allClean.pressed === "false" &&
+      allClean.sameOrder,
+    { skipped, allClean },
+  );
+  await setShuffle(page, false);
+  await chooseExplicit(page, "auto");
+}
 export async function runExplicitContent({ page, check }) {
   await fixtureCall(page, "reset");
   await deleteSavedQueue(page);
@@ -1701,6 +1828,7 @@ export async function runExplicitContent({ page, check }) {
   }
   await setShuffle(page, false);
 
+  await checkCleanDuringShuffleOrder(page, check);
   await checkCleanLaterPages(page, check);
   await checkCleanWhileLoading(page, check);
 

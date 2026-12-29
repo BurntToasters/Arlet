@@ -77,6 +77,67 @@ fn redact_keyed_tokens(text: &str) -> String {
     result
 }
 
+fn starts_with_ascii_ignore_case(text: &str, start: usize, needle: &str) -> bool {
+    text.get(start..start + needle.len())
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
+}
+
+fn is_profile_name_char(c: char) -> bool {
+    !matches!(
+        c,
+        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n'
+    )
+}
+
+/// Replaces `C:\Users\<name>` with `%USERPROFILE%`, spaces in the name included.
+fn redact_windows_profile_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut result = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_alphabetic() && index + 1 < bytes.len() && bytes[index + 1] == b':'
+        {
+            let mut users_start = index + 2;
+            while users_start < bytes.len() && matches!(bytes[users_start], b'\\' | b'/') {
+                users_start += 1;
+            }
+            if users_start > index + 2 && starts_with_ascii_ignore_case(text, users_start, "Users")
+            {
+                let mut name_start = users_start + 5;
+                while name_start < bytes.len() && matches!(bytes[name_start], b'\\' | b'/') {
+                    name_start += 1;
+                }
+                if name_start > users_start + 5 {
+                    let mut name_end = name_start;
+                    while name_end < bytes.len() {
+                        let Some(ch) = text[name_end..].chars().next() else {
+                            break;
+                        };
+                        if !is_profile_name_char(ch) {
+                            break;
+                        }
+                        name_end += ch.len_utf8();
+                    }
+                    if name_end > name_start {
+                        result.push_str(&text[copied..index]);
+                        result.push_str("%USERPROFILE%");
+                        copied = name_end;
+                        index = name_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
+        index += ch.len_utf8();
+    }
+    result.push_str(&text[copied..]);
+    result
+}
+
 fn redact_sensitive(text: &str) -> String {
     let patterns = [
         "eyJ", // JWT prefix (base64 of `{"` )
@@ -92,7 +153,7 @@ fn redact_sensitive(text: &str) -> String {
             result.replace_range(start..end, "[REDACTED]");
         }
     }
-    result
+    redact_windows_profile_paths(&result)
 }
 
 /// Appends one line, first rotating a file past the cap to `arlet.log.1`, so
@@ -336,5 +397,33 @@ mod tests {
     fn redact_preserves_normal_text() {
         let text = "GET /v1/catalog/us/songs status=200";
         assert_eq!(redact_sensitive(text), text);
+    }
+
+    // Failure modes: a profile path with spaces only hides the user name; a
+    // second path on the same line leaks; a lower-case drive or Users leaks;
+    // a non-profile path is changed; a Unicode name is cut mid-character;
+    // doubled separators after the drive or Users leak.
+    #[test]
+    fn redact_windows_profile_paths_hides_the_user_name() {
+        let text = r"C:\Users\Jane Doe\AppData\Local\arlet-library.db";
+        assert_eq!(
+            redact_sensitive(text),
+            r"%USERPROFILE%\AppData\Local\arlet-library.db"
+        );
+        let two = r"one c:\users\Jane Doe\a.db two C:\Users\Other User\b.db";
+        let result = redact_sensitive(two);
+        assert_eq!(result, r"one %USERPROFILE%\a.db two %USERPROFILE%\b.db");
+        let unicode = r"C:\Users\Zoë Ångström\AppData\arlet.log";
+        assert_eq!(
+            redact_sensitive(unicode),
+            r"%USERPROFILE%\AppData\arlet.log"
+        );
+        let other = r"C:\ProgramData\Arlet\arlet.log";
+        assert_eq!(redact_sensitive(other), other);
+        let doubled = r"C:\\Users\\Jane Doe\\AppData\\Local\\arlet-library.db";
+        assert_eq!(
+            redact_sensitive(doubled),
+            r"%USERPROFILE%\\AppData\\Local\\arlet-library.db"
+        );
     }
 }

@@ -51,6 +51,7 @@ export function UpdateRequiredDialog(): JSX.Element | null {
   if (!open || !requirement) return null;
 
   const checkForUpdates = (): void => {
+    if (checking) return;
     void controller.checkForUpdates().catch(() => undefined);
   };
   const quit = (): void => {
@@ -95,7 +96,7 @@ export function UpdateRequiredDialog(): JSX.Element | null {
             ref={checkButton}
             className="primary-button"
             type="button"
-            disabled={checking}
+            aria-disabled={checking || undefined}
             onClick={checkForUpdates}
           >
             <RefreshCw

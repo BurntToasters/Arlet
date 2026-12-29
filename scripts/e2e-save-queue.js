@@ -20,7 +20,10 @@ import {
   sleep,
   waitFor,
 } from "./e2e-helpers.js";
-import { storedPinIds } from "./e2e-account-session.js";
+import {
+  reloadWithFixtureOptions,
+  storedPinIds,
+} from "./e2e-account-session.js";
 
 const CHUNK_SIZE = 100;
 const LONG_QUEUE = 600;
@@ -70,6 +73,19 @@ async function openQueue(page) {
     `document.querySelector(".queue-drawer[data-state='open'] .queue-toolbar")`,
     8000,
   );
+}
+
+async function clickMenuItem(page, target, itemId) {
+  await fixtureCall(page, "selectContext", [target]);
+  const ready = await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="${itemId}"]:not(:disabled)')`,
+  );
+  if (!ready) return false;
+  await page.evaluate(
+    `document.querySelector('.context-menu [data-menu-item="${itemId}"]')?.click(); return true;`,
+  );
+  return true;
 }
 
 /** Opens the save dialog, names it, and submits without waiting for it to close. */
@@ -781,7 +797,7 @@ const pressEscape = (page) => pressKey(page, "Escape", 27);
 function fakeUpdater(page) {
   return page.evaluate(`
     const native = window.fetch;
-    const state = { native, installs: 0 };
+    const state = { native, mode: "ok", checks: 0, downloads: 0, installs: 0 };
     window.__ARLET_E2E_UPDATER__ = state;
     const answer = (body, status) => Promise.resolve(new Response(JSON.stringify(body), {
       headers: { "Content-Type": "application/json", "Tauri-Response": status },
@@ -792,11 +808,21 @@ function fakeUpdater(page) {
         const url = new URL(String(input?.url ?? input));
         if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
       } catch {}
-      if (command === "plugin:updater|check") {
+      if (command === "check_update") {
+        state.checks += 1;
+        if (state.mode === "check-error") {
+          return answer("error sending request for url (https://github.com/BurntToasters/Arlet/releases/latest/download/latest-windows-x86_64.json)", "error");
+        }
         return answer({ rid: 999000001, currentVersion: "0.0.0", version: ${q(FAKE_VERSION)}, body: ${q(UPDATE_NOTES)}, rawJson: {} }, "ok");
       }
-      if (command === "plugin:updater|download") return answer(999000002, "ok");
-      if (command === "plugin:updater|install") {
+      if (command === "download_update") {
+        state.downloads += 1;
+        if (state.mode === "download-retry" && state.downloads === 1) {
+          return answer("error decoding response body", "error");
+        }
+        return answer(999000002, "ok");
+      }
+      if (command === "install_update") {
         state.installs += 1;
         return answer("Fixture install refused", "error");
       }
@@ -807,6 +833,73 @@ function fakeUpdater(page) {
 
 const installCount = (page) =>
   page.evaluate("return window.__ARLET_E2E_UPDATER__?.installs ?? null;");
+
+const updaterCounts = (page) =>
+  page.evaluate(`
+    const state = window.__ARLET_E2E_UPDATER__;
+    return {
+      mode: state?.mode ?? null,
+      checks: state?.checks ?? null,
+      downloads: state?.downloads ?? null,
+      installs: state?.installs ?? null,
+    };`);
+
+const setUpdaterMode = (page, mode, reset = false) =>
+  page.evaluate(`
+    const state = window.__ARLET_E2E_UPDATER__;
+    if (state) {
+      state.mode = ${q(mode)};
+      ${reset ? "state.checks = 0; state.downloads = 0;" : ""}
+    }
+    return true;`);
+
+const UPDATE_CHECK_BUTTON = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled && node.getAttribute("aria-disabled") !== "true")`;
+
+async function clickUpdateCheck(page) {
+  if (!(await waitFor(page, UPDATE_CHECK_BUTTON, 15_000))) return false;
+  await page.evaluate(`${UPDATE_CHECK_BUTTON}.click(); return true;`);
+  return true;
+}
+
+async function checkFailureText(page, check) {
+  await setUpdaterMode(page, "check-error", true);
+  const clicked = await clickUpdateCheck(page);
+  const shown = await waitFor(
+    page,
+    `document.querySelector(".update-status-error")`,
+    15_000,
+  );
+  const text = await page.evaluate(
+    `return document.querySelector(".update-status")?.textContent?.trim() ?? "";`,
+  );
+  check(
+    "an update check failure is a short sentence without the feed address",
+    clicked &&
+      shown &&
+      text.includes("Couldn't check for updates.") &&
+      !/https?:|github/iu.test(text),
+    { clicked, shown, text },
+  );
+  await setUpdaterMode(page, "ok");
+}
+
+async function downloadRetry(page, check) {
+  await setUpdaterMode(page, "download-retry", true);
+  const clicked = await clickUpdateCheck(page);
+  const shown = await waitFor(
+    page,
+    `${MODAL}?.textContent.includes(${q(FAKE_VERSION)})`,
+    20_000,
+  );
+  const counts = await updaterCounts(page);
+  check(
+    "a cut-off download is retried on the same check and becomes ready",
+    clicked && shown && counts.downloads === 2,
+    { clicked, shown, ...counts },
+  );
+  if (await page.evaluate(`return Boolean(${MODAL});`)) await pressEscape(page);
+  await setUpdaterMode(page, "ok");
+}
 
 /** Runs Check now in Settings and waits for the prompt for the fake version. */
 async function showUpdatePrompt(page) {
@@ -939,6 +1032,7 @@ async function installDuringFailingSave(page, check) {
   });
   await page.evaluate(`location.hash = "#/settings"; return true;`);
   const shown = await showUpdatePrompt(page);
+  const beforeInstall = await updaterCounts(page);
   let busy = false;
   let heldOpen = false;
   if (shown) {
@@ -968,7 +1062,16 @@ async function installDuringFailingSave(page, check) {
     `document.querySelector(".update-modal-error")?.textContent.includes("Fixture install refused") && ${MODAL}.getAttribute("aria-busy") === "false"`,
     15_000,
   );
+  const recovered = await waitFor(
+    page,
+    `window.__ARLET_E2E_UPDATER__.checks > ${beforeInstall.checks ?? 0} && window.__ARLET_E2E_UPDATER__.downloads > ${beforeInstall.downloads ?? 0}`,
+    10_000,
+  );
+  const stillShown = await page.evaluate(
+    `return Boolean(document.querySelector(".update-modal-error")?.textContent.includes("Fixture install refused") && ${MODAL});`,
+  );
   const installs = await installCount(page);
+  const counts = await updaterCounts(page);
   check(
     "a playlist save that fails after its dialog was closed is still reported",
     save.drawer && save.held && save.closed && released === 1 && lateFailure,
@@ -976,8 +1079,22 @@ async function installDuringFailingSave(page, check) {
   );
   check(
     "an install waiting on a save is busy and cannot be dismissed, and a refusal is shown",
-    shown && busy && heldOpen && refused && installs === 1,
-    { shown, busy, heldOpen, refused, installs },
+    shown &&
+      busy &&
+      heldOpen &&
+      refused &&
+      recovered &&
+      stillShown &&
+      installs === 1,
+    { shown, busy, heldOpen, refused, recovered, stillShown, ...counts },
+  );
+  check(
+    "a refused installer restores the app and downloads the update again",
+    recovered &&
+      stillShown &&
+      counts.checks > (beforeInstall.checks ?? 0) &&
+      counts.downloads > (beforeInstall.downloads ?? 0),
+    { beforeInstall, ...counts },
   );
 }
 
@@ -988,6 +1105,8 @@ async function updatePrompt(page, check) {
   try {
     await page.evaluate(`location.hash = "#/settings"; return true;`);
     await fakeUpdater(page);
+    await checkFailureText(page, check);
+    await downloadRetry(page, check);
     await promptOverDialog(page, check);
     await successAfterClose(page, check);
     await installDuringFailingSave(page, check);
@@ -1009,6 +1128,228 @@ async function updatePrompt(page, check) {
   }
 }
 
+/** Save as playlist on Home loads the folder tree for its Folder select. */
+async function folderTreeInDialog(page, check) {
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  const reloaded = await reloadWithFixtureOptions(page, { libraryView: true });
+  const connected = await waitFor(
+    page,
+    `document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+    15_000,
+  );
+  await fixtureCall(page, "configure", [
+    { delayPaths: ["/children"], delayMs: 800 },
+  ]);
+  await fixtureCall(page, "seedQueue", [SHORT_QUEUE]);
+  const drawer = await openQueue(page);
+  const mark = (await snapshot(page)).requests.length;
+  await page.evaluate(`
+    [...document.querySelectorAll(".queue-toolbar button")]
+      .find((node) => node.textContent.trim() === "Save as playlist")?.click();
+    return true;`);
+  const formShown = await waitFor(
+    page,
+    `document.querySelector(".playlist-dialog-form select")`,
+    10_000,
+  );
+  const loadingOption = await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-form select option")].some((node) => node.textContent.includes("Loading folders"))`,
+    5_000,
+  );
+  const folderShown = await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-form select option")].some((node) => node.textContent.includes("Road Trip"))`,
+    15_000,
+  );
+  const folderRead = (await snapshot(page)).requests
+    .slice(mark)
+    .some(
+      (request) =>
+        request.method === "GET" &&
+        request.path.includes("/v1/me/library/playlist-folders"),
+    );
+  check(
+    "Save as playlist on Home loads the folder tree when it is missing",
+    reloaded &&
+      connected &&
+      drawer &&
+      formShown &&
+      loadingOption &&
+      folderShown &&
+      folderRead,
+    {
+      reloaded,
+      connected,
+      drawer,
+      formShown,
+      loadingOption,
+      folderShown,
+      folderRead,
+    },
+  );
+  await page.evaluate(`
+    document.querySelector('[aria-label="Close playlist dialog"]')?.click();
+    window.__ARLET_E2E_MUSIC__.configure({ delayPaths: [], delayMs: 800 });
+    return true;`);
+  await waitFor(page, `!document.querySelector(".playlist-dialog-backdrop")`);
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+}
+
+/** A created playlist and an added track show at once and are read again later. */
+async function delayedAppleIndex(page, check) {
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  const loaded = await reloadWithFixtureOptions(page, {
+    hidePlaylistChanges: true,
+  });
+  const connected = await waitFor(
+    page,
+    `document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+    15_000,
+  );
+  await page.evaluate(
+    `localStorage.removeItem("arlet.library.view.v1"); location.hash = "#/library/playlists"; return true;`,
+  );
+  const listed = await waitFor(
+    page,
+    `document.querySelector(".playlist-tree")`,
+    15_000,
+  );
+  await fixtureCall(page, "seedQueue", [SHORT_QUEUE]);
+  const drawer = await openQueue(page);
+  const savedAt = Date.now();
+  const save = await submitSave(page, "Hidden Playlist", SHORT_QUEUE);
+  const savedSnapshot = await snapshot(page);
+  const created = savedSnapshot.playlistMutations.created[0];
+  const createdId = created?.id ?? null;
+  const cardSoon =
+    createdId !== null &&
+    (await waitFor(
+      page,
+      `document.querySelector('.playlist-tree [data-context-id="${createdId}"]') !== null`,
+      1200,
+    ));
+  const mark = savedSnapshot.requests.length;
+  const retrySeen =
+    createdId !== null &&
+    (await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${mark}).some((request) => request.method === "GET" && request.path.split("?")[0] === "/v1/me/library/playlists" && request.completedAt && request.startedAt >= ${savedAt} + 2500)`,
+      7_000,
+    ));
+  const cardStill =
+    createdId !== null &&
+    (await page.evaluate(
+      `return document.querySelector('.playlist-tree [data-context-id="${createdId}"]') !== null;`,
+    ));
+  check(
+    "a created playlist shows at once and its list is read again after Apple's delay",
+    loaded &&
+      connected &&
+      listed &&
+      drawer &&
+      save.closed &&
+      createdId !== null &&
+      cardSoon &&
+      retrySeen &&
+      cardStill,
+    {
+      loaded,
+      connected,
+      listed,
+      drawer,
+      closed: save.closed,
+      createdId,
+      cardSoon,
+      retrySeen,
+      cardStill,
+    },
+  );
+
+  const loadedTrack = await reloadWithFixtureOptions(page, {});
+  const trackConnected = await waitFor(
+    page,
+    `document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+    15_000,
+  );
+  await fixtureCall(page, "seedQueue", [SHORT_QUEUE]);
+  const trackDrawer = await openQueue(page);
+  const trackSave = await submitSave(page, "Track Target", SHORT_QUEUE);
+  const trackCreated = (await snapshot(page)).playlistMutations.created[0];
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    return true;`);
+  await sleep(2100);
+  await fixtureCall(page, "configure", [{ hidePlaylistChanges: true }]);
+  await clickMenuItem(page, "song-a", "add-to-playlist");
+  const picker = await waitFor(
+    page,
+    `[...document.querySelectorAll(".playlist-dialog-option")].some((node) => node.textContent.includes("Track Target"))`,
+    15_000,
+  );
+  const addAt = Date.now();
+  await page.evaluate(`
+    [...document.querySelectorAll(".playlist-dialog-option")]
+      .find((node) => node.textContent.includes("Track Target"))?.click();
+    return true;`);
+  const addedClosed = await waitFor(
+    page,
+    `!document.querySelector(".playlist-dialog-backdrop")`,
+    8_000,
+  );
+  await page.evaluate(
+    `location.hash = "#/playlist/${trackCreated?.id ?? "saved-playlist-1"}"; return true;`,
+  );
+  const detailTitled = await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Track Target"`,
+    15_000,
+  );
+  const addedRow = await waitFor(
+    page,
+    `${LAST_ROW_NUMBER} === "${SHORT_QUEUE + 1}"`,
+    10_000,
+  );
+  const retryRead = (await snapshot(page)).requests.some(
+    (request) =>
+      request.method === "GET" &&
+      request.path.includes("/tracks") &&
+      request.startedAt >= addAt + 2500 &&
+      request.completedAt,
+  );
+  check(
+    "a song added to a playlist appears after the list is read again past Apple's delay",
+    loadedTrack &&
+      trackConnected &&
+      trackDrawer &&
+      trackSave.closed &&
+      trackCreated !== undefined &&
+      picker &&
+      addedClosed &&
+      detailTitled &&
+      addedRow &&
+      retryRead,
+    {
+      loadedTrack,
+      trackConnected,
+      trackDrawer,
+      closed: trackSave.closed,
+      picker,
+      addedClosed,
+      detailTitled,
+      addedRow,
+      retryRead,
+    },
+  );
+  await page.evaluate(`
+    window.__ARLET_E2E_MUSIC__.configure({ hidePlaylistChanges: false });
+    location.hash = "#/home";
+    return true;`);
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+}
+
 export async function runSaveQueue({ page, check }) {
   try {
     await leaveNoParkedQueue(page);
@@ -1021,6 +1362,8 @@ export async function runSaveQueue({ page, check }) {
     await accountChangeDuringAdd(page, check);
     await accountChangeRejectsBatch(page, check);
     await updatePrompt(page, check);
+    await folderTreeInDialog(page, check);
+    await delayedAppleIndex(page, check);
   } finally {
     await fixtureCall(page, "reset");
     await dismissToasts(page);

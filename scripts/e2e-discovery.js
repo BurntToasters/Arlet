@@ -14,6 +14,7 @@ import {
 } from "./e2e-helpers.js";
 import {
   clickSignOut,
+  confirmSignOut,
   reloadHeld,
   reloadWithFixtureOptions,
 } from "./e2e-account-session.js";
@@ -36,6 +37,8 @@ const SEARCH_INPUT = '.search-form input[role="combobox"]';
 const SUGGESTION_OPTIONS = '#search-suggestions-list [role="option"]';
 const SUGGESTION_POPUP = ".search-suggestions";
 const RECENT_KEY = "arlet.search.recent";
+const SEARCH_PANEL = `document.querySelector("#search-source-panel")`;
+const SEARCH_IDLE = `${SEARCH_PANEL}?.getAttribute("aria-busy") !== "true"`;
 const SEEK = 'input[aria-label="Playback position"]';
 const VOLUME = 'input[aria-label="Volume"]';
 const LIVE_TEXT = ".player-track-links .live-metadata-text";
@@ -83,6 +86,18 @@ async function openHash(page, hash, ready, timeoutMs = 12_000) {
 async function home(page) {
   await page.evaluate(`location.hash = "#/home"; return true;`);
   await sleep(300);
+}
+
+/** Opens an empty Search so held results are forgotten, then returns Home. */
+async function emptySearch(page) {
+  const cleared = await openHash(
+    page,
+    "#/search",
+    `document.querySelector(${q(SEARCH_INPUT)})?.value === "" && !document.querySelector(".search-groups") && ${SEARCH_IDLE}`,
+    10_000,
+  );
+  await home(page);
+  return cleared;
 }
 
 /** Replaces the field's text: the selection is typed over, as a user would. */
@@ -149,6 +164,13 @@ async function waitForSavedVolume(file, expected, timeoutMs) {
     await sleep(100);
   }
   return { saved: false, last };
+}
+
+/** Puts the player and saved setting back at the volume every scenario starts with. */
+async function restoreVolume(page, dataDir) {
+  await fixtureCall(page, "emitPlaybackVolume", [1]);
+  await waitFor(page, `${FIXTURE}.snapshot().volume === 1`, 4000);
+  await waitForSavedVolume(path.join(dataDir, "settings.json"), 1, 5000);
 }
 
 async function artistPage(page, check) {
@@ -686,24 +708,55 @@ async function searchSuggestions(page, check) {
   );
 
   await typeInto(page, SEARCH_INPUT, "pol");
-  await waitFor(
+  const reopened = await waitFor(
     page,
-    `document.querySelectorAll(${q(SUGGESTION_OPTIONS)}).length >= 3`,
+    `document.querySelectorAll(${q(SUGGESTION_OPTIONS)}).length >= 3 && document.querySelector(${q(SUGGESTION_POPUP)})?.hidden === false`,
     6000,
   );
-  await pressKey(page, "Tab", "Tab", 9);
-  const focus = await page.evaluate(`
-    const active = document.activeElement;
-    return {
-      insideList: Boolean(active?.closest?.(".search-suggestions")),
-      tag: active?.tagName ?? null,
-      id: active?.id ?? null,
-    };
-  `);
+  const expandedBefore = await page.evaluate(
+    `return document.querySelector(${q(SEARCH_INPUT)})?.getAttribute("aria-expanded") === "true";`,
+  );
+  const focusStops = [];
+  for (let step = 0; step < 2; step += 1) {
+    await pressKey(page, "Tab", "Tab", 9);
+    focusStops.push(
+      await page.evaluate(`
+        const active = document.activeElement;
+        return {
+          insideList: Boolean(active?.closest?.(".search-suggestions")),
+          tag: active?.tagName ?? null,
+          className: typeof active?.className === "string" ? active.className : null,
+          label: active?.getAttribute?.("aria-label") ?? active?.textContent?.trim() ?? null,
+        };
+      `),
+    );
+  }
   check(
     "Tab leaves the suggestion list instead of holding focus",
-    !focus.insideList,
-    focus,
+    reopened &&
+      expandedBefore &&
+      focusStops.length === 2 &&
+      focusStops.every(
+        (stop) => stop.insideList === false && stop.tag === "BUTTON",
+      ) &&
+      focusStops[0].className?.split(/\s+/u).includes("clear-search") ===
+        true &&
+      focusStops[1].className?.split(/\s+/u).includes("search-submit") === true,
+    { reopened, expandedBefore, focusStops },
+  );
+  await typeInto(page, SEARCH_INPUT, "zz");
+  const noneAnnounced = await waitFor(
+    page,
+    `document.querySelector("[data-search-suggestion-status]")?.textContent === "No suggestions"`,
+    5000,
+  );
+  const noneText = await page.evaluate(
+    `return document.querySelector("[data-search-suggestion-status]")?.textContent ?? null;`,
+  );
+  check(
+    "the suggestion status says when none match",
+    noneAnnounced && noneText === "No suggestions",
+    { noneAnnounced, noneText },
   );
 }
 
@@ -781,13 +834,897 @@ async function searchSuggestionPick(page, check) {
   });
 }
 
+/**
+ * A media suggestion that is a song. Failure modes: the pick leaves the popup
+ * open over the results; a song that cannot play is clickable or does nothing
+ * silently; the pick does not save the searched term as a recent search.
+ */
+async function searchSongSuggestionPick(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  await openHash(
+    page,
+    "#/search",
+    `Boolean(document.querySelector(${q(SEARCH_INPUT)})) && !document.querySelector(".search-groups") && ${SEARCH_IDLE}`,
+  );
+  try {
+    await patchMusic(
+      page,
+      `if (String(path).endsWith("/search/suggestions") && query?.term === "pol") {
+        const data = JSON.parse(JSON.stringify(response.data));
+        const song = (id, name, playable) => ({
+          id,
+          type: "songs",
+          attributes: {
+            name,
+            artistName: "Fixture Artist",
+            albumName: "Fixture Album",
+            durationInMillis: 180000,
+            playable,
+            playParams: { id, kind: "song", catalogId: id },
+          },
+        });
+        data.results.suggestions = [
+          { kind: "terms", searchTerm: "polish fixture", displayTerm: "Polish Fixture" },
+          { kind: "topResults", content: song("song-a", "Track A", true) },
+          { kind: "topResults", content: song("song-c", "Track C", false) },
+        ];
+        response = { ...response, data };
+      }`,
+    );
+    await typeInto(page, SEARCH_INPUT, "pol");
+    const suggestions = await waitFor(
+      page,
+      `[...document.querySelectorAll(${q(SUGGESTION_OPTIONS)})].some((node) => node.querySelector(".search-suggestion-copy > span")?.textContent === "Track A")`,
+      6000,
+    );
+    const searched = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "pol" && item.completedAt !== undefined) && ${SEARCH_IDLE}`,
+      8000,
+    );
+    const rows = await page.evaluate(`
+      return [...document.querySelectorAll(${q(SUGGESTION_OPTIONS)})].map((node) => ({
+        label: node.querySelector(".search-suggestion-copy > span")?.textContent ?? null,
+        disabled: node.getAttribute("aria-disabled") === "true",
+      }));`);
+    const blocked = await page.evaluate(`
+      const row = [...document.querySelectorAll(${q(SUGGESTION_OPTIONS)})]
+        .find((node) => node.querySelector(".search-suggestion-copy > span")?.textContent === "Track C");
+      if (!row) return false;
+      row.click();
+      return true;`);
+    const stillOpen = await page.evaluate(
+      `return !document.querySelector(${q(SUGGESTION_POPUP)})?.hidden && Boolean(document.querySelector(${q(SUGGESTION_OPTIONS)})) && ${FIXTURE}.snapshot().queue.items.length === 0;`,
+    );
+    const played = await page.evaluate(`
+      const row = [...document.querySelectorAll(${q(SUGGESTION_OPTIONS)})]
+        .find((node) => node.querySelector(".search-suggestion-copy > span")?.textContent === "Track A");
+      if (!row) return false;
+      row.click();
+      return true;`);
+    const playback = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().queue.items[0]?.id === "song-a" && document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Track A"`,
+      10_000,
+    );
+    const closed = await page.evaluate(
+      `return document.querySelector(${q(SUGGESTION_POPUP)})?.hidden === true && document.querySelector(${q(SEARCH_INPUT)})?.getAttribute("aria-expanded") === "false" && !document.querySelector(${q(SEARCH_INPUT)})?.getAttribute("aria-activedescendant");`,
+    );
+    const recents = await page.evaluate(
+      `return JSON.parse(localStorage.getItem(${q(RECENT_KEY)}) ?? "[]");`,
+    );
+    const trackA = rows.find((row) => row.label === "Track A");
+    const trackC = rows.find((row) => row.label === "Track C");
+    check(
+      "a song suggestion plays it and closes the list; an unplayable row is disabled and does nothing",
+      suggestions &&
+        searched &&
+        trackA?.disabled === false &&
+        trackC?.disabled === true &&
+        blocked &&
+        stillOpen &&
+        played &&
+        playback &&
+        closed &&
+        recents.includes("pol"),
+      {
+        suggestions,
+        searched,
+        rows,
+        blocked,
+        stillOpen,
+        played,
+        playback,
+        closed,
+        recents,
+      },
+    );
+  } finally {
+    await unpatchMusic(page);
+    await fixtureCall(page, "reset");
+    await emptySearch(page);
+  }
+}
+
+/**
+ * Typing a new term while results show. Failure modes: the page empties to a
+ * spinner and jumps; old rows lose their busy mark; See all stays over the old
+ * list with the new query; old rows are shown without any cue.
+ */
+async function searchStaleResults(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const loaded = await openHash(
+    page,
+    "#/search?q=discovery",
+    `Boolean(document.querySelector(".search-top-section .search-tile-featured")) && document.querySelectorAll(".search-results-panel .search-row").length > 0 && ${SEARCH_IDLE}`,
+    15_000,
+  );
+  const firstRows = await page.evaluate(
+    `return [...document.querySelectorAll(".search-results-panel .search-row")].map((row) => row.textContent.trim());`,
+  );
+  const seeAllBefore = await page.evaluate(
+    `return document.querySelectorAll(".search-see-all").length > 0;`,
+  );
+  let during = null;
+  let started = false;
+  let finished = false;
+  let after = null;
+  try {
+    await fixtureCall(page, "configure", [
+      { delayPaths: ["/v1/catalog/us/search"], delayMs: 2000 },
+    ]);
+    const since = await requestCount(page);
+    await typeInto(page, SEARCH_INPUT, "discovery new");
+    started = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "discovery new")`,
+      6000,
+    );
+    await sleep(180);
+    during = await page.evaluate(`
+      const groups = document.querySelector(".search-groups");
+      return {
+        busyPanel: document.querySelector("#search-source-panel")?.getAttribute("aria-busy") === "true",
+        busyGroups: groups?.getAttribute("aria-busy") === "true",
+        staleClass: groups?.classList.contains("is-stale") === true,
+        opacity: groups ? Number(getComputedStyle(groups).opacity) : null,
+        top: Boolean(document.querySelector(".search-top-section .search-tile-featured")),
+        rows: [...document.querySelectorAll(".search-results-panel .search-row")].map((row) => row.textContent.trim()),
+        spinner: Boolean(document.querySelector(".search-feedback")),
+        seeAll: document.querySelectorAll(".search-see-all").length,
+      };`);
+    finished = await waitFor(
+      page,
+      `${SEARCH_IDLE} && !document.querySelector(".search-groups.is-stale") && document.querySelectorAll(".search-see-all").length > 0 && ${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "discovery new" && item.completedAt !== undefined)`,
+      12_000,
+    );
+    after = await page.evaluate(`
+      return {
+        rows: [...document.querySelectorAll(".search-results-panel .search-row")].map((row) => row.textContent.trim()),
+        seeAll: document.querySelectorAll(".search-see-all").length,
+      };`);
+  } finally {
+    await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
+    await emptySearch(page);
+  }
+  check(
+    "old results stay dimmed and busy while a new term loads, then the new results replace them",
+    loaded &&
+      firstRows.length > 0 &&
+      seeAllBefore &&
+      started &&
+      during?.busyPanel === true &&
+      during?.busyGroups === true &&
+      during?.staleClass === true &&
+      typeof during.opacity === "number" &&
+      during.opacity < 1 &&
+      during.top === true &&
+      during.rows.length > 0 &&
+      during.spinner === false &&
+      during.seeAll === 0 &&
+      finished &&
+      after?.rows.length > 0 &&
+      after.seeAll > 0,
+    {
+      loaded,
+      firstRows: firstRows.length,
+      seeAllBefore,
+      started,
+      during,
+      finished,
+      after,
+    },
+  );
+}
+
+/**
+ * Your Library search paging. Failure modes: only 25 items load with no See
+ * all; the first request asks for 10; See all cannot load the next page; the
+ * heading calls the shown count a total.
+ */
+async function librarySearchPaging(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const term = "library paging";
+  const hash = `#/search?q=${encodeURIComponent(term)}`;
+  const ready = await openHash(
+    page,
+    hash,
+    `location.hash === ${q(hash)} && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/me/library/search" && item.query?.term === ${q(term)} && item.completedAt !== undefined)`,
+    15_000,
+  );
+  await page.evaluate(
+    `document.querySelector("#search-source-tab-library")?.click(); return true;`,
+  );
+  const libraryShown = await waitFor(
+    page,
+    `document.querySelector("#search-source-tab-library")?.getAttribute("aria-selected") === "true" && document.querySelectorAll(".search-results-panel .search-row").length === 25 && Boolean(document.querySelector('button[aria-label="See all albums"]'))`,
+    8000,
+  );
+  const overview = await page.evaluate(`
+    return {
+      count: document.querySelector(".search-count")?.textContent ?? null,
+      songs: document.querySelectorAll(".search-results-panel .search-row").length,
+      albums: document.querySelectorAll('section[aria-labelledby="search-albums-heading"] .home-discovery-card').length,
+      artists: document.querySelectorAll('section[aria-labelledby="search-artists-heading"] .home-discovery-card').length,
+      playlists: document.querySelectorAll('section[aria-labelledby="search-playlists-heading"] .home-discovery-card').length,
+      seeAllSongs: Boolean(document.querySelector('button[aria-label="See all songs"]')),
+      seeAllAlbums: Boolean(document.querySelector('button[aria-label="See all albums"]')),
+    };`);
+  const first = (await snapshot(page)).requests.find(
+    (item) =>
+      pathOnly(item) === "/v1/me/library/search" &&
+      item.query?.term === term &&
+      String(item.query?.types ?? "").includes("library-songs") &&
+      String(item.query?.types ?? "").includes("library-albums"),
+  );
+  check(
+    "Your Library search asks Apple for 25 per group and says when more exist",
+    ready &&
+      libraryShown &&
+      overview.songs === 25 &&
+      overview.albums === 25 &&
+      overview.artists === 25 &&
+      overview.playlists === 25 &&
+      overview.seeAllSongs &&
+      overview.seeAllAlbums &&
+      String(overview.count).startsWith("100+") &&
+      String(first?.query?.limit) === "25" &&
+      Number(first?.query?.offset ?? 0) === 0,
+    { ready, libraryShown, overview, first: first?.query ?? null },
+  );
+
+  const sinceSongs = await requestCount(page);
+  await page.evaluate(
+    `document.querySelector('button[aria-label="See all songs"]')?.click(); return true;`,
+  );
+  const seeAllSongs = await waitFor(
+    page,
+    `Boolean(document.querySelector(".search-see-all-view")) && document.querySelectorAll(".search-see-all-view button.search-row").length === 50`,
+    10_000,
+  );
+  const moreButton = `document.querySelector(".search-see-all-view .search-see-all-more button")`;
+  const moreShown = await waitFor(page, `Boolean(${moreButton})`, 5000);
+  await page.evaluate(`${moreButton}?.click(); return true;`);
+  const allSongs = await waitFor(
+    page,
+    `document.querySelectorAll(".search-see-all-view button.search-row").length === 60 && Boolean(document.querySelector(".search-see-all-end"))`,
+    10_000,
+  );
+  const songState = await page.evaluate(`
+    const titles = [...document.querySelectorAll(".search-see-all-view button.search-row strong")].map((node) => node.textContent);
+    return {
+      titles: titles.length,
+      unique: new Set(titles).size,
+      end: document.querySelector(".search-see-all-end")?.textContent ?? null,
+    };`);
+  const songPages = sinceOf(await snapshot(page), sinceSongs)
+    .filter(
+      (item) =>
+        pathOnly(item) === "/v1/me/library/search" &&
+        String(item.query?.types ?? "") === "library-songs",
+    )
+    .map((item) => ({
+      limit: String(item.query?.limit ?? ""),
+      offset: Number(item.query?.offset ?? 0),
+    }));
+  check(
+    "See all and Load more reach every page of a library song group",
+    seeAllSongs &&
+      moreShown &&
+      allSongs &&
+      songState.titles === 60 &&
+      songState.unique === 60 &&
+      songState.end === "All 60 songs are shown." &&
+      sameList(
+        songPages
+          .map((item) => item.offset)
+          .sort((left, right) => left - right),
+        [25, 50],
+      ) &&
+      songPages.every((item) => item.limit === "25"),
+    { seeAllSongs, moreShown, allSongs, songState, songPages },
+  );
+
+  await page.evaluate(
+    `document.querySelector(".search-see-all-view .secondary-button")?.click(); return true;`,
+  );
+  await waitFor(page, `!document.querySelector(".search-see-all-view")`, 5000);
+  const sinceAlbums = await requestCount(page);
+  await page.evaluate(
+    `document.querySelector('button[aria-label="See all albums"]')?.click(); return true;`,
+  );
+  const allAlbums = await waitFor(
+    page,
+    `document.querySelectorAll(".search-see-all-view .home-discovery-card").length === 32 && Boolean(document.querySelector(".search-see-all-end"))`,
+    10_000,
+  );
+  const albumState = await page.evaluate(`
+    const titles = [...document.querySelectorAll(".search-see-all-view .home-discovery-card strong")].map((node) => node.textContent);
+    return {
+      titles: titles.length,
+      unique: new Set(titles).size,
+      end: document.querySelector(".search-see-all-end")?.textContent ?? null,
+    };`);
+  const albumPages = sinceOf(await snapshot(page), sinceAlbums)
+    .filter(
+      (item) =>
+        pathOnly(item) === "/v1/me/library/search" &&
+        String(item.query?.types ?? "") === "library-albums",
+    )
+    .map((item) => ({
+      limit: String(item.query?.limit ?? ""),
+      offset: Number(item.query?.offset ?? 0),
+    }));
+  check(
+    "See all albums pages the rest of a library group",
+    allAlbums &&
+      albumState.titles === 32 &&
+      albumState.unique === 32 &&
+      albumState.end === "All 32 albums are shown." &&
+      albumPages.length === 1 &&
+      albumPages[0]?.offset === 25 &&
+      albumPages[0]?.limit === "25",
+    { allAlbums, albumState, albumPages },
+  );
+  await page.evaluate(
+    `document.querySelector("#search-source-tab-catalog")?.click(); return true;`,
+  );
+  await emptySearch(page);
+}
+
+/**
+ * Recent searches saved by using a result or a suggestion, not only Enter.
+ * Failure modes: a mixed term is not saved; a debounce saves a prefix; a
+ * result played or opened does not save; a media pick does not save; Enter in
+ * the sidebar does not save; a link is saved.
+ */
+async function recentSearchOpens(page, check) {
+  await fixtureCall(page, "reset");
+  await page.evaluate(
+    `localStorage.removeItem(${q(RECENT_KEY)}); return true;`,
+  );
+  await reloadWithFixtureOptions(page, {});
+  await home(page);
+  const opened = await openHash(
+    page,
+    "#/search",
+    `document.querySelector(${q(SEARCH_INPUT)})?.value === "" && !document.querySelector(".search-groups") && ${SEARCH_IDLE}`,
+  );
+  await typeInto(page, SEARCH_INPUT, "disc");
+  const prefixDone = await waitFor(
+    page,
+    `location.hash === "#/search?q=disc" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "disc" && item.completedAt !== undefined)`,
+    8000,
+  );
+  const prefixRecents = await page.evaluate(
+    `return JSON.parse(localStorage.getItem(${q(RECENT_KEY)}) ?? "[]");`,
+  );
+  await typeInto(page, SEARCH_INPUT, "discovery");
+  const fullDone = await waitFor(
+    page,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && document.querySelector(".search-results-panel")?.textContent.includes("Discovery Search Song 1") === true && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "discovery" && item.completedAt !== undefined)`,
+    10_000,
+  );
+  const playedRow = await page.evaluate(`
+    const row = document.querySelector(".search-results-panel .search-row");
+    if (!row || row.disabled) return false;
+    row.click();
+    return true;`);
+  const playing = await waitFor(
+    page,
+    `document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Discovery Search Song 1"`,
+    10_000,
+  );
+  const playedRecents = await page.evaluate(
+    `return JSON.parse(localStorage.getItem(${q(RECENT_KEY)}) ?? "[]");`,
+  );
+
+  await openHash(
+    page,
+    "#/search",
+    `document.querySelector(${q(SEARCH_INPUT)})?.value === "" && !document.querySelector(".search-groups") && ${SEARCH_IDLE}`,
+  );
+  await page.evaluate(
+    `document.querySelector(${q(SEARCH_INPUT)})?.focus(); return true;`,
+  );
+  const recentRowShown = await waitFor(
+    page,
+    `!document.querySelector(${q(SUGGESTION_POPUP)})?.hidden && [...document.querySelectorAll(${q(SUGGESTION_OPTIONS)})].some((node) => node.querySelector(".search-suggestion-copy > span")?.textContent === "discovery")`,
+    5000,
+  );
+  const recentLabels = await page.evaluate(
+    `return [...document.querySelectorAll(${q(SUGGESTION_OPTIONS)})].map((node) => node.querySelector(".search-suggestion-copy > span")?.textContent ?? null);`,
+  );
+
+  await typeInto(page, SEARCH_INPUT, "pol");
+  const polDone = await waitFor(
+    page,
+    `location.hash === "#/search?q=pol" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "pol" && item.completedAt !== undefined)`,
+    8000,
+  );
+  await typeInto(page, SEARCH_INPUT, "polish");
+  const polishDone = await waitFor(
+    page,
+    `location.hash === "#/search?q=polish" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "polish" && item.completedAt !== undefined) && Boolean(document.querySelector('section[aria-labelledby="search-albums-heading"] .home-discovery-card'))`,
+    10_000,
+  );
+  const openedCard = await page.evaluate(`
+    const card = document.querySelector('section[aria-labelledby="search-albums-heading"] .home-discovery-card');
+    if (!card) return false;
+    card.click();
+    return true;`);
+  const albumOpened = await waitFor(
+    page,
+    `location.hash.startsWith("#/album/") && !document.querySelector(".search-form")`,
+    8000,
+  );
+  const openedRecents = await page.evaluate(
+    `return JSON.parse(localStorage.getItem(${q(RECENT_KEY)}) ?? "[]");`,
+  );
+
+  await home(page);
+  const sidebarSubmitted = await page.evaluate(`
+    const input = document.querySelector(".sidebar-search input");
+    if (!input) return false;
+    input.focus();
+    input.value = "sidebar term";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    input.form?.requestSubmit();
+    return true;`);
+  const sidebarSaved = await waitFor(
+    page,
+    `location.hash === "#/search?q=sidebar%20term" && document.querySelector(${q(SEARCH_INPUT)})?.value === "sidebar term" && JSON.parse(localStorage.getItem(${q(RECENT_KEY)}) ?? "[]").includes("sidebar term")`,
+    8000,
+  );
+  const sidebarState = await page.evaluate(`
+    return {
+      hash: location.hash,
+      value: document.querySelector(${q(SEARCH_INPUT)})?.value ?? null,
+    };`);
+
+  const linkSubmitted = await page.evaluate(`
+    const input = document.querySelector(".sidebar-search input");
+    if (!input) return false;
+    input.focus();
+    input.value = "https://music.apple.com/us/album/fixture-album/1440857781";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    input.form?.requestSubmit();
+    return true;`);
+  await sleep(700);
+  const linkRecents = await page.evaluate(
+    `return JSON.parse(localStorage.getItem(${q(RECENT_KEY)}) ?? "[]");`,
+  );
+  await dismissToasts(page);
+  check(
+    "using a result or a sidebar search saves the term; a prefix or a link is not saved",
+    opened &&
+      prefixDone &&
+      !prefixRecents.includes("disc") &&
+      fullDone &&
+      playedRow &&
+      playing &&
+      playedRecents.filter((term) => term === "discovery").length === 1 &&
+      !playedRecents.includes("disc") &&
+      recentRowShown &&
+      recentLabels.filter((term) => term === "discovery").length === 1 &&
+      !recentLabels.includes("disc") &&
+      polDone &&
+      polishDone &&
+      openedCard &&
+      albumOpened &&
+      openedRecents.filter((term) => term === "polish").length === 1 &&
+      !openedRecents.includes("pol") &&
+      sidebarSubmitted &&
+      sidebarSaved &&
+      sidebarState.value === "sidebar term" &&
+      linkSubmitted &&
+      !linkRecents.some((term) => term.includes("music.apple")),
+    {
+      opened,
+      prefixDone,
+      prefixRecents,
+      fullDone,
+      playedRow,
+      playing,
+      playedRecents,
+      recentRowShown,
+      recentLabels,
+      polDone,
+      polishDone,
+      openedCard,
+      albumOpened,
+      openedRecents,
+      sidebarSubmitted,
+      sidebarSaved,
+      sidebarState,
+      linkSubmitted,
+      linkRecents,
+    },
+  );
+  await emptySearch(page);
+}
+
+/**
+ * Arrow keys in a short window. Failure modes: the highlight moves below the
+ * popup's visible part with nothing scrolling it into view.
+ */
+async function recentSearchScroll(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const recents = Array.from(
+    { length: 10 },
+    (_, index) => `Recent term ${index + 1}`,
+  );
+  let opened = false;
+  let popped = false;
+  let active = false;
+  let box = null;
+  try {
+    await page.evaluate(
+      `localStorage.setItem(${q(RECENT_KEY)}, ${q(JSON.stringify(recents))}); return true;`,
+    );
+    await reloadWithFixtureOptions(page, {});
+    await home(page);
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 900,
+      height: 480,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await waitFor(page, `window.innerHeight === 480`, 3000);
+    opened = await openHash(
+      page,
+      "#/search",
+      `Boolean(document.querySelector(${q(SEARCH_INPUT)}))`,
+      12_000,
+    );
+    await page.evaluate(
+      `document.querySelector(${q(SEARCH_INPUT)})?.focus(); return true;`,
+    );
+    popped = await waitFor(
+      page,
+      `document.querySelectorAll(${q(SUGGESTION_OPTIONS)}).length === 10 && document.querySelector(${q(SEARCH_INPUT)})?.getAttribute("aria-expanded") === "true"`,
+      5000,
+    );
+    for (let step = 0; step < 10; step += 1) {
+      await pressKey(page, "ArrowDown", "ArrowDown", 40);
+    }
+    active = await waitFor(
+      page,
+      `document.querySelector(${q(SEARCH_INPUT)})?.getAttribute("aria-activedescendant") === "search-option-9"`,
+      3000,
+    );
+    await sleep(200);
+    box = await page.evaluate(`
+      const popup = document.querySelector(${q(SUGGESTION_POPUP)})?.getBoundingClientRect();
+      const option = document.getElementById("search-option-9")?.getBoundingClientRect();
+      return {
+        popup: popup ? { top: popup.top, bottom: popup.bottom } : null,
+        option: option ? { top: option.top, bottom: option.bottom } : null,
+        scrollTop: document.querySelector(${q(SUGGESTION_POPUP)})?.scrollTop ?? null,
+      };`);
+  } finally {
+    await page.send("Emulation.clearDeviceMetricsOverride", {});
+    await waitFor(page, `window.innerHeight !== 480`, 1000);
+    await fixtureCall(page, "reset");
+    await home(page);
+  }
+  check(
+    "arrow keys scroll the highlighted suggestion into view in a short window",
+    opened &&
+      popped &&
+      active &&
+      box?.popup !== null &&
+      box?.option !== null &&
+      box.option.top >= box.popup.top - 1 &&
+      box.option.bottom <= box.popup.bottom + 1 &&
+      box.scrollTop > 0,
+    { opened, popped, active, ...box },
+  );
+}
+
+/**
+ * Back over search history. Failure modes: Enter pushes over a half-typed
+ * entry so Back shows the prefix; typing over a confirmed search replaces it;
+ * clearing a confirmed search replaces it instead of adding an entry.
+ */
+async function searchHistoryBack(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const opened = await openHash(
+    page,
+    "#/search",
+    `document.querySelector(${q(SEARCH_INPUT)})?.value === "" && !document.querySelector(".search-groups") && ${SEARCH_IDLE}`,
+  );
+  await typeInto(page, SEARCH_INPUT, "disc");
+  const partial = await waitFor(
+    page,
+    `location.hash === "#/search?q=disc" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "disc" && item.completedAt !== undefined)`,
+    8000,
+  );
+  await typeInto(page, SEARCH_INPUT, "discovery");
+  await pressKey(page, "Enter", "Enter", 13, "\r");
+  const confirmed = await waitFor(
+    page,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && Boolean(document.querySelector(".search-top-section .search-tile-featured")) && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "discovery" && item.completedAt !== undefined)`,
+    10_000,
+  );
+  await page.evaluate(`history.back(); return true;`);
+  const away = await waitFor(
+    page,
+    `location.hash !== "#/search?q=discovery"`,
+    5000,
+  );
+  await sleep(250);
+  const backState = await page.evaluate(
+    `return { hash: location.hash, value: document.querySelector(${q(SEARCH_INPUT)})?.value ?? null };`,
+  );
+  check(
+    "Enter replaces an entry made by typing, so Back never stops at a half-typed term",
+    opened &&
+      partial &&
+      confirmed &&
+      away &&
+      backState.hash !== "#/search?q=disc" &&
+      backState.value !== "disc",
+    { opened, partial, confirmed, away, backState },
+  );
+
+  await fixtureCall(page, "reset");
+  await home(page);
+  await openHash(
+    page,
+    "#/search",
+    `document.querySelector(${q(SEARCH_INPUT)})?.value === "" && !document.querySelector(".search-groups") && ${SEARCH_IDLE}`,
+  );
+  await typeInto(page, SEARCH_INPUT, "discovery");
+  await pressKey(page, "Enter", "Enter", 13, "\r");
+  const confirmedFirst = await waitFor(
+    page,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "discovery" && item.completedAt !== undefined)`,
+    10_000,
+  );
+  const entriesStart = await page.evaluate("return history.length;");
+  await typeInto(page, SEARCH_INPUT, "pol");
+  const typedSecond = await waitFor(
+    page,
+    `location.hash === "#/search?q=pol" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "pol" && item.completedAt !== undefined)`,
+    8000,
+  );
+  const entriesAfterType = await page.evaluate("return history.length;");
+  await typeInto(page, SEARCH_INPUT, "polish");
+  const typedReplaced = await waitFor(
+    page,
+    `location.hash === "#/search?q=polish" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "polish" && item.completedAt !== undefined)`,
+    8000,
+  );
+  const entriesAfterReplace = await page.evaluate("return history.length;");
+  await pressKey(page, "Enter", "Enter", 13, "\r");
+  const confirmedSecond = await waitFor(
+    page,
+    `location.hash === "#/search?q=polish" && ${SEARCH_IDLE}`,
+    8000,
+  );
+  const entriesAfterConfirm = await page.evaluate("return history.length;");
+  await page.evaluate("history.back(); return true;");
+  const backToFirst = await waitFor(
+    page,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery"`,
+    8000,
+  );
+  check(
+    "typing over a confirmed search adds one entry and then replaces that one",
+    confirmedFirst &&
+      typedSecond &&
+      entriesAfterType === entriesStart + 1 &&
+      typedReplaced &&
+      entriesAfterReplace === entriesAfterType &&
+      confirmedSecond &&
+      entriesAfterConfirm === entriesStart + 1 &&
+      backToFirst,
+    {
+      confirmedFirst,
+      typedSecond,
+      entriesStart,
+      entriesAfterType,
+      typedReplaced,
+      entriesAfterReplace,
+      confirmedSecond,
+      entriesAfterConfirm,
+      backToFirst,
+    },
+  );
+
+  const entriesBeforeClear = await page.evaluate("return history.length;");
+  const cleared = await page.evaluate(`
+    const button = document.querySelector('.search-form .clear-search[aria-label="Clear search"]');
+    if (!button) return false;
+    button.click();
+    return true;`);
+  const emptyRoute = await waitFor(
+    page,
+    `location.hash === "#/search" && document.querySelector(${q(SEARCH_INPUT)})?.value === "" && ${SEARCH_IDLE}`,
+    8000,
+  );
+  const entriesAfterClear = await page.evaluate("return history.length;");
+  await page.evaluate("history.back(); return true;");
+  const backToClearedSearch = await waitFor(
+    page,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery"`,
+    8000,
+  );
+  check(
+    "clearing a confirmed search adds one entry and Back returns to its results",
+    cleared &&
+      emptyRoute &&
+      entriesAfterClear === entriesBeforeClear + 1 &&
+      backToClearedSearch,
+    {
+      cleared,
+      emptyRoute,
+      entriesBeforeClear,
+      entriesAfterClear,
+      backToClearedSearch,
+    },
+  );
+  await emptySearch(page);
+}
+
+/**
+ * Sign in again on Search. Failure modes: the empty placeholder says No
+ * matches while the sign-in window is open; results do not return after a
+ * rejected or successful sign-in.
+ */
+async function searchSignInAgain(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const clickSignInAgain = () =>
+    page.evaluate(
+      `const button = [...document.querySelectorAll(".session-expired-notice button")].find((node) => node.textContent.trim() === "Sign in again" && !node.disabled); if (!button) return false; button.click(); return true;`,
+    );
+  let opened = false;
+  let expired = false;
+  let clicked = false;
+  let held = false;
+  let duringReauth = null;
+  let released = false;
+  let rejectedResults = false;
+  let succeeded = false;
+  try {
+    opened = await openHash(
+      page,
+      "#/search?q=discovery",
+      `document.querySelector("#search-source-tab-catalog")?.getAttribute("aria-selected") === "true" && ${SEARCH_IDLE} && document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
+      15_000,
+    );
+    await fixtureCall(page, "configure", [
+      { rejectMeStatus: 403, rejectAuthorize: true, hangAuthorize: true },
+    ]);
+    await page.evaluate(
+      `document.querySelector(".titlebar-status")?.click(); return true;`,
+    );
+    await waitFor(
+      page,
+      `Boolean(document.querySelector(".connection-popover"))`,
+      5000,
+    );
+    await page.evaluate(`
+      [...document.querySelectorAll(".connection-popover [role=menuitem]")]
+        .find((node) => node.textContent.trim() === "Refresh this page")?.click();
+      return true;`);
+    expired = await waitFor(
+      page,
+      `Boolean(document.querySelector(".session-expired-notice"))`,
+      10_000,
+    );
+    clicked = await clickSignInAgain();
+    held = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().authorizeHeld === 1 && Boolean(document.querySelector(".session-expired-notice button[data-action='cancel-sign-in']"))`,
+      10_000,
+    );
+    duringReauth = await page.evaluate(`
+      const panel = document.querySelector("#search-source-panel");
+      const title = panel?.querySelector(".empty-state h2")?.textContent ?? null;
+      return {
+        title,
+        text: panel?.textContent ?? null,
+        saysNoMatches: Boolean(panel?.textContent?.includes("No matches")),
+      };`);
+    await fixtureCall(page, "configure", [
+      { rejectMeStatus: 403, rejectAuthorize: true, hangAuthorize: false },
+    ]);
+    const releaseCount = await fixtureCall(page, "releaseAuthorize");
+    const settle = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().authorizeHeld === 0 && !document.querySelector(".account-card button[data-action='cancel-sign-in']")`,
+      10_000,
+    );
+    rejectedResults = await waitFor(
+      page,
+      `${SEARCH_IDLE} && document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true && !document.querySelector("#search-source-panel")?.textContent.includes("No matches")`,
+      12_000,
+    );
+    released = releaseCount === 1 && settle;
+    await fixtureCall(page, "configure", [
+      { rejectMeStatus: 0, rejectAuthorize: false, hangAuthorize: false },
+    ]);
+    const secondClick = await clickSignInAgain();
+    const signedIn = await waitFor(
+      page,
+      `!document.querySelector(".session-expired-notice") && document.querySelector(".titlebar-status")?.textContent.includes("Connected") === true && ${SEARCH_IDLE} && document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true && !document.querySelector("#search-source-panel")?.textContent.includes("No matches")`,
+      15_000,
+    );
+    const inputValue = await page.evaluate(
+      `return document.querySelector(${q(SEARCH_INPUT)})?.value ?? null;`,
+    );
+    succeeded = secondClick && signedIn && inputValue === "discovery";
+    check(
+      "Sign in again on Search never says No matches and returns the results after cancel or success",
+      opened &&
+        expired &&
+        clicked &&
+        held &&
+        duringReauth?.saysNoMatches === false &&
+        duringReauth.title !== "No matches" &&
+        released &&
+        rejectedResults &&
+        succeeded,
+      {
+        opened,
+        expired,
+        clicked,
+        held,
+        duringReauth,
+        released,
+        rejectedResults,
+        succeeded,
+      },
+    );
+  } finally {
+    await fixtureCall(page, "configure", [
+      { rejectMeStatus: 0, rejectAuthorize: true, hangAuthorize: false },
+    ]);
+    await fixtureCall(page, "releaseAuthorize");
+    await fixtureCall(page, "configure", [{ rejectAuthorize: false }]);
+    await restoreSignedIn(page);
+    await fixtureCall(page, "reset");
+    await emptySearch(page);
+  }
+}
+
 async function searchResults(page, check) {
   await fixtureCall(page, "reset");
   await home(page);
   const overviewReady = await openHash(
     page,
     "#/search?q=discovery",
-    `Boolean(document.querySelector(".search-top-section .search-tile-featured")) && Boolean(document.getElementById("search-albums-heading"))`,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && Boolean(document.querySelector(".search-top-section .search-tile-featured")) && Boolean(document.getElementById("search-albums-heading"))`,
     15_000,
   );
   const snap = await snapshot(page);
@@ -857,7 +1794,7 @@ async function searchResults(page, check) {
   await openHash(
     page,
     "#/search?q=discovery",
-    `Boolean(document.getElementById("search-curators-heading")) && Boolean(document.getElementById("search-stations-heading"))`,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && Boolean(document.getElementById("search-curators-heading")) && Boolean(document.getElementById("search-stations-heading"))`,
     15_000,
   );
   const curatorSection = await page.evaluate(`
@@ -899,7 +1836,7 @@ async function searchResults(page, check) {
     const sourceSearchReady = await openHash(
       page,
       "#/search?q=discovery",
-      `Boolean(document.querySelector('#search-source-tab-catalog')) && Boolean(document.querySelector('.search-results-panel .search-row'))`,
+      `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && Boolean(document.querySelector('#search-source-tab-catalog')) && Boolean(document.querySelector('.search-results-panel .search-row'))`,
       15_000,
     );
     await fixtureCall(page, "configure", [
@@ -1374,7 +2311,7 @@ async function searchMoreFocus(page, check) {
   const ready = await openHash(
     page,
     "#/search?q=discovery",
-    `Boolean(document.querySelector('button[aria-label="See all songs"]'))`,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && Boolean(document.querySelector('button[aria-label="See all songs"]'))`,
     15_000,
   );
   const button = `document.querySelector(".search-see-all-view .search-see-all-more button")`;
@@ -1533,7 +2470,7 @@ async function failedSearch(page, check) {
   const ready = await openHash(
     page,
     "#/search?q=discovery",
-    `Boolean(document.querySelector("#search-source-tab-catalog"))`,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && Boolean(document.querySelector("#search-source-tab-catalog"))`,
     15_000,
   );
   await page.evaluate(
@@ -1541,7 +2478,7 @@ async function failedSearch(page, check) {
   );
   const firstShown = await waitFor(
     page,
-    `document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
+    `${SEARCH_IDLE} && document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
     10_000,
   );
   try {
@@ -1863,7 +2800,7 @@ async function curatorPages(page, check) {
   await home(page);
   await patchMusic(
     page,
-    `if (query?.include === "curator" && String(path).includes("/playlists/pl.discovery-apple-1")) {
+    `if (String(query?.include ?? "").split(",").includes("curator") && String(path).includes("/playlists/pl.discovery-apple-1")) {
       const data = JSON.parse(JSON.stringify(response.data));
       data.data[0].relationships = { ...data.data[0].relationships, curators: undefined, curator: { data: [{ id: "act-fixture-1", type: "activities" }] } };
       response = { ...response, data };
@@ -2661,6 +3598,7 @@ async function externalSignOut(page, check) {
         q(RECENT_KEY) +
         ") ?? '[]').includes('discovery'); } catch { return false; } })() && " +
         "document.querySelector('#search-source-tab-catalog')?.getAttribute('aria-selected') === 'true' && " +
+        "document.querySelector('#search-source-panel')?.getAttribute('aria-busy') !== 'true' && " +
         "Boolean(document.querySelector('.search-top-section .search-tile-featured'))",
       15_000,
     );
@@ -2780,11 +3718,9 @@ async function externalSignOut(page, check) {
       `return localStorage.getItem(${q(RECENT_KEY)});`,
     );
     // Signing out through the banner is what runs the local cleanup.
-    const clicked = await clickByText(
-      page,
-      ".session-expired-notice button",
-      "Sign out",
-    );
+    const clicked =
+      (await clickByText(page, ".session-expired-notice button", "Sign out")) &&
+      (await confirmSignOut(page));
     // "#/library" alone is Home; a library section is the real route.
     const signedOut = await openHash(
       page,
@@ -2863,12 +3799,12 @@ async function openEarlierSearch(page) {
   return openHash(
     page,
     "#/search?q=discovery",
-    `document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery" && Boolean(document.querySelector(".search-top-section"))`,
+    `document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery" && ${SEARCH_IDLE} && Boolean(document.querySelector(".search-top-section"))`,
     15_000,
   );
 }
 
-const BACK_ON_EARLIER = `location.hash === "#/search?q=discovery" && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery"`;
+const BACK_ON_EARLIER = `location.hash === "#/search?q=discovery" && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery" && ${SEARCH_IDLE}`;
 
 async function goBack(page) {
   await page.evaluate("history.back(); return true;");
@@ -2907,7 +3843,7 @@ async function appleLinks(page, check) {
         name: "album with a song",
         link: "https://music.apple.com/us/album/fixture-album/1440857782?i=1440857790&l=en-GB#top",
         inputType: "insertFromPaste",
-        hash: "#/album/1440857782?source=catalog",
+        hash: "#/album/1440857782?source=catalog&song=1440857790",
         read: "/v1/catalog/us/albums/1440857782",
       },
       {
@@ -3073,16 +4009,17 @@ async function appleLinks(page, check) {
 
     await openEarlierSearch(page);
     await putInSearch(page, songLink);
+    const songHash = "#/album/cat-album-1?source=catalog&song=1700000001";
     const songOpened = await waitFor(
       page,
-      `${at("#/album/cat-album-1?source=catalog")} && ${heroIs("Fixture Album")}`,
+      `${at(songHash)} && ${heroIs("Fixture Album")}`,
       10_000,
     );
     const songBack = await goBack(page);
     check(
-      "a pasted song link opens the song's album, and Back returns to the earlier search",
+      "a pasted song link opens the song's album with its song, and Back returns to the earlier search",
       songOpened && songBack,
-      { songOpened, songBack },
+      { songOpened, songBack, songHash },
     );
 
     await dismissToasts(page);
@@ -3119,17 +4056,26 @@ async function appleLinks(page, check) {
       if (equivalent === "1700000098") return { data: { data: [{ id: "1700000001", type: "songs" }] } };`,
     );
     const foreign = [];
-    for (const [name, link] of [
-      ["album", "https://music.apple.com/jp/album/fixture-album/1440857791"],
-      ["song", "https://music.apple.com/jp/song/fixture-song/1700000098"],
+    for (const [name, link, hash] of [
+      [
+        "album",
+        "https://music.apple.com/jp/album/fixture-album/1440857791",
+        albumHash("cat-album-1"),
+      ],
+      [
+        "song",
+        "https://music.apple.com/jp/song/fixture-song/1700000098",
+        `${albumHash("cat-album-1")}&song=1700000098`,
+      ],
     ]) {
       await dismissToasts(page);
       await openEarlierSearch(page);
       await putInSearch(page, link, "insertFromPaste");
-      const opened = await waitFor(page, at(albumHash("cat-album-1")), 8000);
+      const opened = await waitFor(page, at(hash), 8000);
       foreign.push({
         name,
         opened,
+        expected: hash,
         hash: await page.evaluate("return location.hash;"),
       });
     }
@@ -3139,6 +4085,82 @@ async function appleLinks(page, check) {
       foreign.every((item) => item.opened),
       foreign,
     );
+
+    await dismissToasts(page);
+    await openEarlierSearch(page);
+    await answerMusic(
+      page,
+      `const route = String(path).split("?")[0];
+      if (route === "/v1/catalog/us/albums/1440857790" || route === "/v1/catalog/us/albums/1440857790/tracks") {
+        const tracks = route.endsWith("/tracks");
+        const response = await real.call(
+          api,
+          tracks
+            ? "/v1/catalog/us/albums/album-polish/tracks"
+            : "/v1/catalog/us/albums/album-polish",
+          query,
+          options,
+        );
+        const data = JSON.parse(JSON.stringify(response.data));
+        if (tracks) {
+          const track = data.data?.[3];
+          if (track) {
+            track.id = "1440857791";
+            track.attributes.playParams = {
+              id: "1440857791",
+              kind: "song",
+              catalogId: "1440857791",
+            };
+          }
+        } else if (data.data?.[0]) {
+          data.data[0].id = "1440857790";
+          if (data.data[0].relationships) {
+            delete data.data[0].relationships.tracks;
+          }
+        }
+        return { ...response, data };
+      }`,
+    );
+    const revealMark = (await snapshot(page)).transitions.length;
+    try {
+      await putInSearch(
+        page,
+        "https://music.apple.com/us/album/fixture-album/1440857790?i=1440857791",
+      );
+      const linkHash = "#/album/1440857790?source=catalog&song=1440857791";
+      const opened = await waitFor(page, at(linkHash), 8000);
+      const revealed = await waitFor(
+        page,
+        `document.querySelector('.library-track-list [data-context-id="1440857791"]')
+          ?.closest(".song-row-shell")?.getAttribute("data-revealed") === "true"`,
+        12_000,
+      );
+      const revealedState = await page.evaluate(`
+        const shell = document.querySelector('.library-track-list [data-context-id="1440857791"]')?.closest(".song-row-shell");
+        const row = shell?.closest("li");
+        const view = document.querySelector(".content-scroll")?.getBoundingClientRect();
+        const box = row?.getBoundingClientRect();
+        return {
+          marked: shell?.classList.contains("is-revealed") ?? false,
+          inView: Boolean(box && view && box.top < view.bottom && box.bottom > view.top),
+          activeTag: document.activeElement?.tagName ?? null,
+        };`);
+      const playing = (await snapshot(page)).transitions
+        .slice(revealMark)
+        .some((item) => ["play", "selectIndex"].includes(item.type));
+      check(
+        "a pasted album link names its song, and the album reveals and marks that row without playing",
+        opened &&
+          revealed &&
+          revealedState.marked &&
+          revealedState.inView &&
+          revealedState.activeTag === "H1" &&
+          !playing,
+        { opened, revealed, revealedState, playing },
+      );
+    } finally {
+      await unpatchMusic(page);
+    }
 
     await dismissToasts(page);
     await openEarlierSearch(page);
@@ -3658,7 +4680,7 @@ async function searchReads(page, check) {
     await typeInto(page, SEARCH_INPUT, "discovery");
     const second = await waitFor(
       page,
-      `${panel}?.includes("Discovery Search Song 1") === true`,
+      `${SEARCH_IDLE} && ${panel}?.includes("Discovery Search Song 1") === true`,
       10_000,
     );
     // Past the pause before the old term's retry.
@@ -3807,7 +4829,7 @@ async function searchBeforeStart(page, check) {
     );
     const results = await waitFor(
       page,
-      `document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
+      `${SEARCH_IDLE} && document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
       20_000,
     );
     check(
@@ -3850,7 +4872,7 @@ async function searchThenSignIn(page, check) {
     );
     const results = await waitFor(
       page,
-      `document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
+      `${SEARCH_IDLE} && document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
       15_000,
     );
     check(
@@ -4246,7 +5268,7 @@ async function markedCards(page, check) {
     await openHash(
       page,
       "#/search?q=discovery%20explicit",
-      `Boolean(document.querySelector(${q(searchCards)}))`,
+      `location.hash === "#/search?q=discovery%20explicit" && ${SEARCH_IDLE} && Boolean(window.__ARLET_E2E_MARKED__?.search) && Boolean(document.querySelector(${q(searchCards)}))`,
       15_000,
     );
     const search = await marksIn(searchCards, "search");
@@ -4344,6 +5366,27 @@ export async function runDiscovery({ page, check, dataDir }) {
   await group(check, "suggestion pick", () =>
     searchSuggestionPick(page, check),
   );
+  await group(check, "song suggestion pick", () =>
+    searchSongSuggestionPick(page, check),
+  );
+  await group(check, "library search paging", () =>
+    librarySearchPaging(page, check),
+  );
+  await group(check, "recent search saves", () =>
+    recentSearchOpens(page, check),
+  );
+  await group(check, "recent search scroll", () =>
+    recentSearchScroll(page, check),
+  );
+  await group(check, "search history back", () =>
+    searchHistoryBack(page, check),
+  );
+  await group(check, "search stale results", () =>
+    searchStaleResults(page, check),
+  );
+  await group(check, "search sign in again", () =>
+    searchSignInAgain(page, check),
+  );
   // Before the search results check, which opens a curator: the app keeps
   // loaded pages for Back, and these checks count the first reads.
   await group(check, "curator pages", () => curatorPages(page, check));
@@ -4391,4 +5434,5 @@ export async function runDiscovery({ page, check, dataDir }) {
   );
   // Last: it signs out, and restores the account in its finally block.
   await group(check, "external sign-out", () => externalSignOut(page, check));
+  await restoreVolume(page, dataDir);
 }

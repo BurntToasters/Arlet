@@ -6,7 +6,7 @@ import {
   syncMusicKitQueue,
 } from "../musickit/player.ts";
 import { normalizeTrack } from "../musickit/normalize.ts";
-import type { Track } from "../domain/music.ts";
+import { isSameTrack, type Track } from "../domain/music.ts";
 import {
   findRestrictedDrops,
   restrictedSkipNotice,
@@ -64,6 +64,94 @@ function keptInsertedSongs(
     kept: inserted.filter((_, index) => !newDropped.has(index)),
     dropped: newDropped.size,
   };
+}
+
+/** Positions of autoplay songs in a raw provider queue snapshot. */
+function providerAutoplayPositions(
+  instance: MusicKit.MusicKitInstance,
+  items: readonly MusicKit.MediaItem[],
+): Set<number> {
+  const positions = new Set<number>();
+  const raw = items as readonly unknown[];
+  raw.forEach((item, position) => {
+    if ((item as Record<string, unknown> | null)?.isAutoplay === true) {
+      positions.add(position);
+    }
+  });
+  const queue = (
+    instance as unknown as {
+      queue?: { autoplayItems?: unknown; items?: unknown };
+    }
+  ).queue;
+  const autoplay = Array.isArray(queue?.autoplayItems)
+    ? queue.autoplayItems
+    : [];
+  if (autoplay.length === 0) return positions;
+  const autoplaySet = new Set<unknown>(autoplay);
+  if (raw.some((item) => autoplaySet.has(item))) {
+    raw.forEach((item, position) => {
+      if (autoplaySet.has(item)) positions.add(position);
+    });
+    return positions;
+  }
+  const listed = Array.isArray(queue?.items) ? queue.items : [];
+  if (listed.length !== raw.length) return positions;
+  listed.forEach((item, position) => {
+    if (autoplaySet.has(item)) positions.add(position);
+  });
+  return positions;
+}
+
+/**
+ * Locates the contiguous rows an insert added in the provider queue, using the
+ * queue from before the call when it is available. Undefined when the rows
+ * cannot be placed unambiguously.
+ */
+function findInsertedRows(
+  before: readonly Track[] | undefined,
+  beforeIndex: number | undefined,
+  after: readonly Track[],
+  kept: readonly Track[],
+): { start: number; end: number } | undefined {
+  if (!kept.length) return undefined;
+  const starts: number[] = [];
+  const matchesFrom = (start: number): boolean => {
+    if (start < 0 || start + kept.length > after.length) return false;
+    for (let index = 0; index < kept.length; index += 1) {
+      if (!isSameTrack(kept[index], after[start + index])) return false;
+    }
+    return true;
+  };
+  if (before && after.length === before.length + kept.length) {
+    const matchesDiff = (start: number): boolean => {
+      if (!matchesFrom(start)) return false;
+      for (let index = 0; index < before.length; index += 1) {
+        const at = index < start ? index : index + kept.length;
+        if (!after[at] || !isSameTrack(before[index], after[at])) return false;
+      }
+      return true;
+    };
+    if (beforeIndex !== undefined && matchesDiff(beforeIndex + 1)) {
+      return {
+        start: beforeIndex + 1,
+        end: beforeIndex + 1 + kept.length,
+      };
+    }
+    for (let start = 0; start <= before.length; start += 1) {
+      if (matchesDiff(start)) starts.push(start);
+    }
+    const found = starts.length === 1 ? starts[0] : undefined;
+    return found === undefined
+      ? undefined
+      : { start: found, end: found + kept.length };
+  }
+  for (let start = 0; start + kept.length <= after.length; start += 1) {
+    if (matchesFrom(start)) starts.push(start);
+  }
+  const found = starts.length === 1 ? starts[0] : undefined;
+  return found === undefined
+    ? undefined
+    : { start: found, end: found + kept.length };
 }
 
 /** Shown when a station is playing; MusicKit has no queue to insert into. */
@@ -157,6 +245,15 @@ export function createQueueInsert(
     const setupCurrent = (): boolean =>
       context.session.queueSetupGeneration === setupGeneration;
     const current = (): boolean => isCurrent() && setupCurrent();
+    const notifyAdded = (count: number): void => {
+      if (options.quiet || options.duringSetup || getState().ui.queueOpen) {
+        return;
+      }
+      if (count <= 0) return;
+      reportNotice(
+        `Added ${count} ${count === 1 ? "song" : "songs"} to Playing Next.`,
+      );
+    };
     const currentQueue = getState().playback.queue;
     const currentIndex = getState().playback.queueIndex;
     if (currentQueue.length === 0) {
@@ -184,6 +281,7 @@ export function createQueueInsert(
       playLast(requestedTracks)
     ) {
       options.added?.(requestedTracks);
+      notifyAdded(requestedTracks.length);
       return requestedTracks;
     }
     // One insert into MusicKit's queue is limited; a parked queue is not in it.
@@ -199,13 +297,46 @@ export function createQueueInsert(
     const instance = restoring
       ? undefined
       : (requireMusic() as unknown as Record<string, unknown>);
-    const insert = instance?.[method];
-    if (instance && typeof insert !== "function") {
-      throw new Error(
-        method === "playNext"
-          ? "Play next is not available right now."
-          : "Play later is not available right now.",
-      );
+    const providerBefore = instance
+      ? readMusicKitQueue(instance as unknown as MusicKit.MusicKitInstance)
+      : undefined;
+    const autoplayPlaying = beforeQueue[snapshotIndex]?.autoplay === true;
+    const autoplayPlayLater = method === "playLater" && autoplayPlaying;
+    let lastUpcomingUser = -1;
+    if (autoplayPlayLater) {
+      for (
+        let position = snapshotIndex + 1;
+        position < beforeQueue.length;
+        position += 1
+      ) {
+        if (!beforeQueue[position]?.autoplay) lastUpcomingUser = position;
+      }
+    }
+    const insertAfterUser = autoplayPlayLater && lastUpcomingUser >= 0;
+    const queueSplice = instance
+      ? (instance.queue as { splice?: unknown } | undefined)?.splice
+      : undefined;
+    const moveAfterUser = insertAfterUser && typeof queueSplice === "function";
+    const providerMethod = autoplayPlayLater ? "playNext" : method;
+    const callProvider = async (
+      queueOptions: MusicKit.QueueOptions,
+    ): Promise<void> => {
+      if (!instance) return;
+      await (
+        instance[providerMethod] as (
+          options: MusicKit.QueueOptions,
+        ) => Promise<void>
+      ).call(instance, queueOptions);
+    };
+    if (instance) {
+      const needed = typeof instance[providerMethod] === "function";
+      if (!needed) {
+        throw new Error(
+          method === "playNext"
+            ? "Play next is not available right now."
+            : "Play later is not available right now.",
+        );
+      }
     }
     const byId = typeof tracks[0] === "string";
     // One unavailable song would otherwise reject the whole insertion.
@@ -214,16 +345,12 @@ export function createQueueInsert(
       resolved = await withResolvableTracks(
         requestedTracks,
         async (attempt) => {
-          if (!instance || typeof insert !== "function") return;
+          if (!instance) return;
           // The owner may have changed while this insertion was waiting.
           if (!current()) {
             throw new Error("Queue request is no longer current.");
           }
-          const run = (queueOptions: MusicKit.QueueOptions): Promise<void> =>
-            (insert as (options: MusicKit.QueueOptions) => Promise<void>).call(
-              instance,
-              queueOptions,
-            );
+          const run = callProvider;
           const attemptTracks = attempt.map((entry) => entry.track);
           if (
             getState().settings.explicitContent === "clean" &&
@@ -310,13 +437,88 @@ export function createQueueInsert(
       );
       if (!options.quiet) reportNotice(restrictedSkipNotice(count));
     }
+    let movedAfterUser = false;
+    if (moveAfterUser && instance && kept.length > 0) {
+      try {
+        const providerQueue = instance.queue as {
+          splice: (
+            start: number,
+            deleteCount: number,
+            items?: unknown[],
+          ) => Promise<unknown>;
+        };
+        const currentQueue = readMusicKitQueue(
+          instance as unknown as MusicKit.MusicKitInstance,
+        );
+        if (currentQueue) {
+          const beforeTracks = providerBefore?.items.map(normalizeTrack);
+          const afterTracks = currentQueue.items.map(normalizeTrack);
+          const autoplayPositions = providerAutoplayPositions(
+            instance as unknown as MusicKit.MusicKitInstance,
+            currentQueue.items,
+          );
+          const block = findInsertedRows(
+            beforeTracks,
+            providerBefore?.index,
+            afterTracks,
+            kept,
+          );
+          if (
+            block &&
+            (currentQueue.index < block.start ||
+              currentQueue.index >= block.end)
+          ) {
+            let lastUser = -1;
+            for (
+              let position = currentQueue.index + 1;
+              position < afterTracks.length;
+              position += 1
+            ) {
+              if (position >= block.start && position < block.end) continue;
+              if (!autoplayPositions.has(position)) lastUser = position;
+            }
+            if (lastUser < block.start) {
+              movedAfterUser = true;
+            } else {
+              const removed = await providerQueue.splice(
+                block.start,
+                kept.length,
+              );
+              if (Array.isArray(removed) && removed.length > 0) {
+                const target =
+                  block.start <= lastUser
+                    ? lastUser - removed.length
+                    : lastUser;
+                await providerQueue.splice(target + 1, 0, removed);
+                movedAfterUser = true;
+              }
+            }
+          }
+        }
+      } catch (error) {
+        log(
+          `Moving Play later songs ahead of Autoplay failed: ${errorMessage(error)}`,
+        );
+      }
+    }
+    const placement = !autoplayPlayLater
+      ? "playLater"
+      : insertAfterUser
+        ? movedAfterUser || !instance
+          ? "afterUser"
+          : "next"
+        : "next";
     const expectedQueue = [...beforeQueue];
     let expectedIndex = snapshotIndex;
-    if (method === "playNext") {
+    if (placement === "next") {
+      expectedQueue.splice(snapshotIndex + 1, 0, ...kept);
+    } else if (placement === "afterUser") {
+      expectedQueue.splice(lastUpcomingUser + 1, 0, ...kept);
+    } else if (method === "playNext") {
       expectedQueue.splice(snapshotIndex + 1, 0, ...kept);
     } else {
       // MusicKit's playLater lands before the autoplay songs, not at the end.
-      const at = appendTargetIndex(beforeQueue);
+      const at = appendTargetIndex(beforeQueue, snapshotIndex);
       expectedQueue.splice(at, 0, ...kept);
       // Songs inserted at or before the playing song move it along.
       if (at <= snapshotIndex) expectedIndex += kept.length;
@@ -324,6 +526,7 @@ export function createQueueInsert(
     if (!instance) {
       setQueue(expectedQueue, expectedIndex);
       options.added?.(kept);
+      notifyAdded(kept.length);
       return kept;
     }
     // A replaced queue or a moved selection happened during the await. It is
@@ -351,11 +554,14 @@ export function createQueueInsert(
     if (over.length > 0) {
       if (method === "playLater") {
         waitLast(over, kept);
+        notifyAdded(total);
       } else if (!options.quiet && kept.length > 0) {
         reportNotice(
           `Added the first ${MAX_QUEUE_LENGTH.toLocaleString()} of ${total.toLocaleString()} songs.`,
         );
       }
+    } else {
+      notifyAdded(kept.length);
     }
     return kept;
   };

@@ -21,7 +21,8 @@ export type Route =
   /** `all` is the group whose "See all" list is open. */
   | { kind: "search"; query: string; all?: PagedSearchGroupKind }
   | { kind: "library"; section: LibrarySection }
-  | { kind: "album"; id: string; source?: MusicSource }
+  /** `song` names the linked track to reveal in the album. */
+  | { kind: "album"; id: string; source?: MusicSource; song?: string }
   | { kind: "artist"; id: string; source?: MusicSource }
   | { kind: "playlist"; id: string; source?: MusicSource }
   | { kind: "curator"; id: string; curatorKind: CuratorKind }
@@ -91,11 +92,17 @@ export function parseRoute(hash: string): Route {
     (head === "album" || head === "artist" || head === "playlist") &&
     segments[1]
   ) {
-    const source = new URLSearchParams(queryPart).get("source");
-    if (
-      (head === "album" || head === "artist" || head === "playlist") &&
-      source === "catalog"
-    ) {
+    const params = new URLSearchParams(queryPart);
+    if (head === "album") {
+      const song = params.get("song")?.trim();
+      return {
+        kind: "album",
+        id: segments[1],
+        ...(params.get("source") === "catalog" ? { source: "catalog" } : {}),
+        ...(song ? { song } : {}),
+      };
+    }
+    if (params.get("source") === "catalog") {
       return { kind: head, id: segments[1], source: "catalog" };
     }
     return { kind: head, id: segments[1] };
@@ -142,7 +149,13 @@ export function serializeRoute(route: Route): string {
     }
     case "library":
       return `#/library/${encode(route.section)}`;
-    case "album":
+    case "album": {
+      const query = [
+        ...(route.source === "catalog" ? ["source=catalog"] : []),
+        ...(route.song ? [`song=${encode(route.song)}`] : []),
+      ];
+      return `#/album/${encode(route.id)}${query.length ? `?${query.join("&")}` : ""}`;
+    }
     case "artist":
     case "playlist":
       return route.source === "catalog"

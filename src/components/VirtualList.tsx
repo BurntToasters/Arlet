@@ -68,11 +68,23 @@ export function frameScheduler(callback: () => void): {
 export interface FocusedItem {
   index: number;
   key: string;
+  /** Position of the focused control within the item, in DOM order. */
+  control?: number;
+}
+
+const ITEM_CONTROL = "button, a[href], summary, [tabindex]";
+
+function controlOfItem(item: Element, target: EventTarget | null): number {
+  if (!(target instanceof Element)) return -1;
+  const control = target.closest(ITEM_CONTROL);
+  if (!control || !item.contains(control)) return -1;
+  return Array.from(item.querySelectorAll(ITEM_CONTROL)).indexOf(control);
 }
 
 /**
  * The item holding focus inside `root`, found by its `aria-posinset`, so a
  * virtual list or grid can keep it mounted while it is scrolled out of view.
+ * It also tracks focus before a list turns virtual and the focused control.
  */
 export function useFocusedItem(
   root: RefObject<HTMLElement | null>,
@@ -84,13 +96,25 @@ export function useFocusedItem(
   keyAtRef.current = keyAt;
   useLayoutEffect(() => {
     const element = root.current;
-    if (!virtual || !element) return undefined;
+    if (!element) return undefined;
     const onFocusIn = (event: Event): void => {
-      const item = (event.target as Element).closest("[aria-posinset]");
+      const item = (event.target as Element).closest?.("[aria-posinset]");
       if (!item || !element.contains(item)) return;
       const index = Number(item.getAttribute("aria-posinset")) - 1;
       const key = keyAtRef.current(index);
-      if (key !== undefined) setFocused({ index, key });
+      if (key === undefined) return;
+      const control = controlOfItem(item, event.target);
+      setFocused((current) =>
+        current?.index === index &&
+        current.key === key &&
+        current.control === (control >= 0 ? control : undefined)
+          ? current
+          : {
+              index,
+              key,
+              ...(control >= 0 ? { control } : {}),
+            },
+      );
     };
     const onFocusOut = (event: Event): void => {
       const next = (event as FocusEvent).relatedTarget;
@@ -105,6 +129,7 @@ export function useFocusedItem(
       element.removeEventListener("focusin", onFocusIn);
       element.removeEventListener("focusout", onFocusOut);
     };
+    // `virtual` is part of the signature for callers; tracking starts before.
   }, [root, virtual]);
   return focused;
 }
@@ -134,6 +159,234 @@ export function setPositions(
     element.setAttribute("aria-setsize", String(total));
     element.setAttribute("aria-posinset", String((indices[at] ?? at) + 1));
   }
+}
+
+const SONG_LIST = "ol.library-track-list";
+const ROW_CONTROL = "button, a[href], summary";
+const pendingRowFocus = new WeakMap<HTMLElement, number>();
+
+function songLists(panel: HTMLElement): HTMLElement[] {
+  return Array.from(panel.querySelectorAll<HTMLElement>(SONG_LIST)).filter(
+    (list) => list.querySelector(":scope > li:not([aria-hidden])") !== null,
+  );
+}
+
+function rowItems(list: HTMLElement): HTMLElement[] {
+  return Array.from(
+    list.querySelectorAll<HTMLElement>(":scope > li:not([aria-hidden])"),
+  );
+}
+
+function rowCountOf(list: HTMLElement): number {
+  const size = Number(rowItems(list)[0]?.getAttribute("aria-setsize"));
+  return Number.isInteger(size) && size > 0 ? size : rowItems(list).length;
+}
+
+function rowAt(list: HTMLElement, index: number): HTMLElement | undefined {
+  const rows = rowItems(list);
+  return (
+    rows.find(
+      (row) => Number(row.getAttribute("aria-posinset")) === index + 1,
+    ) ?? rows[index]
+  );
+}
+
+function rowHeightOf(list: HTMLElement): number {
+  const row = rowItems(list)[0];
+  return row && row.offsetHeight > 0 ? row.offsetHeight : 65;
+}
+
+function rowControl(row: HTMLElement, role: string): HTMLElement | undefined {
+  const preferred = row.querySelector<HTMLElement>(
+    `[data-row-control="${role}"]`,
+  );
+  if (preferred && !preferred.matches(":disabled")) return preferred;
+  return Array.from(row.querySelectorAll<HTMLElement>(ROW_CONTROL)).find(
+    (control) => !control.matches(":disabled"),
+  );
+}
+
+function rowPlayable(row: HTMLElement): boolean {
+  const play = row.querySelector<HTMLElement>("[data-row-play]");
+  return Boolean(play && !play.matches(":disabled"));
+}
+
+function scrollRowIntoView(list: HTMLElement, index: number): void {
+  const scroller = scrollParent(list, ".content-scroll");
+  if (!scroller) return;
+  const view = scroller.getBoundingClientRect();
+  const row = rowAt(list, index);
+  let top: number;
+  let bottom: number;
+  if (row) {
+    const rect = row.getBoundingClientRect();
+    top = rect.top;
+    bottom = rect.bottom;
+  } else {
+    const height = rowHeightOf(list);
+    top = list.getBoundingClientRect().top + index * height;
+    bottom = top + height;
+  }
+  const margin = 8;
+  if (top < view.top + margin) {
+    scroller.scrollTop += top - (view.top + margin);
+  } else if (bottom > view.bottom - margin) {
+    scroller.scrollTop += bottom - (view.bottom - margin);
+  }
+}
+
+interface RowSpot {
+  list: HTMLElement;
+  index: number;
+}
+
+function locateRow(
+  lists: readonly HTMLElement[],
+  counts: readonly number[],
+  position: number,
+): RowSpot | undefined {
+  let offset = 0;
+  for (let index = 0; index < lists.length; index += 1) {
+    const list = lists[index];
+    const count = counts[index] ?? 0;
+    if (!list) return undefined;
+    if (position < offset + count) {
+      return { list, index: position - offset };
+    }
+    offset += count;
+  }
+  return undefined;
+}
+
+function seekSongRow(
+  panel: HTMLElement,
+  lists: readonly HTMLElement[],
+  counts: readonly number[],
+  start: number,
+  direction: 1 | -1,
+  role: string,
+): void {
+  const total = counts.reduce((sum, count) => sum + count, 0);
+  const token = (pendingRowFocus.get(panel) ?? 0) + 1;
+  pendingRowFocus.set(panel, token);
+  const scan = (position: number, attempt: number): void => {
+    if (pendingRowFocus.get(panel) !== token) return;
+    if (position < 0 || position >= total) return;
+    const spot = locateRow(lists, counts, position);
+    if (!spot) return;
+    const mounted = rowAt(spot.list, spot.index);
+    if (!mounted) {
+      if (attempt >= 24) return;
+      scrollRowIntoView(spot.list, spot.index);
+      window.setTimeout(() => scan(position, attempt + 1), 16);
+      return;
+    }
+    if (!rowPlayable(mounted)) {
+      scan(position + direction, 0);
+      return;
+    }
+    scrollRowIntoView(spot.list, spot.index);
+    rowControl(mounted, role)?.focus({ preventScroll: true });
+  };
+  scan(start, 0);
+}
+
+/**
+ * Keyboard movement inside the song lists of one panel: Up and Down move to
+ * the same control in the next playable row, Home and End to the ends, and
+ * Left and Right between the controls of the focused row. Returns true when
+ * the key was used.
+ */
+export function moveSongRowFocus(
+  panel: HTMLElement,
+  event: KeyboardEvent,
+): boolean {
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey
+  ) {
+    return false;
+  }
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || !panel.contains(active)) {
+    return false;
+  }
+  const row = active.closest<HTMLElement>("li");
+  if (!row) return false;
+  if (
+    row.closest(SONG_LIST) === null ||
+    row.getAttribute("aria-hidden") === "true"
+  ) {
+    return false;
+  }
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    const control = active.closest<HTMLElement>(ROW_CONTROL);
+    if (!control) return false;
+    const controls = Array.from(
+      row.querySelectorAll<HTMLElement>(ROW_CONTROL),
+    ).filter((node) => !node.matches(":disabled"));
+    const at = controls.indexOf(control);
+    if (at < 0) return false;
+    const next = controls[at + (event.key === "ArrowRight" ? 1 : -1)];
+    if (next) next.focus({ preventScroll: true });
+    return true;
+  }
+  if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+    return false;
+  }
+  const lists = songLists(panel);
+  if (!lists.length) return false;
+  const list = row.parentElement;
+  const listIndex = list ? lists.indexOf(list as HTMLElement) : -1;
+  if (listIndex < 0) return false;
+  const counts = lists.map(rowCountOf);
+  const total = counts.reduce((sum, count) => sum + count, 0);
+  if (total === 0) return false;
+  const posinset = Number(row.getAttribute("aria-posinset")) - 1;
+  const inList =
+    Number.isInteger(posinset) && posinset >= 0
+      ? posinset
+      : rowItems(list as HTMLElement).indexOf(row);
+  const base = counts
+    .slice(0, listIndex)
+    .reduce((sum, count) => sum + count, 0);
+  const current = base + inList;
+  let target: number;
+  let direction: 1 | -1;
+  if (event.key === "ArrowDown") {
+    target = current + 1;
+    direction = 1;
+  } else if (event.key === "ArrowUp") {
+    target = current - 1;
+    direction = -1;
+  } else if (event.key === "Home") {
+    target = 0;
+    direction = 1;
+  } else {
+    target = total - 1;
+    direction = -1;
+  }
+  if (target < 0 || target >= total) return true;
+  const role =
+    active
+      .closest<HTMLElement>("[data-row-control]")
+      ?.getAttribute("data-row-control") ?? "play";
+  seekSongRow(panel, lists, counts, target, direction, role);
+  return true;
+}
+
+/** Focuses the first playable row of the panel, scrolling it in if needed. */
+export function focusFirstSongRow(panel: HTMLElement): boolean {
+  const lists = songLists(panel);
+  if (!lists.length) return false;
+  const counts = lists.map(rowCountOf);
+  if (counts.reduce((sum, count) => sum + count, 0) === 0) return false;
+  seekSongRow(panel, lists, counts, 0, 1, "play");
+  return true;
 }
 
 /**
@@ -245,16 +498,21 @@ export function VirtualList<T>({
     const list = listRef.current;
     const scroller = list ? scrollParent(list, scrollParentSelector) : null;
     if (!list || !scroller || scroller === list) return;
-    const row = list.querySelector<HTMLElement>(
-      ":scope > li:not([aria-hidden])",
-    );
-    const height = row && row.offsetHeight > 0 ? row.offsetHeight : rowHeight;
-    // The list's offset inside the scroller, so the row lands at its top edge.
-    const listTop =
-      list.getBoundingClientRect().top -
-      scroller.getBoundingClientRect().top +
-      scroller.scrollTop;
-    scroller.scrollTop = listTop + revealIndex * height;
+    const index = revealIndex;
+    // Runs after the page's own layout effect has reset a new page to the top.
+    queueMicrotask(() => {
+      if (!list.isConnected) return;
+      const row = list.querySelector<HTMLElement>(
+        ":scope > li:not([aria-hidden])",
+      );
+      const height = row && row.offsetHeight > 0 ? row.offsetHeight : rowHeight;
+      // The list's offset inside the scroller, so the row lands at its top edge.
+      const listTop =
+        list.getBoundingClientRect().top -
+        scroller.getBoundingClientRect().top +
+        scroller.scrollTop;
+      scroller.scrollTop = listTop + index * height;
+    });
   }, [revealIndex, rowHeight, scrollParentSelector]);
 
   const rows: ComponentChildren[] = [];

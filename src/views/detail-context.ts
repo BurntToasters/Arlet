@@ -1,3 +1,4 @@
+import { serializeContextRefs } from "../components/context-refs.ts";
 import type { MusicSource } from "../domain/music.ts";
 import type { ResourceLike } from "./LibraryView.tsx";
 
@@ -21,13 +22,23 @@ export function detailContext(
   resource: ResourceLike,
   kind: "album" | "artist" | "playlist",
 ): Record<string, string> {
+  const artistRefs = kind === "album" ? resource.artistRefs : undefined;
   return {
     "data-context-kind": kind,
     "data-context-id": resource.id,
     "data-context-title": resource.title,
+    ...(resource.artistName
+      ? { "data-context-artist": resource.artistName }
+      : {}),
     "data-context-route-kind": kind,
+    ...(resource.catalogId
+      ? { "data-context-catalog-id": resource.catalogId }
+      : {}),
     ...(resourceSource(resource)
       ? { "data-context-source": resourceSource(resource) as string }
+      : {}),
+    ...(artistRefs?.length
+      ? { "data-context-artist-refs": serializeContextRefs(artistRefs) }
       : {}),
     // The menu's "Copy Apple Music link" reads this; it validates the URL.
     ...(resource.catalogUrl

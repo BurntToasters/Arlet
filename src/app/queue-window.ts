@@ -51,6 +51,24 @@ export function nearestTrackIndex(
   return nearest;
 }
 
+/** The ID MusicKit keys its queue by; it keeps one copy per ID in one call. */
+export function queueTrackId(track: Pick<Track, "id" | "catalogId">): string {
+  return track.catalogId ?? track.id;
+}
+
+/** First position whose queue ID appeared earlier, or length when unique. */
+export function firstRepeatedQueueIndex(tracks: readonly Track[]): number {
+  const seen = new Set<string>();
+  for (let index = 0; index < tracks.length; index += 1) {
+    const track = tracks[index];
+    if (!track) continue;
+    const id = queueTrackId(track);
+    if (seen.has(id)) return index;
+    seen.add(id);
+  }
+  return tracks.length;
+}
+
 /** Uniform random index in [0, length) from the platform CSPRNG. */
 export function randomIndex(length: number): number {
   // Values past the last whole multiple of `length` are redrawn, so the
@@ -89,6 +107,10 @@ export interface PlayOptions {
   sameList?: boolean;
   /** Keeps the collection's own order, so Shuffle off can still return to it. */
   keepCollection?: boolean;
+  /** Collection to store for a rebuilt list whose tracks are not the collection. */
+  collection?: readonly Track[];
+  /** True while later pages are still being loaded for this list. */
+  pagesPending?: boolean;
   /** Position to continue the chosen song from. */
   resumeSeconds?: number;
   /**
@@ -115,27 +137,50 @@ export function startWindow(
   const shuffle = shuffled && !options.keepOrder;
   // A short list goes to MusicKit whole and in order: MusicKit shuffles it
   // with the chosen song first (`startWith`), and turning shuffle off then
-  // restores the playlist order.
+  // restores the playlist order. Repeated IDs go later, after setQueue.
   if (shuffle && tracks.length <= SHUFFLE_IN_ORDER_LIMIT) {
-    return { history: [], batch: [...tracks], startIndex, rest: [] };
+    const batch: Track[] = [];
+    const rest: Track[] = [];
+    const seen = new Set<string>();
+    for (const track of tracks) {
+      const id = queueTrackId(track);
+      if (seen.has(id)) rest.push(track);
+      else {
+        seen.add(id);
+        batch.push(track);
+      }
+    }
+    const chosenId = queueTrackId(chosen);
+    return {
+      history: [],
+      batch,
+      startIndex: Math.max(
+        0,
+        batch.findIndex((track) => queueTrackId(track) === chosenId),
+      ),
+      rest,
+    };
   }
   if (shuffle) {
     const others = shuffledCopy(
       tracks.filter((_, index) => index !== startIndex),
     );
-    const take = FIRST_BATCH_LENGTH - 1;
+    const ordered = [chosen, ...others];
+    const take = Math.min(FIRST_BATCH_LENGTH, firstRepeatedQueueIndex(ordered));
     return {
       history: [],
-      batch: [chosen, ...others.slice(0, take)],
+      batch: ordered.slice(0, take),
       startIndex: 0,
-      rest: others.slice(take),
+      rest: ordered.slice(take),
     };
   }
+  const remaining = tracks.slice(startIndex);
+  const take = Math.min(FIRST_BATCH_LENGTH, firstRepeatedQueueIndex(remaining));
   return {
     history: tracks.slice(0, startIndex),
-    batch: tracks.slice(startIndex, startIndex + FIRST_BATCH_LENGTH),
+    batch: remaining.slice(0, take),
     startIndex: 0,
-    rest: tracks.slice(startIndex + FIRST_BATCH_LENGTH),
+    rest: remaining.slice(take),
   };
 }
 
@@ -161,10 +206,17 @@ export function withoutUpcomingAutoplay(
   );
 }
 
-/** Index of the first autoplay song, or the queue length when there is none. */
-export function appendTargetIndex(queue: readonly Track[]): number {
+/**
+ * Where MusicKit appends a playLater song: before the first autoplay song
+ * only while the current song is before it, else at the queue's end.
+ */
+export function appendTargetIndex(
+  queue: readonly Track[],
+  position = -1,
+): number {
   const first = queue.findIndex((track) => track.autoplay === true);
-  return first < 0 ? queue.length : first;
+  if (first < 0) return queue.length;
+  return position >= 0 && position < first ? first : queue.length;
 }
 
 /** Index of the last song the user queued, or -1 when there is none. */

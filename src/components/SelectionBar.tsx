@@ -25,7 +25,17 @@ export function SelectionBar({
   const controller = useAppController();
   if (tracks.length < 2) return null;
   return (
-    <div className="selection-bar" role="toolbar" aria-label="Selected songs">
+    <div
+      className="selection-bar"
+      role="toolbar"
+      aria-label="Selected songs"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        onClear();
+      }}
+    >
       <span
         className="selection-count"
         role="status"

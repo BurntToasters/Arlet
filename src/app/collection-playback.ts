@@ -4,7 +4,9 @@ import { readPlaybackModes } from "../musickit/player.ts";
 import { resolveCleanTracks } from "../musickit/catalog.ts";
 import { LIBRARY_PAGE_LIMIT } from "../musickit/library.ts";
 import { CATALOG_TRACK_PAGE_LIMIT } from "../musickit/library-pages.ts";
+import { reportNotice } from "../components/action-errors.ts";
 import type { LibraryLoader } from "./library-loader.ts";
+import { REFILL_RETRY_DELAYS_MS } from "./queue-continuation.ts";
 import {
   FIRST_BATCH_LENGTH,
   nearestTrackIndex,
@@ -47,6 +49,11 @@ export interface PlayTiming {
   steps: string[];
 }
 
+export interface LibrarySongsPlayOptions {
+  trackId?: string;
+  shuffle?: boolean;
+}
+
 export interface CollectionPlayOptions {
   shuffle?: boolean;
   /**
@@ -64,6 +71,15 @@ export interface CollectionPlayOptions {
 const trackPageLimit = (source: MusicSource): number =>
   source === "catalog" ? CATALOG_TRACK_PAGE_LIMIT : LIBRARY_PAGE_LIMIT;
 
+/** A repeated cursor ends the list for good, so it is not retried. */
+class RepeatedPageError extends Error {}
+
+/** One collection's remaining pages, read in order. */
+interface TrackPager {
+  readonly done: boolean;
+  next(): Promise<Track[]>;
+}
+
 /**
  * Reads a playlist or album one page at a time, refusing a repeated cursor.
  * Unless the `whole` list is needed first, page one stays small so audio
@@ -75,7 +91,7 @@ function createTrackPager(
   source: MusicSource,
   client: ReturnType<LibraryLoader["requireLibrary"]>,
   whole: boolean,
-) {
+): TrackPager {
   const cursors = new Set<string>();
   let cursor: string | undefined;
   let done = false;
@@ -93,7 +109,46 @@ function createTrackPager(
       cursor = page.next;
       if (!cursor) done = true;
       else if (cursors.has(cursor)) {
-        throw new Error(`Apple Music returned a repeated ${kind} page.`);
+        throw new RepeatedPageError(
+          `Apple Music returned a repeated ${kind} page.`,
+        );
+      } else cursors.add(cursor);
+      return page.items;
+    },
+  };
+}
+
+/**
+ * Reads the Library > Songs pages after the loaded ones, starting at the
+ * section's next cursor. No cursor means the section is already complete.
+ */
+function createLibrarySongsPager(
+  client: ReturnType<LibraryLoader["requireLibrary"]>,
+  firstCursor: string | undefined,
+): TrackPager {
+  const cursors = new Set<string>();
+  let cursor = firstCursor;
+  let done = !cursor;
+  if (cursor) cursors.add(cursor);
+  return {
+    get done(): boolean {
+      return done;
+    },
+    async next(): Promise<Track[]> {
+      if (!cursor) {
+        done = true;
+        return [];
+      }
+      const page = await client.getSongs({
+        cursor,
+        limit: LIBRARY_PAGE_LIMIT,
+      });
+      cursor = page.next;
+      if (!cursor) done = true;
+      else if (cursors.has(cursor)) {
+        throw new RepeatedPageError(
+          "Apple Music returned a repeated library page.",
+        );
       } else cursors.add(cursor);
       return page.items;
     },
@@ -183,38 +238,73 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
    * pause does not stop it, so resuming keeps the whole collection.
    */
   const loadRest = async (
-    pager: ReturnType<typeof createTrackPager>,
+    pager: TrackPager,
     token: number,
     instance: MusicKit.MusicKitInstance,
+    label: "playlist" | "album" | "library",
   ): Promise<void> => {
+    const current = async (): Promise<boolean> =>
+      (await deps.isCurrentList(token)) && instance === deps.getMusic();
     try {
       while (!pager.done) {
-        const items = await pager.next();
-        if (
-          !(await deps.isCurrentList(token)) ||
-          instance !== deps.getMusic()
-        ) {
-          return;
+        let items: Track[] | undefined;
+        for (let attempt = 0; items === undefined; attempt += 1) {
+          try {
+            items = await pager.next();
+          } catch (error) {
+            if (!(await current())) return;
+            const delay =
+              error instanceof RepeatedPageError
+                ? undefined
+                : REFILL_RETRY_DELAYS_MS[attempt];
+            const message =
+              error instanceof Error ? error.message : String(error);
+            if (delay !== undefined) {
+              deps.log(
+                `Loading the rest of the queue failed, trying again: ${message}`,
+              );
+              await new Promise<void>((resolve) => setTimeout(resolve, delay));
+              if (!(await current())) return;
+              continue;
+            }
+            deps.log(`Loading the rest of the queue failed: ${message}`);
+            reportNotice(`The rest of the ${label} couldn't be loaded.`);
+            return;
+          }
         }
+        if (!(await current())) return;
         deps.appendContinuation(token, items);
       }
-    } catch (error) {
-      deps.log(
-        `Loading the rest of the queue failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
+    } finally {
+      deps.appendContinuation(token, []);
     }
   };
 
-  const play = async (
-    kind: "playlist" | "album",
-    id: string,
-    source: MusicSource,
-    startIndex: number,
-    options: CollectionPlayOptions = {},
-  ): Promise<void> => {
+  const runPlay = async (input: {
+    kind: "playlist" | "album" | "library-songs";
+    id: string;
+    source: MusicSource;
+    startIndex: number;
+    options: CollectionPlayOptions;
+    loaded?: readonly Track[];
+    loadedNext?: string;
+  }): Promise<void> => {
     const mine = ++generation;
     const startedAt = performance.now();
-    setUiState({ pendingCollection: { kind, id } });
+    const library = input.kind === "library-songs";
+    const { options } = input;
+    if (library) {
+      if (getState().ui.pendingCollection) {
+        setUiState({ pendingCollection: undefined });
+      }
+    } else {
+      setUiState({
+        pendingCollection: {
+          kind: input.kind === "playlist" ? "playlist" : "album",
+          id: input.id,
+        },
+      });
+    }
     try {
       const instance = deps.requireMusic();
       const client = deps.requireLibrary();
@@ -223,17 +313,38 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
       // The page already holds every song: no fetch before audio. Otherwise
       // shuffle needs the whole collection, and in order Play starts once
       // the chosen song's page is in; the rest loads while it plays.
-      const shown = options.shown?.length ? options.shown : undefined;
+      const shown =
+        !library && options.shown?.length ? options.shown : undefined;
       // With shuffle on, MusicKit or Arlet shuffles the whole collection,
       // so every page is needed first.
       const shuffleOn =
         options.shuffle === true ||
         (stationShuffle.get(instance) ??
           readPlaybackModes(instance).shuffleMode === "songs");
-      const pager = shown
-        ? undefined
-        : createTrackPager(kind, id, source, client, shuffleOn);
-      const tracks: Track[] = shown ? [...shown] : [];
+      const pager: TrackPager | undefined = library
+        ? createLibrarySongsPager(client, input.loadedNext)
+        : shown
+          ? undefined
+          : createTrackPager(
+              input.kind === "playlist" ? "playlist" : "album",
+              input.id,
+              input.source,
+              client,
+              shuffleOn,
+            );
+      const tracks: Track[] = library
+        ? [...(input.loaded ?? [])]
+        : shown
+          ? [...shown]
+          : [];
+      let startIndex = input.startIndex;
+      if (library && options.trackId && !shuffleOn) {
+        const chosen = nearestTrackIndex(tracks, 0, options.trackId);
+        if (chosen < 0) {
+          throw new Error("That song is no longer in your library.");
+        }
+        startIndex = chosen;
+      }
       let pages = 0;
       // Under Clean, pages keep loading past the chosen window until a
       // verified clean song at or after the chosen position is loaded. Only
@@ -243,9 +354,34 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
       let checkedCleanSongs = 0;
       let highestCleanIndex = -1;
       let failedCleanPages = 0;
+      const verifyClean = async (): Promise<"ok" | "stop" | "stale"> => {
+        if (!cleanRequired()) return "ok";
+        const fresh = tracks.slice(checkedCleanSongs);
+        if (fresh.length === 0) return "ok";
+        const result = await resolveCleanTracks(instance, fresh);
+        if (stale()) return "stale";
+        for (let n = 0; n < result.originalIndices.length; n += 1) {
+          const original = result.originalIndices[n];
+          const clean = result.tracks[n];
+          if (original === undefined || clean === undefined) continue;
+          const index = checkedCleanSongs + original;
+          tracks[index] = clean;
+          if (index > highestCleanIndex) highestCleanIndex = index;
+        }
+        checkedCleanSongs = tracks.length;
+        if (result.lookupFailures > 0 && result.tracks.length === 0) {
+          failedCleanPages += 1;
+          if (failedCleanPages >= MAX_CLEAN_FAILURE_PAGES) return "stop";
+        } else {
+          failedCleanPages = 0;
+        }
+        return "ok";
+      };
       const loadUntil = async (enough: () => boolean): Promise<boolean> => {
+        let clean = await verifyClean();
+        if (clean === "stale") return false;
         while (pager && !pager.done) {
-          if (enough()) {
+          if (clean === "ok" && enough()) {
             if (!cleanRequired()) break;
             const chosen = options.trackId
               ? nearestTrackIndex(tracks, startIndex, options.trackId)
@@ -254,30 +390,13 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
                 : -1;
             if (chosen >= 0 && highestCleanIndex >= chosen) break;
           }
+          if (clean === "stop") break;
           const items = await pager.next();
           if (stale()) return false;
           pages += 1;
           tracks.push(...items);
-          if (!cleanRequired()) continue;
-          const fresh = tracks.slice(checkedCleanSongs);
-          if (fresh.length === 0) continue;
-          const result = await resolveCleanTracks(instance, fresh);
-          if (stale()) return false;
-          for (let n = 0; n < result.originalIndices.length; n += 1) {
-            const original = result.originalIndices[n];
-            const clean = result.tracks[n];
-            if (original === undefined || clean === undefined) continue;
-            const index = checkedCleanSongs + original;
-            tracks[index] = clean;
-            if (index > highestCleanIndex) highestCleanIndex = index;
-          }
-          checkedCleanSongs = tracks.length;
-          if (result.lookupFailures > 0 && result.tracks.length === 0) {
-            failedCleanPages += 1;
-            if (failedCleanPages >= MAX_CLEAN_FAILURE_PAGES) break;
-          } else {
-            failedCleanPages = 0;
-          }
+          clean = await verifyClean();
+          if (clean === "stale") return false;
         }
         return true;
       };
@@ -286,6 +405,7 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
       // duplicate waits until no unloaded copy could be nearer to startIndex.
       const loadedChosen = (): boolean => {
         if (shuffleOn) return false;
+        if (library) return tracks.length > startIndex;
         if (options.trackId) {
           if (tracks.length <= startIndex) return false;
           const chosen = nearestTrackIndex(tracks, startIndex, options.trackId);
@@ -300,11 +420,12 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
         );
       };
       if (!(await loadUntil(loadedChosen))) return;
+      const kindLabel = library ? "library songs" : input.kind;
       const timing: PlayTiming = {
         startedAt,
         steps: [
           pager
-            ? `${kind} pages ${pages} (${tracks.length} songs) ${Math.round(performance.now() - startedAt)}ms`
+            ? `${kindLabel} pages ${pages} (${tracks.length} songs) ${Math.round(performance.now() - startedAt)}ms`
             : `shown list (${tracks.length} songs)`,
         ],
       };
@@ -319,19 +440,34 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
       if (!options.shuffle && options.trackId) {
         index = nearestTrackIndex(queue, index, options.trackId);
         if (index < 0) {
-          throw new Error(`That song is no longer in this ${kind}.`);
+          throw new Error(
+            library
+              ? "That song is no longer in your library."
+              : `That song is no longer in this ${input.kind}.`,
+          );
         }
       }
+      if (queue.length === 0 && library) {
+        throw new Error("No songs are available.");
+      }
       if (!Number.isInteger(index) || index < 0 || index >= queue.length) {
-        throw new Error(`The selected ${kind} song is unavailable.`);
+        throw new Error(`The selected ${kindLabel} song is unavailable.`);
       }
       // The token comes from this Play: a newer Play that started meanwhile
       // must not receive this collection's later pages.
+      const restLabel: "playlist" | "album" | "library" = library
+        ? "library"
+        : input.kind === "playlist"
+          ? "playlist"
+          : "album";
       const loadLater = (token: number): void => {
-        if (pager && !pager.done) void loadRest(pager, token, instance);
+        if (pager && !pager.done) {
+          void loadRest(pager, token, instance, restLabel);
+        }
       };
       const token = await deps.playTracks(queue, index, timing, {
         onListKept: loadLater,
+        pagesPending: pager !== undefined && !pager.done,
       });
       if (token !== undefined) loadLater(token);
     } catch (error) {
@@ -345,10 +481,34 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
     }
   };
 
+  const play = (
+    kind: "playlist" | "album",
+    id: string,
+    source: MusicSource,
+    startIndex: number,
+    options: CollectionPlayOptions = {},
+  ): Promise<void> => runPlay({ kind, id, source, startIndex, options });
+
+  const playLibrarySongs = (
+    options: LibrarySongsPlayOptions = {},
+  ): Promise<void> => {
+    const section = getState().library.collections.songs;
+    return runPlay({
+      kind: "library-songs",
+      id: "",
+      source: "library",
+      startIndex: 0,
+      options: { trackId: options.trackId, shuffle: options.shuffle },
+      loaded: section.items as unknown as Track[],
+      loadedNext: section.next,
+    });
+  };
+
   return {
     invalidate,
     play,
     playShuffled,
+    playLibrarySongs,
     generation: (): number => generation,
   };
 }

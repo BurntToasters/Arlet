@@ -351,4 +351,146 @@ export async function runSongNavigation({ page, check }) {
   } finally {
     await fixtureCall("configure", { rejectPaths: [] });
   }
+
+  await fixtureCall("reset");
+  await page.evaluate(
+    `location.hash = "#/album/album-polish?source=catalog"; return true;`,
+  );
+  const catalogAlbum = await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Polish Fixture Album" && document.querySelectorAll(".library-detail-artist .curator-link").length === 1`,
+    15_000,
+  );
+  const catalogArtistLabel = await page.evaluate(
+    `return document.querySelector(".library-detail-artist .curator-link")?.textContent.trim() ?? null;`,
+  );
+  await page.evaluate(
+    `document.querySelector(".library-detail-artist .curator-link")?.click(); return true;`,
+  );
+  const catalogOpened = await waitFor(
+    page,
+    `location.hash === "#/artist/nav-artist-two?source=catalog"`,
+    8000,
+  );
+  await page.evaluate(`history.back(); return true;`);
+  const catalogBack = await waitFor(
+    page,
+    `location.hash === "#/album/album-polish?source=catalog" && document.querySelector(".library-detail-hero h1")?.textContent === "Polish Fixture Album"`,
+    8000,
+  );
+  const menuOpened = await page.evaluate(`
+    const hero = document.querySelector(".library-detail-hero");
+    if (!hero) return false;
+    hero.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 200,
+      clientY: 120,
+    }));
+    return true;`);
+  const menuItem = await waitFor(
+    page,
+    `document.querySelector('.context-menu [data-menu-item="go-to-artist-nav-artist-two"]')`,
+    5000,
+  );
+  if (menuItem) {
+    await page.evaluate(
+      `document.querySelector('.context-menu [data-menu-item="go-to-artist-nav-artist-two"]')?.click(); return true;`,
+    );
+  }
+  const menuArtistOpened =
+    menuItem &&
+    (await waitFor(
+      page,
+      `location.hash === "#/artist/nav-artist-two?source=catalog"`,
+      8000,
+    ));
+  check(
+    "an album header links its artist, and the album menu offers Go to artist",
+    catalogAlbum &&
+      catalogArtistLabel === "Fixture Artist" &&
+      catalogOpened &&
+      catalogBack &&
+      menuOpened &&
+      Boolean(menuItem) &&
+      menuArtistOpened,
+    {
+      catalogAlbum,
+      catalogArtistLabel,
+      catalogOpened,
+      catalogBack,
+      menuOpened,
+      menuItem,
+      menuArtistOpened,
+    },
+  );
+
+  await page.evaluate(`location.hash = "#/album/album-1"; return true;`);
+  const libraryAlbum = await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album" && document.querySelector(".library-detail-artist .curator-link")`,
+    15_000,
+  );
+  await page.evaluate(
+    `document.querySelector(".library-detail-artist .curator-link")?.click(); return true;`,
+  );
+  const libraryOpened = await waitFor(
+    page,
+    `location.hash === "#/artist/nav-artist-one"`,
+    8000,
+  );
+  await page.evaluate(`history.back(); return true;`);
+  const libraryBack = await waitFor(
+    page,
+    `location.hash === "#/album/album-1" && document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album"`,
+    8000,
+  );
+  check(
+    "a library album header links its library artist",
+    libraryAlbum && libraryOpened && libraryBack,
+    { libraryAlbum, libraryOpened, libraryBack },
+  );
+
+  await page.evaluate(
+    `location.hash = "#/album/album-polish-sparse?source=catalog"; return true;`,
+  );
+  const sparseAlbum = await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Polish Sparse Album" && document.querySelector(".library-detail-artist")`,
+    15_000,
+  );
+  const sparseText = await page.evaluate(`
+    const artist = document.querySelector(".library-detail-artist");
+    return {
+      text: artist?.textContent.trim() ?? null,
+      buttons: artist?.querySelectorAll("button").length ?? 0,
+    };`);
+  const sparseMenuOpened = await page.evaluate(`
+    const hero = document.querySelector(".library-detail-hero");
+    if (!hero) return false;
+    hero.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 200,
+      clientY: 120,
+    }));
+    return true;`);
+  await waitFor(page, `document.querySelector(".context-menu")`, 3000);
+  const sparseGoToArtist = await page.evaluate(
+    `return Boolean(document.querySelector('.context-menu [data-menu-item^="go-to-artist"]'));`,
+  );
+  await page.evaluate(
+    `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;`,
+  );
+  check(
+    "an album without an artist relationship keeps plain artist text and no menu link",
+    sparseAlbum &&
+      sparseText.text === "Fixture Artist" &&
+      sparseText.buttons === 0 &&
+      sparseMenuOpened &&
+      !sparseGoToArtist,
+    { sparseAlbum, sparseText, sparseMenuOpened, sparseGoToArtist },
+  );
+  await fixtureCall("reset");
+  await page.evaluate(`location.hash = "#/home"; return true;`);
 }

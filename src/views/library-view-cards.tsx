@@ -24,6 +24,7 @@ export function LibraryTrackRow({
   discTrackNumbers,
   selected,
   onSelect,
+  marked,
 }: {
   resource: ResourceLike;
   index: number;
@@ -36,6 +37,8 @@ export function LibraryTrackRow({
   /** Multi-select; see SongRow. */
   selected?: boolean;
   onSelect?: (event: MouseEvent, index: number) => boolean;
+  /** Briefly highlighted after a song link opened its album. */
+  marked?: boolean;
 }): JSX.Element {
   const appController = useAppController();
   const track = toTrack(resource);
@@ -60,6 +63,8 @@ export function LibraryTrackRow({
       discTrackNumbers={discTrackNumbers}
       selected={selected}
       onSelect={onSelect ? (event) => onSelect(event, index) : undefined}
+      roving
+      marked={marked}
     />
   );
 }

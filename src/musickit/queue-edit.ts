@@ -124,6 +124,37 @@ export function planRemove(
   };
 }
 
+/** Removes the upcoming songs at `positions`, in runs as planClear does. */
+export function planRemovePositions(
+  queue: readonly Track[],
+  current: number,
+  positions: readonly number[],
+): QueueEditPlan | undefined {
+  if (positions.length === 0) return undefined;
+  const sorted = [...new Set(positions)].sort((left, right) => left - right);
+  for (const position of sorted) {
+    assertUpcoming(queue, current, position, "removed");
+  }
+  const remove = new Set(sorted);
+  const runs: { start: number; count: number }[] = [];
+  for (const position of sorted) {
+    const last = runs[runs.length - 1];
+    if (last && last.start + last.count === position) last.count += 1;
+    else runs.push({ start: position, count: 1 });
+  }
+  return {
+    next: queue.filter((_, position) => !remove.has(position)),
+    native: async (native, isCurrent) => {
+      for (const run of [...runs].reverse()) {
+        if (!isCurrent()) {
+          throw new Error("Queue edit is no longer current.");
+        }
+        await native.splice(run.start, run.count);
+      }
+    },
+  };
+}
+
 /** Removes `count` upcoming songs from `start` on. */
 export function planRemoveRange(
   queue: readonly Track[],
@@ -216,6 +247,43 @@ export function planClear(
   };
 }
 
+/** The queue ID MusicKit keeps one copy of in one setQueue call. */
+function queueIdOf(track: Pick<Track, "id" | "catalogId">): string {
+  return track.catalogId ?? track.id;
+}
+
+/**
+ * MusicKit setQueue keeps only the last copy of a repeated ID. Drops earlier
+ * copies and points `index` at the surviving copy of its song.
+ */
+function keepLastCopies(
+  tracks: readonly Track[],
+  index: number,
+): { tracks: Track[]; index: number } {
+  const last = new Map<string, number>();
+  tracks.forEach((track, position) => {
+    last.set(queueIdOf(track), position);
+  });
+  const kept: Track[] = [];
+  let keptIndex = -1;
+  tracks.forEach((track, position) => {
+    if (last.get(queueIdOf(track)) !== position) return;
+    if (position === index) keptIndex = kept.length;
+    kept.push(track);
+  });
+  if (keptIndex < 0 && tracks[index]) {
+    const wanted = queueIdOf(tracks[index]);
+    keptIndex = kept.findIndex((track) => queueIdOf(track) === wanted);
+  }
+  return {
+    tracks: kept,
+    index:
+      keptIndex >= 0
+        ? keptIndex
+        : Math.min(Math.max(index, 0), Math.max(0, kept.length - 1)),
+  };
+}
+
 function nativeQueueMethods(
   instance: MusicKit.MusicKitInstance,
 ): NativeQueue | undefined {
@@ -289,6 +357,9 @@ async function rebuildQueue(
   const wasPlaying = instance.playbackState === MusicKit.PlaybackStates.playing;
   const intentAtStart = latestTransportIntent().generation;
   const seekAtStart = latestSeek().generation;
+  const unique = keepLastCopies(next, index);
+  const queued = unique.tracks;
+  const startIndex = unique.index;
   const shuffled = readPlaybackModes(instance).shuffleMode === "songs";
   // Live MusicKit reshuffles the whole queue on every setQueue while its
   // shuffle is on, which would corrupt the explicit order. The override holds
@@ -300,10 +371,13 @@ async function rebuildQueue(
   if (shuffled && !releaseShuffleOverride) {
     throw new Error("Turn off Shuffle to change Playing Next.");
   }
-  let applied: { queue: Track[]; index: number } = { queue: [...next], index };
+  let applied: { queue: Track[]; index: number } = {
+    queue: [...queued],
+    index: startIndex,
+  };
   try {
     const { entries, skipped } = await withResolvableTracks(
-      next,
+      queued,
       async (attempt) => {
         await setProviderQueue(
           instance,
@@ -321,7 +395,7 @@ async function rebuildQueue(
     if (skipped.length) onSkipped?.(skipped.length);
     applied = {
       queue: entries.map((entry) => entry.track),
-      index: keptStartIndex(entries, index),
+      index: keptStartIndex(entries, startIndex),
     };
     if (!(await changeToMediaAtIndex(instance, applied.index))) {
       throw new Error(
@@ -493,10 +567,10 @@ function trackKeys(track: Pick<Track, "id" | "catalogId">): string[] {
  * reports whether there was one, so duplicate IDs are counted, not merged.
  */
 function trackPool(tracks: readonly Track[]) {
-  const buckets = new Map<string, { track: Track; used: boolean }[]>();
-  for (const track of tracks) {
-    const entry = { track, used: false };
-    for (const key of trackKeys(track)) {
+  const entries = tracks.map((track) => ({ track, used: false }));
+  const buckets = new Map<string, (typeof entries)[number][]>();
+  for (const entry of entries) {
+    for (const key of trackKeys(entry.track)) {
       const bucket = buckets.get(key);
       if (bucket) bucket.push(entry);
       else buckets.set(key, [entry]);
@@ -515,6 +589,9 @@ function trackPool(tracks: readonly Track[]) {
       }
       return false;
     },
+    remaining(): Track[] {
+      return entries.filter((entry) => !entry.used).map((entry) => entry.track);
+    },
   };
 }
 
@@ -532,16 +609,27 @@ function collectionPlaces(
   playing: number,
   queued: readonly Track[],
   rest: readonly Track[],
-): CollectionPlace[] | undefined {
+):
+  | {
+      places: CollectionPlace[];
+      queuedExtras: Track[];
+      restExtras: Track[];
+    }
+  | undefined {
   const queuePool = trackPool(queued);
   const restPool = trackPool(rest);
   const playingTrack = collection[playing];
   if (!playingTrack || !queuePool.take(playingTrack)) return undefined;
-  return collection.map((track, occurrence): CollectionPlace => {
+  const places = collection.map((track, occurrence): CollectionPlace => {
     if (occurrence === playing) return "queued";
     if (queuePool.take(track)) return "queued";
     return restPool.take(track) ? "rest" : "missing";
   });
+  return {
+    places,
+    queuedExtras: queuePool.remaining(),
+    restExtras: restPool.remaining(),
+  };
 }
 
 /**
@@ -556,10 +644,12 @@ export function shuffleOnAdds(
   queued: readonly Track[],
   rest: readonly Track[],
 ): Track[] | undefined {
-  const places = collectionPlaces(collection, playing, queued, rest);
-  if (!places) return undefined;
+  const mapped = collectionPlaces(collection, playing, queued, rest);
+  if (!mapped) return undefined;
   return [
-    ...collection.filter((_, occurrence) => places[occurrence] === "missing"),
+    ...collection.filter(
+      (_, occurrence) => mapped.places[occurrence] === "missing",
+    ),
     ...rest,
   ];
 }
@@ -607,8 +697,9 @@ export function planRestoreOrder(
   input: RestoreOrderInput,
 ): { order: RestoreOrder; plan: QueueEditPlan | undefined } | undefined {
   const { collection, playing, queued, rest, autoplay, provider } = input;
-  const places = collectionPlaces(collection, playing, queued, rest);
-  if (!places) return undefined;
+  const mapped = collectionPlaces(collection, playing, queued, rest);
+  if (!mapped) return undefined;
+  const { places, queuedExtras, restExtras } = mapped;
   // Missing songs do not break a run: they are not in the list any more.
   let first = playing;
   for (let occurrence = playing - 1; occurrence >= 0; occurrence -= 1) {
@@ -637,32 +728,61 @@ export function planRestoreOrder(
       occurrences.push(occurrence);
     }
   }
-  const index = occurrences.indexOf(playing);
+  const playingPosition = occurrences.indexOf(playing);
+  if (playingPosition < 0) return undefined;
+  // Songs not in the collection stay directly after the playing song.
+  if (queuedExtras.length > 0) {
+    queue.splice(playingPosition + 1, 0, ...queuedExtras);
+    occurrences.splice(playingPosition + 1, 0, ...queuedExtras.map(() => -1));
+  }
+  // MusicKit setQueue keeps the last copy of a repeated queue ID.
+  const lastById = new Map<string, number>();
+  queue.forEach((track, position) => {
+    lastById.set(queueIdOf(track), position);
+  });
+  const uniqueQueue: Track[] = [];
+  const uniqueOccurrences: number[] = [];
+  queue.forEach((track, position) => {
+    const occurrence = occurrences[position];
+    if (lastById.get(queueIdOf(track)) !== position) return;
+    uniqueQueue.push(track);
+    uniqueOccurrences.push(occurrence ?? -1);
+  });
+  const playingTrack = collection[playing];
+  const index = uniqueQueue.findIndex(
+    (track) =>
+      playingTrack !== undefined &&
+      queueIdOf(track) === queueIdOf(playingTrack),
+  );
   if (index < 0) return undefined;
   const order: RestoreOrder = {
     startHistory: collection.filter(
       (_, occurrence) => occurrence < first && places[occurrence] !== "missing",
     ),
-    queue,
-    occurrences,
+    queue: uniqueQueue,
+    occurrences: uniqueOccurrences,
     index,
-    rest: collection.filter(
-      (_, occurrence) => occurrence > last && places[occurrence] !== "missing",
-    ),
+    rest: [
+      ...collection.filter(
+        (_, occurrence) =>
+          occurrence > last && places[occurrence] !== "missing",
+      ),
+      ...restExtras,
+    ],
   };
   const providerUser = provider.filter((track) => !track.autoplay);
   const unchanged =
     input.providerIndex === index &&
-    providerUser.length === queue.length &&
-    queue.every((track, position) =>
+    providerUser.length === uniqueQueue.length &&
+    uniqueQueue.every((track, position) =>
       isSameTrack(track, providerUser[position]),
     );
   if (unchanged) return { order, plan: undefined };
   return {
     order,
     plan: {
-      next: [...queue, ...autoplay],
-      rebuildNext: queue,
+      next: [...uniqueQueue, ...autoplay],
+      rebuildNext: uniqueQueue,
       rebuildIndex: index,
     },
   };

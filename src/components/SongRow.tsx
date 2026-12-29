@@ -49,6 +49,10 @@ export interface SongRowProps {
    * gesture (Ctrl, Meta or Shift), so the row does not play.
    */
   onSelect?: (event: MouseEvent) => boolean;
+  /** Buttons start out of the Tab order; the list manages one row's stop. */
+  roving?: boolean;
+  /** Briefly highlighted after a song link opened its album. */
+  marked?: boolean;
 }
 
 /**
@@ -69,6 +73,8 @@ export function SongRow({
   discTrackNumbers = false,
   selected = false,
   onSelect,
+  roving = false,
+  marked = false,
 }: SongRowProps): JSX.Element {
   const trackLabel = `${track.title} by ${track.artistName}`;
   const nowPlaying = useNowPlayingStatus(track);
@@ -111,9 +117,11 @@ export function SongRow({
           "song-row-shell",
           current ? "is-current" : "",
           unavailable ? "is-unavailable" : "",
+          marked ? "is-revealed" : "",
         ]
           .filter(Boolean)
           .join(" ")}
+        data-revealed={marked ? "true" : undefined}
         title={unavailable ? "Not available on Apple Music" : undefined}
         {...trackContextAttributes(track)}
         {...contextData}
@@ -142,6 +150,8 @@ export function SongRow({
           className={rowClassName}
           type="button"
           data-row-play
+          data-row-control="play"
+          tabIndex={roving ? -1 : undefined}
           disabled={disabled || unavailable}
           aria-label={
             unavailable
@@ -210,6 +220,8 @@ export function SongRow({
           <button
             className="song-row-action song-row-next"
             type="button"
+            data-row-control="next"
+            tabIndex={roving ? -1 : undefined}
             aria-label={`Play ${trackLabel} next`}
             title="Play next"
             disabled={disabled || unavailable}
@@ -220,6 +232,8 @@ export function SongRow({
           <button
             className="song-row-action song-row-more"
             type="button"
+            data-row-control="more"
+            tabIndex={roving ? -1 : undefined}
             aria-label={`More actions for ${trackLabel}`}
             title="More actions"
             aria-haspopup="menu"

@@ -4,7 +4,8 @@
   /* Above the shell, with its context menu and playlist dialogs: the update
      prompt can open while either is showing. */
   z-index: 120;
-  inset: 0;
+  /* Leaves the title bar free to drag and close the window. */
+  inset: var(--titlebar-height) 0 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -15,7 +16,7 @@
 .update-modal {
   display: flex;
   width: min(100%, 600px);
-  max-height: min(760px, calc(100vh - 48px));
+  max-height: min(760px, calc(100vh - var(--titlebar-height) - 48px));
   flex-direction: column;
   overflow: hidden;
   padding: 28px 30px 25px;

@@ -16,6 +16,7 @@ import {
   sleep,
   waitFor as pollFor,
 } from "./e2e-helpers.js";
+import { confirmSignOut } from "./e2e-account-session.js";
 
 const SESSION_FILE = "playback-session.json";
 const BACKUP_FILE = "playback-session.json.bak";
@@ -839,6 +840,7 @@ export async function runSessionRestore({ page, check, dataDir }) {
   await page.evaluate('location.hash = "#/settings"; return true;');
   litterSessionFiles(dataDir);
   await clickByText(page, "button", "Sign out");
+  await confirmSignOut(page);
   const signedOut = await waitFor(
     page,
     '[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign in")',

@@ -672,7 +672,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
     const plainSince = (await snapshot(page)).transitions.length;
     await clickRow(page, PLAIN_CLICK);
     // The songs added with Play next are still waiting.
-    await answerQueueQuestion(page);
+    const plainCleared = await answerQueueQuestion(page);
     const playing = await waitFor(
       page,
       `window.__ARLET_E2E_MUSIC__.snapshot().queue.activeId === ${q(PLAIN_CLICK)}`,
@@ -681,11 +681,16 @@ export async function runMultiSelect({ page, check, artifactDir }) {
     const plainTransitions = await transitionsSince(page, plainSince);
     record(
       "plain click on an unselected row plays that song",
-      playing &&
+      plainCleared &&
+        playing &&
         plainTransitions.some(
           (item) => item.type === "play" || item.type === "selectIndex",
         ),
-      { activeId: (await snapshot(page)).queue.activeId, plainTransitions },
+      {
+        plainCleared,
+        activeId: (await snapshot(page)).queue.activeId,
+        plainTransitions,
+      },
     );
 
     // Leaving the list clears its selection.
@@ -746,6 +751,71 @@ export async function runMultiSelect({ page, check, artifactDir }) {
         sameIds(later?.ids, ["album-a", "album-c"]) &&
         albumCleared,
       { albumReady, albumBar, later, albumCleared },
+    );
+
+    await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+    await waitFor(
+      page,
+      `document.querySelectorAll(".library-track-list .song-row-shell").length >= ${SONG_COUNT}`,
+      20_000,
+    );
+    const activeRow = `(() => {
+      const active = document.activeElement;
+      const shell = active?.closest(".song-row-shell");
+      return {
+        id: shell?.getAttribute("data-context-id") ?? null,
+        isRow: Boolean(shell) && !active?.closest(".selection-bar"),
+        role: active?.getAttribute("data-row-control") ?? null,
+      };
+    })()`;
+    await clickRow(page, songId(2), { ctrlKey: true });
+    await clickRow(page, songId(5), { ctrlKey: true });
+    await waitFor(
+      page,
+      `document.querySelector(".selection-count")?.textContent === "2 selected"`,
+    );
+    const favoriteFocused = await page.evaluate(`
+      const button = document.querySelector('[data-selection-action="favorite"]');
+      button?.focus();
+      return document.activeElement === button;`);
+    const barEscape = await pressKey(page, "Escape");
+    const clearedFromBar = await waitFor(
+      page,
+      `!document.querySelector(".selection-bar")`,
+    );
+    const barFocus = await page.evaluate(activeRow);
+    record(
+      "Escape in the selection bar clears the selection and focuses the anchor row",
+      favoriteFocused &&
+        barEscape === false &&
+        clearedFromBar &&
+        barFocus.id === songId(5) &&
+        barFocus.isRow,
+      {
+        favoriteFocused,
+        prevented: barEscape === false,
+        clearedFromBar,
+        barFocus,
+      },
+    );
+    await clickRow(page, songId(10), { ctrlKey: true });
+    await clickRow(page, songId(11), { ctrlKey: true });
+    await waitFor(
+      page,
+      `document.querySelector(".selection-count")?.textContent === "2 selected"`,
+    );
+    await page.evaluate(
+      `document.querySelector('[data-selection-action="clear"]')?.click(); return true;`,
+    );
+    const clearedByButton = await waitFor(
+      page,
+      `!document.querySelector(".selection-bar")`,
+    );
+    const clearFocus = await page.evaluate(activeRow);
+    record(
+      "Clear in the selection bar puts focus on the anchor row",
+      clearedByButton && clearFocus.id === songId(11) && clearFocus.isRow,
+      { clearedByButton, clearFocus },
     );
   } finally {
     // Unpin both playlists, then drop the fixture state the other scenarios read.

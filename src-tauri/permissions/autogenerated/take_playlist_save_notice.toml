@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-take-playlist-save-notice"
+description = "Enables the take_playlist_save_notice command without any pre-configured scope."
+commands.allow = ["take_playlist_save_notice"]
+
+[[permission]]
+identifier = "deny-take-playlist-save-notice"
+description = "Denies the take_playlist_save_notice command without any pre-configured scope."
+commands.deny = ["take_playlist_save_notice"]

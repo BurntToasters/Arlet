@@ -1,7 +1,10 @@
 //! MusicKit `authorize()` opens `authorize.music.apple.com` via `window.open`.
 //! Tauri 2 denies webview popups unless `on_new_window` allows them.
 
-use tauri::{webview::NewWindowResponse, App, Runtime, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    webview::{NewWindowResponse, PermissionKind, PermissionResponse},
+    App, Runtime, WebviewWindow, WebviewWindowBuilder,
+};
 use url::Url;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -34,6 +37,17 @@ pub fn decide_new_window<R: Runtime>(url: Url) -> NewWindowResponse<R> {
         NewWindowResponse::Allow
     } else {
         NewWindowResponse::Deny
+    }
+}
+
+/// Autoplay and protected media stay at their defaults so playback still works;
+/// everything else is denied with no prompt.
+pub fn permission_response(kind: PermissionKind) -> PermissionResponse {
+    match kind {
+        PermissionKind::Autoplay | PermissionKind::MediaKeySystemAccess => {
+            PermissionResponse::Default
+        }
+        _ => PermissionResponse::Deny,
     }
 }
 
@@ -88,6 +102,8 @@ pub fn create_main_window(app: &App) -> Result<WebviewWindow, Box<dyn std::error
         .focused(!crate::background_launch::enabled())
         .focusable(!crate::background_launch::enabled())
         .on_new_window(|url, _features| decide_new_window(url))
+        .on_download(|_, _| false)
+        .on_permission_request(|_, kind| permission_response(kind))
         .on_navigation(move |url| {
             let allowed = is_allowed_main_navigation(url, dev_url.as_ref());
             if !allowed {

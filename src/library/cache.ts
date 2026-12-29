@@ -18,11 +18,6 @@ export interface CacheMeta {
 
 export interface LibraryCache {
   initialize(): Promise<void>;
-  readPage<T>(
-    scope: string,
-    section: string,
-    cursor?: string,
-  ): Promise<CachedPage<T> | undefined>;
   readSection<T>(
     scope: string,
     section: string,
@@ -59,18 +54,6 @@ export class NativeLibraryCache implements LibraryCache {
     await this.call("library_cache_get_meta", {
       scope: LIBRARY_CACHE_SCOPE,
     }).catch(() => undefined);
-  }
-
-  async readPage<T>(
-    scope: string,
-    section: string,
-    cursor?: string,
-  ): Promise<CachedPage<T> | undefined> {
-    const page = await this.call<CachedPage<T> | null>(
-      "library_cache_read_page",
-      { scope, section, cursor },
-    );
-    return page ?? undefined;
   }
 
   async readSection<T>(
@@ -133,22 +116,6 @@ export class MemoryLibraryCache implements LibraryCache {
 
   async initialize(): Promise<void> {
     return undefined;
-  }
-
-  async readPage<T>(
-    scope: string,
-    section: string,
-    cursor?: string,
-  ): Promise<CachedPage<T> | undefined> {
-    const value = this.pages.get(
-      `${scope}\u0000${section}\u0000${pageCursor(cursor)}`,
-    );
-    return value
-      ? {
-          ...value.page,
-          items: value.page.items.map((item) => item as T),
-        }
-      : undefined;
   }
 
   async readSection<T>(
