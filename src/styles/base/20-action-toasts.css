@@ -9,9 +9,11 @@
   gap: 8px;
   pointer-events: none;
 }
-/* The selection bar's own buttons stay clickable under the toast. */
+/* The selection bar's own buttons stay clickable under the toast. The bar
+   reports its height (SelectionBar.tsx) because it wraps at narrow widths;
+   20px accounts for its 12px bottom inset and an 8px gap. */
 body:has(.selection-bar) .action-toasts {
-  bottom: calc(var(--player-height) + 70px);
+  bottom: calc(var(--player-height) + var(--selection-bar-height, 50px) + 20px);
 }
 /* Notices sit bottom left: share the row, or move up when too narrow. */
 body:has(.notice-stack > *) .action-toasts {

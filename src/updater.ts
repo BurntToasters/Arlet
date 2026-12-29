@@ -406,16 +406,19 @@ export function createUpdaterService(
   const checkFeed = async (
     channel: "stable" | "beta",
     target: string | undefined,
+    interactive: boolean,
   ): Promise<UpdaterUpdate | null> => {
     const checkOptions: UpdateCheckOptions = { channel };
     try {
       const update = await checkFn(checkOptions);
-      // Beta manifests are synchronized onto the latest stable release. A
-      // second lookup masks the short window while GitHub assets are renamed.
-      if (!update && target) return await checkFn(checkOptions);
+      // Beta manifests are synchronized onto the latest stable release. The
+      // automatic check looks again right away to mask the short window while
+      // GitHub assets are renamed; a manual check reports the first answer
+      // instead of making the user wait for a second lookup.
+      if (!update && target && !interactive) return await checkFn(checkOptions);
       return update;
     } catch (error) {
-      if (!target) throw error;
+      if (!target || interactive) throw error;
       return await checkFn(checkOptions);
     }
   };
@@ -517,7 +520,11 @@ export function createUpdaterService(
       onLog(
         `Update check started (interactive=${interactive}, target=${feed.target ?? "default"}).`,
       );
-      checkedUpdate = await checkFeed(feed.resolvedChannel, feed.target);
+      checkedUpdate = await checkFeed(
+        feed.resolvedChannel,
+        feed.target,
+        interactive,
+      );
       if (disposed || checkGeneration !== generation || installInFlight) {
         closeUpdate(checkedUpdate);
         checkedUpdate = null;

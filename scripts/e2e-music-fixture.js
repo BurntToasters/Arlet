@@ -1,6 +1,16 @@
 /** Seed used by the native E2E report to make runs repeatable. */
 export const MUSIC_FIXTURE_SEED = "arlet-playlist-continuation-2026-10-08";
 
+// Playlist-1 songs' numeric catalog IDs, the form Apple sends. Only responses
+// opt into them with configure({ numericPlaylistCatalogIds: true }).
+export const PLAYLIST_CATALOG_IDS = Object.freeze({
+  "song-a": "1700000201",
+  "song-duplicate": "1700000202",
+  "song-c": "1700000203",
+  "song-e": "1700000204",
+  "song-f": "1700000205",
+});
+
 /**
  * Every request control with the value reset() leaves it at. snapshot().controls has the same keys, and the runner
  * compares the two whole objects after each scenario, so add each new control to both.
@@ -40,6 +50,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   longLabelDescription: false,
   manyPlaylists: false,
   nativeQueueEdit: true,
+  numericPlaylistCatalogIds: false,
   omitInFavorites: false,
   otherAccount: false,
   pinArtListExpired: false,
@@ -281,6 +292,10 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   only while authorized. unauthorize() removes it and clears the in-memory
  *   value but keeps the latch. reset() removes it. snapshot().storedRestriction
  *   reads it, and snapshot().restrictionLatched reports the latch.
+ *   configure({ numericPlaylistCatalogIds: true }) serves playlist-1's songs
+ *   with faithful numeric playParams.catalogId values (PLAYLIST_CATALOG_IDS),
+ *   while queue items and library IDs keep their raw fixture IDs. reset()
+ *   restores the raw fixture IDs.
  * UI polish ids (scripts/e2e-polish.js; docs/TESTING.md "UI polish"). Served
  * only at their own catalog paths, and the search term "polish" finds them.
  * album-polish: 2 discs, 4 tracks (703 s), editorial notes with HTML and a
@@ -564,7 +579,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
 
 // The page receives this function as text, so the seed is passed in as an
 // argument (see musicFixtureSource) rather than read from module scope.
-function installMusicKitFixture(fixtureSeed, controlNames) {
+function installMusicKitFixture(fixtureSeed, controlNames, playlistCatalogIds) {
   if (window.__ARLET_E2E_MUSIC__) return;
 
   // Live PlaybackStates and MediaItem states.
@@ -670,6 +685,18 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     cleanPlaylistTrack,
     track("song-f", "Track F"),
   ];
+  const playlistIdByCatalogId = new Map(
+    Object.entries(playlistCatalogIds).map(([id, catalogId]) => [
+      catalogId,
+      id,
+    ]),
+  );
+  const playlistSourceId = (id) => {
+    const value = String(id);
+    return state.numericPlaylistCatalogIds && playlistIdByCatalogId.has(value)
+      ? playlistIdByCatalogId.get(value)
+      : value;
+  };
   const albumItems = [
     track("album-a", "Album Track A", "Fixture Album"),
     track("album-b", "Album Track B", "Fixture Album"),
@@ -841,34 +868,42 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     liveLibrarySong("i.rating-only", "Rating Only Song"),
   ];
   // A song the fixture holds, or undefined.
-  const seedItem = (id) =>
-    liveLibrarySongs.find((song) => song.id === id) ??
-    (id === "song-no-art" ? trackWithoutArtwork : undefined) ??
-    (id === "get-info-song" ? getInfoSong : undefined) ??
-    (id === "song-new" ? track(id, "Newly Added Song") : undefined) ??
-    // Songs the Autoplay and queue hooks make up.
-    (/^(?:autoplay|bulk)-\d+$/u.test(id) ? track(id, id) : undefined) ??
-    stationSongs.find((item) => item.id === id) ??
-    playlistItems.find((item) => item.id === id) ??
-    topSongItems.find((item) => item.id === id) ??
-    bigItems.find((item) => item.id === id) ??
-    catalogPlaylistItems.find((item) => item.id === id) ??
-    albumItems.find((item) => item.id === id) ??
-    longAlbumItems.find((item) => item.id === id) ??
-    [
-      ...polishAlbumTracks,
-      ...polishSparseTracks,
-      ...polishPlaylistTracks,
-      ...polishBloomTracks,
-    ].find((item) => item.id === id) ??
-    navResources[id] ??
-    discoveryTrackItems.find((item) => item.id === id) ??
-    (id === catalogSong.id ? catalogSong : undefined) ??
-    [
-      ...SEARCH_RESULTS.songs,
-      ...Object.values(CHARTS).flatMap((chart) => chart.songs ?? []),
-      ...REPLAY_VIEWS["top-songs"],
-    ].find((item) => item.id === id);
+  const seedItem = (id) => {
+    const lookupId = playlistSourceId(id);
+    return (
+      liveLibrarySongs.find((song) => song.id === lookupId) ??
+      (lookupId === "song-no-art" ? trackWithoutArtwork : undefined) ??
+      (lookupId === "get-info-song" ? getInfoSong : undefined) ??
+      (lookupId === "song-new"
+        ? track(lookupId, "Newly Added Song")
+        : undefined) ??
+      // Songs the Autoplay and queue hooks make up.
+      (/^(?:autoplay|bulk)-\d+$/u.test(lookupId)
+        ? track(lookupId, lookupId)
+        : undefined) ??
+      stationSongs.find((item) => item.id === lookupId) ??
+      playlistItems.find((item) => item.id === lookupId) ??
+      topSongItems.find((item) => item.id === lookupId) ??
+      bigItems.find((item) => item.id === lookupId) ??
+      catalogPlaylistItems.find((item) => item.id === lookupId) ??
+      albumItems.find((item) => item.id === lookupId) ??
+      longAlbumItems.find((item) => item.id === lookupId) ??
+      [
+        ...polishAlbumTracks,
+        ...polishSparseTracks,
+        ...polishPlaylistTracks,
+        ...polishBloomTracks,
+      ].find((item) => item.id === lookupId) ??
+      navResources[lookupId] ??
+      discoveryTrackItems.find((item) => item.id === lookupId) ??
+      (lookupId === catalogSong.id ? catalogSong : undefined) ??
+      [
+        ...SEARCH_RESULTS.songs,
+        ...Object.values(CHARTS).flatMap((chart) => chart.songs ?? []),
+        ...REPLAY_VIEWS["top-songs"],
+      ].find((item) => item.id === lookupId)
+    );
+  };
   // Queue hooks name songs freely, so an unknown ID still queues as a song.
   const resource = (id) => seedItem(id) ?? track(id, id);
   const playlist = {
@@ -1082,6 +1117,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     detailsSkipLookup: false,
     unplayableIds: [],
     nativeQueueEdit: true,
+    numericPlaylistCatalogIds: false,
     hidePlaylistChanges: false,
     manyPlaylists: false,
     // Test-only: keep `queue` exposed but without splice, as some runtimes do.
@@ -1414,10 +1450,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
 
   const idsFromOptions = (options) => {
     if (Array.isArray(options?.items)) {
-      return options.items.map((item) => String(item?.id));
+      return options.items.map((item) => playlistSourceId(item?.id));
     }
     const list = options?.songs ?? options?.musicVideos ?? [];
-    return Array.isArray(list) ? list.map(String) : [];
+    return Array.isArray(list) ? list.map(playlistSourceId) : [];
   };
   // With an artwork template set, each artwork URL is replaced by it, with
   // `{id}` standing for the resource ID. Without one, the copy is unchanged.
@@ -1444,19 +1480,34 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
   };
   const withFixtureRating = (item) => {
     if (!item.attributes) return item;
+    let rated = item;
     if (state.unratedIds.includes(item.id)) {
       const unrated = { ...item.attributes };
       delete unrated.contentRating;
-      return { ...item, attributes: unrated };
+      rated = { ...item, attributes: unrated };
+    } else {
+      const contentRating = state.explicitSongIds.includes(item.id)
+        ? "explicit"
+        : state.cleanSongIds.includes(item.id)
+          ? "clean"
+          : undefined;
+      if (contentRating) {
+        rated = { ...item, attributes: { ...item.attributes, contentRating } };
+      }
     }
-    const contentRating = state.explicitSongIds.includes(item.id)
-      ? "explicit"
-      : state.cleanSongIds.includes(item.id)
-        ? "clean"
+    const catalogId =
+      state.numericPlaylistCatalogIds &&
+      Object.prototype.hasOwnProperty.call(playlistCatalogIds, item.id)
+        ? playlistCatalogIds[item.id]
         : undefined;
-    return contentRating
-      ? { ...item, attributes: { ...item.attributes, contentRating } }
-      : item;
+    if (!catalogId) return rated;
+    return {
+      ...rated,
+      attributes: {
+        ...rated.attributes,
+        playParams: { ...rated.attributes.playParams, catalogId },
+      },
+    };
   };
   const isExplicitId = (id) =>
     mediaItem(id).attributes?.contentRating === "explicit";
@@ -5890,7 +5941,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       const startWith = options?.startWith;
       let startIndex =
         typeof startWith === "string"
-          ? playable.indexOf(startWith)
+          ? playable.indexOf(playlistSourceId(startWith))
           : Number.isInteger(startWith) &&
               startWith >= 0 &&
               startWith < playable.length
@@ -6435,6 +6486,15 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       if (Object.prototype.hasOwnProperty.call(options, "nativeQueueEdit")) {
         state.nativeQueueEdit = options.nativeQueueEdit === true;
       }
+      if (
+        Object.prototype.hasOwnProperty.call(
+          options,
+          "numericPlaylistCatalogIds",
+        )
+      ) {
+        state.numericPlaylistCatalogIds =
+          options.numericPlaylistCatalogIds === true;
+      }
       if (Object.prototype.hasOwnProperty.call(options, "librarySize")) {
         state.librarySize = Math.max(
           0,
@@ -6675,6 +6735,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       state.detailsSkipLookup = false;
       state.unplayableIds = [];
       state.nativeQueueEdit = true;
+      state.numericPlaylistCatalogIds = false;
       state.hideQueueSplice = false;
       state.queueEditDelayMs = 0;
       state.setQueueDelayMs = 0;
@@ -7083,6 +7144,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           librarySize: state.librarySize,
           libraryView: state.libraryView,
           nativeQueueEdit: state.nativeQueueEdit,
+          numericPlaylistCatalogIds: state.numericPlaylistCatalogIds,
           playlistPrepended: state.playlistPrepended,
           ratings: clone(state.ratings),
           favorites: clone(state.favorites),
@@ -7199,4 +7261,4 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
   }
 }
 
-export const musicFixtureSource = `(${installMusicKitFixture.toString()})(${JSON.stringify(MUSIC_FIXTURE_SEED)}, ${JSON.stringify(Object.keys(FIXTURE_CONTROL_DEFAULTS))});`;
+export const musicFixtureSource = `(${installMusicKitFixture.toString()})(${JSON.stringify(MUSIC_FIXTURE_SEED)}, ${JSON.stringify(Object.keys(FIXTURE_CONTROL_DEFAULTS))}, ${JSON.stringify(PLAYLIST_CATALOG_IDS)});`;

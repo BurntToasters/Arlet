@@ -1281,6 +1281,9 @@ async function delayedAppleIndex(page, check) {
     `document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
     15_000,
   );
+  // The reload restored a parked queue; provider events stay ignored until a
+  // Play replaces it, so seedQueue alone would not reach the app.
+  await leaveNoParkedQueue(page);
   await fixtureCall(page, "seedQueue", [SHORT_QUEUE]);
   const trackDrawer = await openQueue(page);
   const trackSave = await submitSave(page, "Track Target", SHORT_QUEUE);

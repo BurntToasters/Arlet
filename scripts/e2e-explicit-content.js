@@ -7,6 +7,7 @@ import {
   waitFor as pollFor,
   leaveNoParkedQueue,
 } from "./e2e-helpers.js";
+import { PLAYLIST_CATALOG_IDS } from "./e2e-music-fixture.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const EXPLICIT_ID = "song-c";
@@ -24,6 +25,13 @@ const PLAYLIST_TRACK_IDS = [
   PLAYLIST_CLEAN_ID,
   PLAYLIST_LAST_ID,
 ];
+const PLAYLIST_TITLES = {
+  "song-a": "Track A",
+  "song-duplicate": "Duplicate Occurrence",
+  "song-c": "Track C",
+  "song-e": "Track E",
+  "song-f": "Track F",
+};
 const PLAYLIST_NAME = "Fixture Playlist";
 const NOTICE_EVENT = "arlet:action-notice";
 const ERROR_EVENT = "arlet:action-error";
@@ -668,17 +676,23 @@ async function installLateCleanRatings(page, cleanIds) {
     'typeof window.MusicKit?.getInstance?.()?.api?.music === "function"',
   );
   if (!ready) return false;
+  const cleanTitles = Object.fromEntries(
+    cleanIds.map((id) => [
+      PLAYLIST_CATALOG_IDS[id] ?? id,
+      PLAYLIST_TITLES[id] ?? id,
+    ]),
+  );
   return page.evaluate(`
     const api = window.MusicKit?.getInstance?.()?.api;
     if (!api || typeof api.music !== "function") return false;
     if (api.__arletLateCleanOriginal) return true;
     const original = (api.__arletLateCleanOriginal = api.music);
-    const clean = ${q(cleanIds)};
+    const clean = ${q(cleanTitles)};
     api.music = function (path, query, options) {
       if (String(path) === "/v1/catalog/us/songs" && query?.ids !== undefined) {
         const raw = Array.isArray(query.ids) ? query.ids : String(query.ids).split(",");
         const wanted = [
-          ...new Set(raw.map(String).filter((id) => clean.includes(id))),
+          ...new Set(raw.map(String).filter((id) => Object.hasOwn(clean, id))),
         ];
         if (wanted.length > 0) {
           return Promise.resolve({
@@ -686,12 +700,12 @@ async function installLateCleanRatings(page, cleanIds) {
               id,
               type: "songs",
               attributes: {
-                name: id,
+                name: clean[id],
                 artistName: "Fixture Artist",
                 albumName: "Fixture Album",
                 durationInMillis: 180000,
                 contentRating: "clean",
-                playParams: { id, kind: "song" },
+                playParams: { id, kind: "song", catalogId: id },
               },
             })),
           });
@@ -732,7 +746,11 @@ async function checkCleanDuringShuffleOrder(page, check) {
   const run = async ({ explicitIds, cleanIds, lateCleanIds }) => {
     await fixtureCall(page, "reset");
     await fixtureCall(page, "configure", [
-      { explicitSongIds: explicitIds, cleanSongIds: cleanIds },
+      {
+        explicitSongIds: explicitIds,
+        cleanSongIds: cleanIds,
+        numericPlaylistCatalogIds: Boolean(lateCleanIds),
+      },
     ]);
     const ratings = await refreshPlaylistRatings(page, explicitIds);
     const auto = await chooseExplicit(page, "auto");
@@ -808,7 +826,12 @@ async function checkCleanDuringShuffleOrder(page, check) {
         order,
       };
     } finally {
-      if (lateCleanIds) await restoreLateCleanRatings(page);
+      if (lateCleanIds) {
+        await restoreLateCleanRatings(page);
+        await fixtureCall(page, "configure", [
+          { numericPlaylistCatalogIds: false },
+        ]);
+      }
     }
   };
   const skipped = await run({

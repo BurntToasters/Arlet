@@ -1,5 +1,6 @@
 import { Forward, ListPlus, SkipForward, Star, X } from "lucide-preact";
 import type { JSX } from "preact";
+import { useLayoutEffect, useRef } from "preact/hooks";
 import { useAppController } from "../app/context.tsx";
 import { trackRatingTarget } from "../app/ratings.ts";
 import type { Track } from "../domain/music.ts";
@@ -23,9 +24,32 @@ export function SelectionBar({
   onClear: () => void;
 }): JSX.Element | null {
   const controller = useAppController();
-  if (tracks.length < 2) return null;
+  const barRef = useRef<HTMLDivElement>(null);
+  const shown = tracks.length >= 2;
+  // The bar wraps at narrow widths, so publish its real height for the toast
+  // stack's bottom offset instead of assuming a single row.
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    if (!shown || !bar) return;
+    const root = document.documentElement;
+    const update = (): void => {
+      root.style.setProperty(
+        "--selection-bar-height",
+        `${Math.ceil(bar.getBoundingClientRect().height)}px`,
+      );
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty("--selection-bar-height");
+    };
+  }, [shown]);
+  if (!shown) return null;
   return (
     <div
+      ref={barRef}
       className="selection-bar"
       role="toolbar"
       aria-label="Selected songs"

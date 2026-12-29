@@ -882,7 +882,7 @@ async function fatalRender(page, check) {
   await route(
     page,
     "#/library/albums",
-    `Boolean(document.querySelector('.content-area[data-route="library"] .library-card'))`,
+    `Boolean(document.querySelector('.content-area[data-route="library"] .library-card')) || [...document.querySelectorAll('.content-area[data-route="library"] .empty-state h2')].some((node) => node.textContent.trim() === "No albums yet")`,
     15_000,
   );
   await page.evaluate(

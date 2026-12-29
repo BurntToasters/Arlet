@@ -446,6 +446,15 @@ async function openDrawer(page, rows = PLAYLIST_ROWS) {
   );
 }
 
+/**
+ * Rows `.queue-list` renders: every song through the active one, plus upcoming
+ * user songs. Upcoming autoplay songs live in their own section.
+ */
+const drawerListRows = (trace) =>
+  trace.queue.items.filter(
+    (item, index) => index <= trace.queue.index || !isAutoplayId(item.id),
+  ).length;
+
 /** The drawer's mount and phase, and its visible rows, for failure details. */
 const drawerState = (page) =>
   readPage(
@@ -2625,8 +2634,8 @@ async function checkPlayLaterDuringAutoplay(page, check) {
     );
   }
   const onAutoplay = await waitFor(page, CURRENT_IS_AUTOPLAY);
-  await openDrawer(page);
   const before = await snapshot(page);
+  await openDrawer(page, drawerListRows(before));
   const add = async (id) => {
     await fixtureCall(page, "selectContext", [id]);
     const item = `document.querySelector('.context-menu [data-menu-item="play-later"]:not(:disabled)')`;
@@ -2693,7 +2702,8 @@ async function checkPlayLaterMoveWhenSongChanges(page, check) {
     );
   }
   const onAutoplay = await waitFor(page, CURRENT_IS_AUTOPLAY);
-  const drawer = await openDrawer(page);
+  const drawerBefore = await snapshot(page);
+  const drawer = await openDrawer(page, drawerListRows(drawerBefore));
   const addLater = async (id) => {
     await fixtureCall(page, "selectContext", [id]);
     const item = `document.querySelector('.context-menu [data-menu-item="play-later"]:not(:disabled)')`;
