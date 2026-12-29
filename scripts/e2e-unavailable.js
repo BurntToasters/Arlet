@@ -344,8 +344,11 @@ export async function runUnavailable({ page, check, dataDir }) {
     await dismissToasts(page);
     let mark = (await snapshot(page)).transitions.length;
     await fixtureCall(page, "failCurrentItem", ["CONTENT_UNAVAILABLE"]);
-    // MusicKit keeps the later copy of the repeated song, after Track C.
-    const skippedFailing = await waitFor(page, `${TITLE} === "Track C"`);
+    // The repeated song is queued twice, so its first copy plays next.
+    const skippedFailing = await waitFor(
+      page,
+      `${TITLE} === "Duplicate Occurrence"`,
+    );
     snap = await snapshot(page);
     check(
       "a song that fails to start is skipped to the next song",
@@ -376,7 +379,7 @@ export async function runUnavailable({ page, check, dataDir }) {
       .filter((item) => item.type === "next").length;
     check(
       "auto-skip stops after three failures in a row",
-      cappedSkips === 3 && snap.queue.activeId === "song-e",
+      cappedSkips === 3 && snap.queue.activeId === "song-duplicate",
       { cappedSkips, activeId: snap.queue.activeId },
     );
 

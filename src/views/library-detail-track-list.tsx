@@ -64,7 +64,14 @@ export function TrackList({
         ({ item }) => item.id === revealSong || item.catalogId === revealSong,
       );
       if (index >= 0) {
-        return { disc: group.disc, index, key: `${group.disc}:${index}` };
+        const match = group.items[index];
+        if (!match) continue;
+        // Rows are keyed by their album-wide index, not the disc-local one.
+        return {
+          disc: group.disc,
+          index,
+          key: `${group.disc}:${match.index}`,
+        };
       }
     }
     return undefined;

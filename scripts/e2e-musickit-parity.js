@@ -1601,6 +1601,17 @@ async function checkSavedPaths(page, check) {
     (item) => item.type === "setQueue",
   );
   const resumeIds = resume[0]?.ids ?? [];
+  const restoredUserQueue = await waitFor(
+    page,
+    `(() => {
+      const ids = ${FIXTURE}.snapshot().queue.items
+        .filter((item) => !String(item.id).startsWith(${q(AUTOPLAY_PREFIX)}))
+        .map((item) => item.id);
+      return JSON.stringify(ids) === ${q(JSON.stringify(parkedUserIds))};
+    })()`,
+    15_000,
+  );
+  const resumedUserIds = userIdsOf(await snapshot(page));
   await openDrawer(page);
   const createsBefore = (await snapshot(page)).playlistMutations.creates.length;
   const save = await saveAsPlaylist(page, "Autoplay Leftovers", userIds.length);
@@ -1622,7 +1633,11 @@ async function checkSavedPaths(page, check) {
       stopped &&
       resumed &&
       playedAgain &&
-      sameList(resumeIds, parkedUserIds) &&
+      restoredUserQueue &&
+      resumeIds.length > 0 &&
+      resumeIds.every((id) => !isAutoplayId(id)) &&
+      sameList(resumeIds, parkedUserIds.slice(0, resumeIds.length)) &&
+      sameList(resumedUserIds, parkedUserIds) &&
       save.offered &&
       save.closed &&
       created &&
@@ -1631,7 +1646,13 @@ async function checkSavedPaths(page, check) {
     {
       session: { savedAt: session?.savedAt ?? null, ids: sessionIds },
       userIds,
-      handoff: { stopped, resumeIds, parkedUserIds },
+      handoff: {
+        stopped,
+        resumeIds,
+        parkedUserIds,
+        restoredUserQueue,
+        resumedUserIds,
+      },
       save,
       savedIds,
     },
@@ -2694,10 +2715,7 @@ async function checkPlayLaterMoveWhenSongChanges(page, check) {
   const nextAutoplayIndex = beforeTrace.queue.items.findIndex(
     (item) => item.id === nextAutoplay,
   );
-  const expected = beforeTrace.queue.items.map((item) => item.id);
-  if (nextAutoplayIndex >= 0) {
-    expected.splice(nextAutoplayIndex + 1, 0, "extra-2");
-  }
+  let expected = [];
   let secondMenu = false;
   let waiting = false;
   let changedSong = false;
@@ -2735,6 +2753,11 @@ async function checkPlayLaterMoveWhenSongChanges(page, check) {
         `${FIXTURE}.snapshot().queue.activeId === ${q(nextAutoplay)}`,
         8000,
       );
+      const changedTrace = await snapshot(page);
+      expected = changedTrace.queue.items.map((item) => item.id);
+      if (changedTrace.queue.index >= 0) {
+        expected.splice(changedTrace.queue.index + 1, 0, "extra-2");
+      }
       await page.evaluate(
         `window.__ARLET_PARITY_PLAY_NEXT__?.release?.(); return true;`,
       );
@@ -2780,6 +2803,7 @@ async function checkPlayLaterMoveWhenSongChanges(page, check) {
       changedSong &&
       released &&
       settled &&
+      expected.length > 0 &&
       after.queue.activeId === nextAutoplay &&
       sameList(afterIds, expected) &&
       cleared,

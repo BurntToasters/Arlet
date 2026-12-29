@@ -2,7 +2,7 @@ import { LogOut } from "lucide-preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { useAppController } from "../app/context.tsx";
-import { safeErrorMessage } from "../app/controller-support.ts";
+import { reportActionError } from "./action-errors.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
 
 const SIGN_OUT_REQUEST = "arlet:sign-out";
@@ -19,11 +19,9 @@ export function SignOutDialog(): JSX.Element | null {
   const dialogRef = useRef<HTMLElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const [signingOut, setSigningOut] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const onRequest = (): void => {
-      setError(null);
       setSigningOut(false);
       setOpen(true);
     };
@@ -43,12 +41,6 @@ export function SignOutDialog(): JSX.Element | null {
     },
   });
 
-  // Both buttons are disabled while signing out; after a failure Cancel is
-  // enabled again and takes focus back.
-  useEffect(() => {
-    if (open && error && !signingOut) cancelButton.current?.focus();
-  }, [open, error, signingOut]);
-
   if (!open) return null;
 
   const cancel = (): void => {
@@ -57,7 +49,6 @@ export function SignOutDialog(): JSX.Element | null {
   const confirm = (): void => {
     if (signingOut) return;
     setSigningOut(true);
-    setError(null);
     void controller.signOut().then(
       () => {
         setSigningOut(false);
@@ -65,7 +56,8 @@ export function SignOutDialog(): JSX.Element | null {
       },
       (reason: unknown) => {
         setSigningOut(false);
-        setError(`Could not sign out. ${safeErrorMessage(reason)}`);
+        setOpen(false);
+        reportActionError(reason);
       },
     );
   };
@@ -97,11 +89,6 @@ export function SignOutDialog(): JSX.Element | null {
           </ul>
           <p>Pinned playlists are not restored when you sign in again.</p>
         </div>
-        {error ? (
-          <p className="update-modal-error" role="alert">
-            {error}
-          </p>
-        ) : null}
         <div className="update-modal-actions">
           <button
             ref={cancelButton}

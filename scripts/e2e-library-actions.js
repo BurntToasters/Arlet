@@ -210,6 +210,14 @@ async function checkPlaylistSearch(page, check) {
 async function checkPickerFailedPage(page, check) {
   await waitFor(page, `!document.querySelector(".playlist-dialog-backdrop")`);
   await page.evaluate(`
+    localStorage.removeItem("arlet.library.view.v1");
+    await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
+      scope: "current-account",
+      section: "playlists",
+    });
+    return true;`);
+  await reloadApp(page);
+  await page.evaluate(`
     const fixture = window.__ARLET_E2E_MUSIC__;
     fixture.reset();
     fixture.configure({
@@ -278,6 +286,11 @@ async function checkPickerFailedPage(page, check) {
     await page.evaluate(`
       document.querySelector('[aria-label="Close playlist dialog"]')?.click();
       document.querySelector(".action-toast button")?.click();
+      localStorage.removeItem("arlet.library.view.v1");
+      await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
+        scope: "current-account",
+        section: "playlists",
+      });
       window.__ARLET_E2E_MUSIC__.reset();
       return true;`);
   }
@@ -525,7 +538,9 @@ async function checkFavoritesService(page, check) {
       5_000,
     );
     await sleep(800);
-    const starStayed = await page.evaluate(favoriteIs("Undo favorite", "true"));
+    const starStayed = await page.evaluate(
+      `return ${favoriteIs("Undo favorite", "true")};`,
+    );
     check(
       "a failed favorites read keeps the shown star",
       favoritesReadFailed && starStayed,
@@ -699,7 +714,10 @@ async function checkRateLimitedWrite(page, check) {
     await clickMenu(page, "favorite");
     const retried = await waitFor(
       page,
-      `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${mark}).filter((r) => r.method === "POST" && r.path === "${FAVORITES_PATH}" && r.completedAt).length >= 2`,
+      `(() => {
+        const posts = window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${mark}).filter((r) => r.method === "POST" && r.path === "${FAVORITES_PATH}");
+        return posts.length >= 2 && posts.some((r) => r.completedAt);
+      })()`,
       6_000,
     );
     const after = await snapshot(page);
@@ -798,6 +816,23 @@ async function checkAddedAgain(page, check) {
 
 /** Favorites filter: favorites service, page two, and a failed favorites read. */
 async function checkFavoritesFilter(page, check) {
+  try {
+    await runFavoritesFilter(page, check);
+  } finally {
+    await page.evaluate(`
+      localStorage.removeItem("arlet.library.view.v1");
+      for (const section of ["albums", "songs"]) {
+        await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
+          scope: "current-account",
+          section,
+        });
+      }
+      window.__ARLET_E2E_MUSIC__.reset();
+      return true;`);
+  }
+}
+
+async function runFavoritesFilter(page, check) {
   const fresh = async (options) => {
     await page.evaluate(`
       localStorage.removeItem("arlet.library.view.v1");
@@ -841,7 +876,11 @@ async function checkFavoritesFilter(page, check) {
     15_000,
   );
   await toggleFavorites();
-  const albumFiltered = await waitFor(page, `${count} === "1 of 100"`, 15_000);
+  const albumFiltered = await waitFor(
+    page,
+    `(${count}) === "1 of 100"`,
+    15_000,
+  );
   await sleep(200);
   const albumTitles = await titles();
   check(
@@ -866,7 +905,7 @@ async function checkFavoritesFilter(page, check) {
   await toggleFavorites();
   const pageTwoShown = await waitFor(
     page,
-    `${count} === "1 of 120" && document.querySelector('.library-track-list .song-row-shell[data-context-id="lv-song-00105"]') !== null`,
+    `(${count}) === "1 of 120" && document.querySelector('.library-track-list .song-row-shell[data-context-id="lv-song-00105"]') !== null`,
     20_000,
   );
   check("a favorite song on page two is listed", songsReady && pageTwoShown, {
@@ -889,7 +928,7 @@ async function checkFavoritesFilter(page, check) {
   await toggleFavorites();
   const failedShown = await waitFor(
     page,
-    `(${status} ?? "") === "Could not check favorites" && ${count} === "1 of 100"`,
+    `(${status} ?? "") === "Could not check favorites" && (${count}) === "1 of 100"`,
     15_000,
   );
   await sleep(200);
@@ -904,7 +943,7 @@ async function checkFavoritesFilter(page, check) {
     5_000,
   );
   await toggleFavorites();
-  const recovered = await waitFor(page, `${count} === "2 of 100"`, 15_000);
+  const recovered = await waitFor(page, `(${count}) === "2 of 100"`, 15_000);
   await sleep(200);
   const recoveredTitles = await titles();
   check(
@@ -917,15 +956,6 @@ async function checkFavoritesFilter(page, check) {
       recoveredTitles.includes("Library Album 45"),
     { failedShown, failedTitles, recovered, recoveredTitles },
   );
-  await page.evaluate(`
-    localStorage.removeItem("arlet.library.view.v1");
-    for (const section of ["albums", "songs"]) {
-      await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
-        scope: "current-account",
-        section,
-      });
-    }
-    return true;`);
 }
 
 /** The toast stays above the selection bar's own buttons. */

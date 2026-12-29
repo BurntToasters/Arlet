@@ -75,6 +75,7 @@ import { runSessionRestore } from "./e2e-session-restore.js";
 import {
   blockFixtureUrls,
   fixtureCall,
+  leaveNoParkedQueue,
   newestReleaseProof,
   openQueueDrawer,
   reloadPage,
@@ -3329,6 +3330,8 @@ async function runPlaylistSaveQuitChecks({ check, tokenFixture, profileRoot }) {
       return body({ page, pid });
     });
   const startHeldSave = async (page, name) => {
+    // A parked restore ignores the fixture until something plays through the app.
+    await leaveNoParkedQueue(page);
     await fixtureCall(page, "reset");
     await fixtureCall(page, "configure", [{ holdPlaylistAdd: true }]);
     await fixtureCall(page, "seedQueue", [300]);
@@ -3339,12 +3342,19 @@ async function runPlaylistSaveQuitChecks({ check, tokenFixture, profileRoot }) {
         `document.querySelector(".queue-drawer[data-state='open'] .queue-toolbar")`,
         8000,
       ));
-    await page.evaluate(
-      `document.querySelector(".queue-row")?.click(); return true;`,
+    const seeded = await waitFor(
+      page,
+      `document.querySelector(".queue-drawer[data-state='open'] .queue-row")?.getAttribute("aria-label")?.includes("bulk-0 by Fixture Artist")`,
+      8000,
     );
+    await page.evaluate(`
+      [...document.querySelectorAll(".queue-row")]
+        .find((node) => node.getAttribute("aria-label")?.includes("bulk-0 by Fixture Artist"))?.click();
+      return true;`);
     const playing = await waitFor(
       page,
-      `document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause"`,
+      `document.querySelector(".play-button")?.getAttribute("aria-label") === "Pause" &&
+        document.querySelector(".player-bar .player-track-copy strong")?.textContent === "bulk-0"`,
       10_000,
     );
     await page.evaluate(`
@@ -3374,13 +3384,14 @@ async function runPlaylistSaveQuitChecks({ check, tokenFixture, profileRoot }) {
       `window.__ARLET_E2E_MUSIC__.snapshot().playlistAddHeld === 1`,
       10_000,
     );
-    return { toolbar, playing, offered, typed, submitted, held };
+    return { toolbar, seeded, playing, offered, typed, submitted, held };
   };
 
   try {
     const kept = await launchWithFixture(async ({ page, pid }) => {
       try {
         const started = await startHeldSave(page, "Quit While Saving");
+        if (!started.held) return { ...started };
         await page.evaluate(`
           const native = window.fetch;
           window.__ARLET_E2E_QUIT_FETCH__ = native;

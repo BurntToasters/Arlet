@@ -1064,7 +1064,7 @@ async function shuffleDuringSlowPlay(page, check) {
   await sleep(4500);
   const afterOn = await state(page);
   const pressedOn = await page.evaluate(
-    `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed")`,
+    `return document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed");`,
   );
   const uniqueOn = new Set(afterOn.queueIds).size === afterOn.queueIds.length;
   await page.evaluate(
@@ -1083,7 +1083,7 @@ async function shuffleDuringSlowPlay(page, check) {
   );
   const afterOff = await state(page);
   const pressedOff = await page.evaluate(
-    `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed")`,
+    `return document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed");`,
   );
   const uniqueOff =
     new Set(afterOff.queueIds).size === afterOff.queueIds.length;

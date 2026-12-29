@@ -444,23 +444,14 @@ async function checkRefillRepeatedChunk(page, check) {
     location.hash = "#/home";
     return true;
   `);
-  await page.evaluate(
-    `location.hash = "#/playlist/playlist-big"; return true;`,
-  );
-  const listed = await waitFor(
-    page,
-    `document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")`,
-    15_000,
-  );
-  await page.evaluate(
-    `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
-  );
+  await dismissToasts(page);
+  const played = await pickFromMenu(page, BIG_PLAYLIST_TARGET, "play-now");
+  await openQueueDrawer(page);
   const started = await waitFor(
     page,
     `${FIXTURE}.snapshot().transitions.some((item) => item.type === "play")`,
     15_000,
   );
-  await openQueueDrawer(page);
   const restCount = `(() => {
     const note = document.querySelector(".queue-rest-note")?.textContent ?? "";
     const match = /([0-9,]+) more songs?/.exec(note);
@@ -504,7 +495,7 @@ async function checkRefillRepeatedChunk(page, check) {
     .map(([id, count]) => ({ id, count }));
   check(
     "a repeated song inside one refill chunk queues every row once with no doubles",
-    listed &&
+    played &&
       started &&
       initialRest &&
       sameIds(queued, expected) &&
@@ -1034,14 +1025,6 @@ async function clearAddedWithAlbum(page) {
 
 /** A failed later page is retried until it loads, or reported once. */
 async function checkLaterPageRetry(page, check) {
-  await page.evaluate(
-    `location.hash = "#/playlist/playlist-big"; return true;`,
-  );
-  await waitFor(
-    page,
-    `document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")`,
-    15_000,
-  );
   for (const [times, label, expectLoaded] of [
     [
       2,
@@ -1060,18 +1043,13 @@ async function checkLaterPageRetry(page, check) {
       });
       return true;`);
     await dismissToasts(page);
-    await page.evaluate(
-      `location.hash = "#/playlist/playlist-big"; return true;`,
-    );
-    await waitFor(
+    const played = await pickFromMenu(page, BIG_PLAYLIST_TARGET, "play-now");
+    await openQueueDrawer(page);
+    const started = await waitFor(
       page,
-      `document.querySelector(".library-track-row")?.textContent.includes("Big Track 0")`,
+      `${FIXTURE}.snapshot().transitions.some((item) => item.type === "play")`,
       15_000,
     );
-    await page.evaluate(
-      `document.querySelectorAll(".library-track-row")[0]?.click(); return true;`,
-    );
-    await openQueueDrawer(page);
     const loaded = expectLoaded
       ? await waitFor(
           page,
@@ -1086,15 +1064,23 @@ async function checkLaterPageRetry(page, check) {
     await sleep(300);
     const toasts = await page.evaluate(`return ${TOASTS};`);
     const rest = await page.evaluate(`return ${REST_NOTE};`);
+    const failHits = await page.evaluate(
+      `return ${FIXTURE}.snapshot().failPathHits.filter((hit) => String(hit.path).includes("playlist-big/tracks?offset=300")).length;`,
+    );
     const notices = toasts.filter((text) =>
       text.includes("couldn't be loaded"),
     );
     check(
       label,
-      expectLoaded
-        ? loaded && notices.length === 0
-        : loaded && notices.length === 1 && rest.includes("184 more songs"),
-      { loaded, rest, notices },
+      played &&
+        started &&
+        (expectLoaded
+          ? loaded && notices.length === 0 && failHits >= 2
+          : loaded &&
+            notices.length === 1 &&
+            rest.includes("184 more songs") &&
+            failHits >= 4),
+      { played, started, loaded, rest, notices, failHits },
     );
     await page.evaluate(`
       ${FIXTURE}.configure({ failPaths: [] });

@@ -1105,7 +1105,7 @@ async function detailHeaderContrast(page, selectors) {
   for (const theme of THEMES) {
     await setTheme(page, theme);
     for (const cover of ["#ffffff", "#000000"]) {
-      const prepared = await page.evaluate(`(async () => {
+      const prepared = await page.evaluate(`
         const hero = document.querySelector(".library-detail-hero");
         const image = hero?.querySelector(
           "img.detail-hero-backdrop, img.artist-hero-backdrop, img.artist-hero-banner",
@@ -1122,7 +1122,7 @@ async function detailHeaderContrast(page, selectors) {
           requestAnimationFrame(() => requestAnimationFrame(resolve)),
         );
         return true;
-      })()`);
+      `);
       if (!prepared) continue;
       await sleep(80);
       const boxes = await page.evaluate(`

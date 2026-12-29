@@ -1260,7 +1260,7 @@ async function settingsBusy(page, check, trace) {
     await openSettings(page);
     await page.evaluate(`
       const native = window.fetch.bind(window);
-      window.__UI_AUDIT_UPDATE_HOLD__ = { native, release: null };
+      window.__UI_AUDIT_UPDATE_HOLD__ = { native, release: null, held: false };
       window.fetch = (input, init) => {
         let command = "";
         try {
@@ -1268,9 +1268,10 @@ async function settingsBusy(page, check, trace) {
           if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
         } catch {}
         if (command === "check_update") {
+          window.__UI_AUDIT_UPDATE_HOLD__.held = true;
           return new Promise((resolve) => {
             window.__UI_AUDIT_UPDATE_HOLD__.release = () =>
-              resolve(new Response("null", {
+              resolve(new Response(JSON.stringify(null), {
                 headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
               }));
           });
@@ -1290,7 +1291,7 @@ async function settingsBusy(page, check, trace) {
         `(() => {
           const button = [...document.querySelectorAll(".update-actions button")]
             .find((node) => node.textContent.trim() === "Checking…");
-          return Boolean(button) && document.activeElement === button && button.getAttribute("aria-disabled") === "true";
+          return Boolean(button) && document.activeElement === button && button.getAttribute("aria-disabled") === "true" && window.__UI_AUDIT_UPDATE_HOLD__?.held === true;
         })()`,
         5000,
       );

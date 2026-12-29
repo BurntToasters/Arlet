@@ -661,6 +661,59 @@ async function checkCleanWhileLoading(page, check) {
   await fixtureCall(page, "configure", [{ delayPaths: [], delayMs: 800 }]);
 }
 
+/** Answers the catalog lookup with clean ratings for the late-clean songs. */
+async function installLateCleanRatings(page, cleanIds) {
+  const ready = await waitFor(
+    page,
+    'typeof window.MusicKit?.getInstance?.()?.api?.music === "function"',
+  );
+  if (!ready) return false;
+  return page.evaluate(`
+    const api = window.MusicKit?.getInstance?.()?.api;
+    if (!api || typeof api.music !== "function") return false;
+    if (api.__arletLateCleanOriginal) return true;
+    const original = (api.__arletLateCleanOriginal = api.music);
+    const clean = ${q(cleanIds)};
+    api.music = function (path, query, options) {
+      if (String(path) === "/v1/catalog/us/songs" && query?.ids !== undefined) {
+        const raw = Array.isArray(query.ids) ? query.ids : String(query.ids).split(",");
+        const wanted = [
+          ...new Set(raw.map(String).filter((id) => clean.includes(id))),
+        ];
+        if (wanted.length > 0) {
+          return Promise.resolve({
+            data: wanted.map((id) => ({
+              id,
+              type: "songs",
+              attributes: {
+                name: id,
+                artistName: "Fixture Artist",
+                albumName: "Fixture Album",
+                durationInMillis: 180000,
+                contentRating: "clean",
+                playParams: { id, kind: "song" },
+              },
+            })),
+          });
+        }
+      }
+      return original.call(this, path, query, options);
+    };
+    return true;
+  `);
+}
+
+async function restoreLateCleanRatings(page) {
+  return page.evaluate(`
+    const api = window.MusicKit?.getInstance?.()?.api;
+    if (api?.__arletLateCleanOriginal) {
+      api.music = api.__arletLateCleanOriginal;
+      delete api.__arletLateCleanOriginal;
+    }
+    return true;
+  `);
+}
+
 /**
  * Clean turned on during a shuffled playlist keeps the collection order, so
  * Shuffle off returns to playlist order. The second run starts from unrated
@@ -697,59 +750,66 @@ async function checkCleanDuringShuffleOrder(page, check) {
     );
     const shuffled = await setShuffle(page, true);
     await sleep(500);
+    let lateCleanLookup = true;
     if (lateCleanIds) {
       await fixtureCall(page, "configure", [
         { explicitSongIds: explicitIds, cleanSongIds: lateCleanIds },
       ]);
+      lateCleanLookup = await installLateCleanRatings(page, lateCleanIds);
     }
-    const cleaned = await chooseExplicit(page, "clean");
-    const filtered = await waitFor(
-      page,
-      `(() => {
-        const ids = ${FIXTURE}.snapshot().queue.items.map((item) => item.id);
-        return ids.length > 0 && ids.every((id) => !${q(explicitIds)}.includes(id));
-      })()`,
-      10_000,
-    );
-    await sleep(500);
-    const shuffledOff = await setShuffle(page, false);
-    const order = deduped.filter((id) => !explicitIds.includes(id));
-    const ordered = await waitFor(
-      page,
-      `(() => {
-        const s = ${FIXTURE}.snapshot();
-        return JSON.stringify(s.queue.items.map((item) => item.id)) === ${q(JSON.stringify(order))} && s.queue.activeId === "song-a";
-      })()`,
-      10_000,
-    );
-    const after = await snapshot(page);
-    const ids = after.queue.items.map((item) => item.id);
-    const title = await page.evaluate(
-      `document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null`,
-    );
-    const pressed = await page.evaluate(
-      `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed")`,
-    );
-    return {
-      ratings,
-      auto,
-      clicked,
-      playing,
-      queuedAll,
-      shuffled,
-      cleaned,
-      filtered,
-      shuffledOff,
-      title,
-      pressed,
-      ids,
-      ordered,
-      sameOrder:
-        ordered &&
-        JSON.stringify(ids) === JSON.stringify(order) &&
-        after.queue.activeId === "song-a",
-      order,
-    };
+    try {
+      const cleaned = await chooseExplicit(page, "clean");
+      const filtered = await waitFor(
+        page,
+        `(() => {
+          const ids = ${FIXTURE}.snapshot().queue.items.map((item) => item.id);
+          return ids.length > 0 && ids.every((id) => !${q(explicitIds)}.includes(id));
+        })()`,
+        10_000,
+      );
+      await sleep(500);
+      const shuffledOff = await setShuffle(page, false);
+      const order = deduped.filter((id) => !explicitIds.includes(id));
+      const ordered = await waitFor(
+        page,
+        `(() => {
+          const s = ${FIXTURE}.snapshot();
+          return JSON.stringify(s.queue.items.map((item) => item.id)) === ${q(JSON.stringify(order))} && s.queue.activeId === "song-a";
+        })()`,
+        10_000,
+      );
+      const after = await snapshot(page);
+      const ids = after.queue.items.map((item) => item.id);
+      const title = await page.evaluate(
+        `document.querySelector(".player-bar .player-track-copy strong")?.textContent ?? null`,
+      );
+      const pressed = await page.evaluate(
+        `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed")`,
+      );
+      return {
+        ratings,
+        auto,
+        clicked,
+        playing,
+        queuedAll,
+        shuffled,
+        lateCleanLookup,
+        cleaned,
+        filtered,
+        shuffledOff,
+        title,
+        pressed,
+        ids,
+        ordered,
+        sameOrder:
+          ordered &&
+          JSON.stringify(ids) === JSON.stringify(order) &&
+          after.queue.activeId === "song-a",
+        order,
+      };
+    } finally {
+      if (lateCleanIds) await restoreLateCleanRatings(page);
+    }
   };
   const skipped = await run({
     explicitIds: ["song-duplicate"],
@@ -777,6 +837,7 @@ async function checkCleanDuringShuffleOrder(page, check) {
       allClean.playing &&
       allClean.queuedAll &&
       allClean.shuffled &&
+      allClean.lateCleanLookup &&
       allClean.cleaned &&
       allClean.filtered &&
       allClean.shuffledOff &&

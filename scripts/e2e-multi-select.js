@@ -783,7 +783,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
       page,
       `!document.querySelector(".selection-bar")`,
     );
-    const barFocus = await page.evaluate(activeRow);
+    const barFocus = await page.evaluate(`return ${activeRow};`);
     record(
       "Escape in the selection bar clears the selection and focuses the anchor row",
       favoriteFocused &&
@@ -811,7 +811,7 @@ export async function runMultiSelect({ page, check, artifactDir }) {
       page,
       `!document.querySelector(".selection-bar")`,
     );
-    const clearFocus = await page.evaluate(activeRow);
+    const clearFocus = await page.evaluate(`return ${activeRow};`);
     record(
       "Clear in the selection bar puts focus on the anchor row",
       clearedByButton && clearFocus.id === songId(11) && clearFocus.isRow,

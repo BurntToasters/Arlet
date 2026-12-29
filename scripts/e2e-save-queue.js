@@ -1131,6 +1131,14 @@ async function updatePrompt(page, check) {
 /** Save as playlist on Home loads the folder tree for its Folder select. */
 async function folderTreeInDialog(page, check) {
   await page.evaluate(`location.hash = "#/home"; return true;`);
+  await page.evaluate(`
+    for (const section of ["playlists", "playlist-folder:root"]) {
+      await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
+        scope: "current-account",
+        section,
+      });
+    }
+    return true;`);
   const reloaded = await reloadWithFixtureOptions(page, { libraryView: true });
   const connected = await waitFor(
     page,
@@ -1308,7 +1316,7 @@ async function delayedAppleIndex(page, check) {
   );
   const addedRow = await waitFor(
     page,
-    `${LAST_ROW_NUMBER} === "${SHORT_QUEUE + 1}"`,
+    `${LAST_ROW_NUMBER} === "${String(SHORT_QUEUE + 1).padStart(2, "0")}"`,
     10_000,
   );
   const retryRead = (await snapshot(page)).requests.some(

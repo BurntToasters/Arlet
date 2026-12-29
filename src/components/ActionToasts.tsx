@@ -1,6 +1,6 @@
 import { Check, CircleAlert, X } from "lucide-preact";
 import type { JSX } from "preact";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ACTION_ERROR_EVENT, ACTION_NOTICE_EVENT } from "./action-errors.ts";
 
 export const ACTION_TOAST_LIMIT = 3;
@@ -45,7 +45,8 @@ export function ActionToasts(): JSX.Element {
     window.clearTimeout(timers.current.get(id));
   };
 
-  useEffect(() => {
+  // Layout effect so a notice reported during startup finds its listener.
+  useLayoutEffect(() => {
     const listen =
       (kind: ToastKind) =>
       (event: Event): void => {

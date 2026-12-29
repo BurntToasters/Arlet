@@ -1064,7 +1064,8 @@ export function createAppController(
       const saves = Promise.allSettled([
         playbackSession.saveNow(),
         preferences.saveQueue(),
-        waitForPlaylistWrites(false),
+        // The page marks a cutoff if its wait reaches the limit first.
+        waitForPlaylistWrites(true),
       ]);
       // A slow pause must never delay the saves or the native quit limit.
       void playback.pause().catch((error: unknown) => {

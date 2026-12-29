@@ -235,13 +235,21 @@ export async function runQueueEdit({ page, check, dataDir }) {
     },
   );
 
-  // Phase 3, native tier: turning shuffle off ends the lease without reordering
-  // (MusicKit is already off). A native move then keeps the current index.
+  // Phase 3, native tier: turning shuffle off restores the collection order
+  // after the earlier edits. Once that finishes, a native move keeps the
+  // current index.
+  const shuffleOffMark = (await snapshotOf(page)).transitions.length;
   await page.evaluate(`${SHUFFLE_BUTTON}?.click(); return true;`);
-  await waitFor(
+  const shuffleOff = await waitFor(
     page,
     `${SHUFFLE_BUTTON}?.getAttribute("aria-pressed") === "false"`,
   );
+  const restoredOrder = await waitFor(
+    page,
+    `JSON.stringify(${DRAWER_IDS}) === ${JSON.stringify(JSON.stringify(["song-a", "song-duplicate", "song-c", "song-f"]))}`,
+    5000,
+  );
+  const shuffleOffSettled = await waitFor(page, rebuildSettled(shuffleOffMark));
   await page.evaluate(`
     window.__ARLET_E2E_MUSIC__.configure({ nativeQueueEdit: true });
     return true;
@@ -262,7 +270,10 @@ export async function runQueueEdit({ page, check, dataDir }) {
   const sinceMove = afterMove.transitions.slice(mark3);
   check(
     "reorder through native queue methods keeps the current index with no new play transition",
-    moved &&
+    shuffleOff &&
+      restoredOrder &&
+      shuffleOffSettled &&
+      moved &&
       movedVisible &&
       sameIds(ids(afterMove), expectedMoved) &&
       sameIds(await drawerIds(page), expectedMoved) &&
@@ -1700,6 +1711,16 @@ async function checkKeepLargeCollection(page, check) {
   await fixtureCall(page, "reset");
   await dismissToasts(page);
   const started = await playFirstRow(page);
+  const initialOpened = await openQueueDrawer(page);
+  const initialSettled = await waitFor(
+    page,
+    `${DRAWER_ROWS}.length === 6 && !document.querySelector(".queue-rest-note")`,
+    15_000,
+  );
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    return true;
+  `);
   await fixtureCall(page, "selectContext", [
     { id: "playlist-big", kind: "playlist", source: "library" },
   ]);
@@ -1743,6 +1764,8 @@ async function checkKeepLargeCollection(page, check) {
   check(
     "Keep puts back every song of a very large playlist, in order, with no notice",
     started &&
+      initialOpened &&
+      initialSettled &&
       added &&
       onAlbum &&
       /1,?199 songs/u.test(asked?.text ?? "") &&

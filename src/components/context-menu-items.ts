@@ -38,7 +38,7 @@ import { isEditableTarget } from "../app/shortcuts.ts";
 import type { AppController } from "../app/controller.ts";
 import {
   isLibraryTarget,
-  ratingResourceType,
+  ratingKeyOf,
   trackRatingTarget,
 } from "../app/ratings.ts";
 import { idSource, type Track } from "../domain/music.ts";
@@ -46,7 +46,7 @@ import { isUnplayableAlbum } from "../musickit/normalize.ts";
 import { catalogSongIdOf } from "../musickit/song-info.ts";
 import type { TrackNavigation } from "../musickit/song-navigation.ts";
 import type { Route } from "../routing/router.ts";
-import { getState, ratingKey } from "../state.ts";
+import { getState } from "../state.ts";
 import { requestPlaylistDialog } from "./playlist-events.ts";
 import { requestSongInfo } from "./SongInfoDialog.tsx";
 import {
@@ -619,14 +619,13 @@ export function buildItems({
   }
 
   const ratingTarget = ratingTargetOf(target);
-  const ratingType = ratingTarget && ratingResourceType(ratingTarget);
-  if (ratingTarget && ratingType) {
-    const liked = getState().ratings[ratingKey(ratingType, ratingTarget.id)];
+  const targetRatingKey = ratingTarget ? ratingKeyOf(ratingTarget) : undefined;
+  if (ratingTarget && targetRatingKey) {
+    const liked = getState().ratings[targetRatingKey];
     // Toggle against the value at click time, not at menu build time.
     const toggle = (value: 1 | -1): (() => void) =>
       run(() => {
-        const current =
-          getState().ratings[ratingKey(ratingType, ratingTarget.id)];
+        const current = getState().ratings[targetRatingKey];
         void controller.rate(ratingTarget, current === value ? 0 : value);
       });
     libraryItems.push(

@@ -1134,11 +1134,17 @@ async function requiredUpdateLeavesMini(
     identifier: shortener.identifier,
   });
   state.injected.splice(state.injected.indexOf(shortener.identifier), 1);
+  await reloadShell(page);
+  const gateBack = await waitFor(
+    page,
+    `Boolean(document.getElementById(${q(GATE_ID)}))`,
+    20_000,
+  );
 
   // A busy Check for updates keeps focus and traps Shift+Tab in the dialog.
   await page.evaluate(`
     const native = window.fetch.bind(window);
-    window.__ARLET_CLOUD_CHECK__ = { native, release: null };
+    window.__ARLET_CLOUD_CHECK__ = { native, release: null, held: false };
     window.fetch = (input, init) => {
       let command = "";
       try {
@@ -1146,9 +1152,10 @@ async function requiredUpdateLeavesMini(
         if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
       } catch {}
       if (command === "check_update") {
+        window.__ARLET_CLOUD_CHECK__.held = true;
         return new Promise((resolve) => {
           window.__ARLET_CLOUD_CHECK__.release = () =>
-            resolve(new Response("null", {
+            resolve(new Response(JSON.stringify(null), {
               headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
             }));
         });
@@ -1167,7 +1174,7 @@ async function requiredUpdateLeavesMini(
     `(() => {
       const button = [...document.querySelectorAll(".update-modal button")]
         .find((node) => node.textContent.trim() === "Check for updates");
-      return Boolean(button) && document.activeElement === button && button.getAttribute("aria-disabled") === "true";
+      return Boolean(button) && document.activeElement === button && button.getAttribute("aria-disabled") === "true" && window.__ARLET_CLOUD_CHECK__?.held === true;
     })()`,
     5000,
   );
@@ -1198,13 +1205,15 @@ async function requiredUpdateLeavesMini(
     return Boolean(document.querySelector(".update-modal")?.contains(document.activeElement));`);
   check(
     "a busy Check for updates keeps focus and Shift+Tab stays in the required-update dialog",
-    checkFocused &&
+    gateBack &&
+      checkFocused &&
       busyFocus &&
       busyState.ariaDisabled === "true" &&
       busyState.disabled === false &&
       busyState.focused &&
       shiftTabInside,
     {
+      gateBack,
       checkFocused,
       busyFocus,
       busyState,

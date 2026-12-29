@@ -217,6 +217,9 @@
   color: var(--text-muted);
   font-size: 12px;
 }
+#debug-mode-help {
+  overflow-wrap: anywhere;
+}
 .settings-item .settings-field-help {
   margin-top: 5px;
 }

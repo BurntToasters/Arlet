@@ -880,12 +880,15 @@ async function searchSuggestions(page, check) {
   const suggestionStatusText = await page.evaluate(
     `return document.querySelector("[data-search-suggestion-status]")?.textContent ?? null;`,
   );
+  const updatingShown = await page.evaluate(
+    `return document.body.textContent.includes("Updating suggestions");`,
+  );
   check(
     "the suggestion count is spoken once the reply settles, never as updating",
     suggestionStatus &&
       suggestionStatusText === "3 suggestions" &&
-      !document.body.textContent.includes("Updating suggestions"),
-    { suggestionStatus, suggestionStatusText },
+      !updatingShown,
+    { suggestionStatus, suggestionStatusText, updatingShown },
   );
   const suggestionsGlass = await page.evaluate(
     GLASS_STATE(".search-suggestions"),

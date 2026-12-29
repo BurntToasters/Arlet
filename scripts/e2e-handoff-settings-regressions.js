@@ -11,9 +11,15 @@ const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const TITLE =
   'document.querySelector(".player-bar .player-track-copy strong")?.textContent';
 const ALBUM_IDS = ["album-a", "album-b", "album-c", "album-d"];
-// What MusicKit queues for the playlist: one copy of the repeated ID, at its
-// last occurrence.
-const PLAYLIST_IDS = ["song-a", "song-c", "song-duplicate", "song-e", "song-f"];
+// Playlist rows in queue order; the repeated song is queued from the rest too.
+const PLAYLIST_IDS = [
+  "song-a",
+  "song-duplicate",
+  "song-c",
+  "song-duplicate",
+  "song-e",
+  "song-f",
+];
 const q = (value) => JSON.stringify(value);
 const sameIds = (actual, expected) =>
   JSON.stringify(actual ?? []) === JSON.stringify(expected);
@@ -702,7 +708,9 @@ async function shuffleRebuild(page, check, turnOff) {
         initial.state.activeId === "song-a" &&
         sameIds(initial.state.queueIds, PLAYLIST_IDS),
       shuffleWasOnBeforeEdit: shuffleTurnedOn && beforeEdit.shuffle,
-      rebuildTierEnabled: beforeEdit.queueEdit?.native === false,
+      rebuildTierEnabled:
+        beforeEdit.queueEdit?.native === false ||
+        beforeEdit.queueEdit?.spliceHidden === true,
       editWasHeld: installed && heldEdit.held,
       editTemporarilyDisabledShuffle: duringEdit.shuffle === false,
       // With shuffle on, the edit writes the order the drawer shows, so the

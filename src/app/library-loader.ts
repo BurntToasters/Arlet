@@ -185,7 +185,6 @@ export function createLibraryLoader(
   };
 
   const verifyPendingPlaylists = (generation: number): void => {
-    reconcilePendingPlaylists();
     for (const [id, playlist] of pendingPlaylists) {
       if (retryingPlaylists.has(id)) continue;
       retryingPlaylists.add(id);

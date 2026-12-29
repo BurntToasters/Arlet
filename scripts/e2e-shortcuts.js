@@ -926,7 +926,11 @@ export async function runShortcuts({ page, check }) {
     const rect = ${OVERLAY}?.getBoundingClientRect();
     return Boolean(rect) && rect.left > 4 && rect.top > 4;
   `);
-  await clickAt(page, 4, 4);
+  const backdropPoint = await page.evaluate(`
+    const rect = document.querySelector(".playlist-dialog-backdrop")?.getBoundingClientRect();
+    return rect ? { x: 4, y: Math.round(rect.top + 4) } : null;
+  `);
+  if (backdropPoint) await clickAt(page, backdropPoint.x, backdropPoint.y);
   const backdropClosed = await waitFor(page, `!${OVERLAY_OPEN}`);
   const backdropRestored = await page.evaluate(
     `return ${PLAY_BUTTON_FOCUSED};`,

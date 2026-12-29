@@ -8,6 +8,12 @@ import {
   waitFor as pollFor,
 } from "./e2e-helpers.js";
 import { confirmSignOut } from "./e2e-account-session.js";
+import {
+  borrowClipboard,
+  readCopiedText,
+  REPORT_PREFIX,
+  restoreClipboard,
+} from "./e2e-clipboard.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
@@ -810,36 +816,27 @@ async function settingsSave(page, check, dataDir, logDir, artifactDir) {
   return { before, volume, failedSave, recoveredTheme, afterRecovery };
 }
 
-async function installClipboardSpy(page) {
-  await page.evaluate(`
-    if (!window.__ARLET_AUDIT_INVOKE__) {
-      const original = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
-      window.__ARLET_AUDIT_INVOKE__ = original;
-      window.__ARLET_AUDIT_CLIPBOARD__ = [];
-      window.__TAURI_INTERNALS__.invoke = (command, args, ...rest) => {
-        if (command === "plugin:clipboard-manager|write_text") {
-          window.__ARLET_AUDIT_CLIPBOARD__.push(String(args?.text ?? ""));
-          return Promise.resolve(null);
-        }
-        return original(command, args, ...rest);
-      };
-    }
-    window.__ARLET_AUDIT_CLIPBOARD__.length = 0;
-    return true;`);
-}
-
 async function copyDiagnostics(page) {
-  await installClipboardSpy(page);
-  const clicked = await page.evaluate(`
-    const button = [...document.querySelectorAll("button")]
-      .find((node) => node.textContent.includes("Copy diagnostics report"));
-    button?.click();
-    return Boolean(button);`);
-  if (!clicked) return null;
-  await waitFor(page, `window.__ARLET_AUDIT_CLIPBOARD__.length > 0`, 5000);
-  return page.evaluate(
-    `return window.__ARLET_AUDIT_CLIPBOARD__.at(-1) ?? null;`,
-  );
+  const clipboard = await borrowClipboard(page);
+  if (!clipboard.writable) return null;
+  let report;
+  try {
+    const clicked = await page.evaluate(`
+      const button = [...document.querySelectorAll("button")]
+        .find((node) => node.textContent.includes("Copy diagnostics report"));
+      button?.click();
+      return Boolean(button);`);
+    if (!clicked) return null;
+    const copied = await waitFor(
+      page,
+      `[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Copied")`,
+      6000,
+    );
+    if (copied) report = await readCopiedText(page, REPORT_PREFIX);
+  } finally {
+    restoreClipboard(clipboard.previous, report);
+  }
+  return report ?? null;
 }
 
 async function failHomeDate(page, message) {
@@ -885,9 +882,24 @@ async function fatalRender(page, check) {
   await route(
     page,
     "#/library/albums",
-    `document.querySelector(".library-card, .library-card-grid, .content-area .empty-state")`,
+    `Boolean(document.querySelector('.content-area[data-route="library"] .library-card'))`,
     15_000,
   );
+  await page.evaluate(
+    `document.querySelector(".titlebar-status")?.click(); return true;`,
+  );
+  await waitFor(
+    page,
+    `Boolean(document.querySelector(".connection-popover"))`,
+    3000,
+  );
+  const refreshShown = await page.evaluate(`
+    const text = document.querySelector(".connection-popover")?.textContent ?? "";
+    return text.includes("Last refreshed") && !text.includes("Not refreshed yet");`);
+  await page.evaluate(
+    `document.querySelector(".titlebar-status")?.click(); return true;`,
+  );
+  await waitFor(page, `!document.querySelector(".connection-popover")`, 3000);
   await page.evaluate(`
     window.__ARLET_AUDIT_DTF__ ??= Intl.DateTimeFormat;
     const Original = window.__ARLET_AUDIT_DTF__;
@@ -901,7 +913,9 @@ async function fatalRender(page, check) {
       apply(target, thisArg, args) { check(args[1]); return new target(...args); },
     });
     return true;`);
-  await page.evaluate(`location.hash = "#/settings"; return true;`);
+  await page.evaluate(
+    `document.querySelector(".titlebar-status")?.click(); return true;`,
+  );
   const shown = await waitFor(
     page,
     `Boolean(document.querySelector(".fatal-render-error"))`,
@@ -944,6 +958,7 @@ async function fatalRender(page, check) {
   check(
     "the fatal error screen tells the truth and its Copy diagnostics report keeps the failure across Reload Arlet",
     shown &&
+      refreshShown &&
       screen.copy &&
       screen.reload &&
       truthful &&
@@ -952,6 +967,7 @@ async function fatalRender(page, check) {
       persisted,
     {
       shown,
+      refreshShown,
       screen,
       beforeOk,
       reloaded,
@@ -959,7 +975,7 @@ async function fatalRender(page, check) {
       reportBefore: reportBefore?.slice(0, 400) ?? null,
     },
   );
-  return { shown, screen, beforeOk, reloaded, persisted };
+  return { shown, refreshShown, screen, beforeOk, reloaded, persisted };
 }
 
 async function errorPages(page, check, logDir) {
@@ -1021,7 +1037,7 @@ async function errorPages(page, check, logDir) {
     await page.evaluate(`location.hash = "#/search"; return true;`);
     const searchShown = await waitFor(
       page,
-      `Boolean(document.querySelector(".search-form input")) && !document.querySelector(".content-area .empty-state")`,
+      `Boolean(document.querySelector(".search-form input")) && Boolean(document.querySelector(".search-source-tabs")) && ![...document.querySelectorAll(".content-area h2")].some((node) => node.textContent.includes("couldn't be shown"))`,
       10_000,
     );
     detail = {

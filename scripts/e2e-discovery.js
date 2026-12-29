@@ -1247,9 +1247,12 @@ async function recentSearchOpens(page, check) {
     "#/search",
     `document.querySelector(${q(SEARCH_INPUT)})?.value === "" && !document.querySelector(".search-groups") && ${SEARCH_IDLE}`,
   );
-  await page.evaluate(
-    `document.querySelector(${q(SEARCH_INPUT)})?.focus(); return true;`,
-  );
+  await page.evaluate(`
+    const input = document.querySelector(${q(SEARCH_INPUT)});
+    if (!input) return false;
+    input.blur();
+    input.focus();
+    return document.activeElement === input;`);
   const recentRowShown = await waitFor(
     page,
     `!document.querySelector(${q(SUGGESTION_POPUP)})?.hidden && [...document.querySelectorAll(${q(SUGGESTION_OPTIONS)})].some((node) => node.querySelector(".search-suggestion-copy > span")?.textContent === "discovery")`,
@@ -1509,58 +1512,50 @@ async function searchHistoryBack(page, check) {
     `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "discovery" && item.completedAt !== undefined)`,
     10_000,
   );
-  const entriesStart = await page.evaluate("return history.length;");
   await typeInto(page, SEARCH_INPUT, "pol");
   const typedSecond = await waitFor(
     page,
     `location.hash === "#/search?q=pol" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "pol" && item.completedAt !== undefined)`,
     8000,
   );
-  const entriesAfterType = await page.evaluate("return history.length;");
+  await page.evaluate("history.back(); return true;");
+  const backAfterTyping = await waitFor(
+    page,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery"`,
+    8000,
+  );
+  const beforePolForward = await requestCount(page);
+  await page.evaluate("history.forward(); return true;");
+  const forwardToTyped = await waitFor(
+    page,
+    `location.hash === "#/search?q=pol" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "pol" && ${FIXTURE}.snapshot().requests.slice(${beforePolForward}).some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "pol" && item.completedAt !== undefined)`,
+    8000,
+  );
   await typeInto(page, SEARCH_INPUT, "polish");
   const typedReplaced = await waitFor(
     page,
     `location.hash === "#/search?q=polish" && ${SEARCH_IDLE} && ${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "polish" && item.completedAt !== undefined)`,
     8000,
   );
-  const entriesAfterReplace = await page.evaluate("return history.length;");
+  await page.evaluate("history.back(); return true;");
+  const backAfterReplace = await waitFor(
+    page,
+    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery"`,
+    8000,
+  );
+  const beforePolishForward = await requestCount(page);
+  await page.evaluate("history.forward(); return true;");
+  const forwardToPolish = await waitFor(
+    page,
+    `location.hash === "#/search?q=polish" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "polish" && ${FIXTURE}.snapshot().requests.slice(${beforePolishForward}).some((item) => item.path.split("?")[0] === "/v1/catalog/us/search" && item.query?.term === "polish" && item.completedAt !== undefined)`,
+    8000,
+  );
   await pressKey(page, "Enter", "Enter", 13, "\r");
   const confirmedSecond = await waitFor(
     page,
     `location.hash === "#/search?q=polish" && ${SEARCH_IDLE}`,
     8000,
   );
-  const entriesAfterConfirm = await page.evaluate("return history.length;");
-  await page.evaluate("history.back(); return true;");
-  const backToFirst = await waitFor(
-    page,
-    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery"`,
-    8000,
-  );
-  check(
-    "typing over a confirmed search adds one entry and then replaces that one",
-    confirmedFirst &&
-      typedSecond &&
-      entriesAfterType === entriesStart + 1 &&
-      typedReplaced &&
-      entriesAfterReplace === entriesAfterType &&
-      confirmedSecond &&
-      entriesAfterConfirm === entriesStart + 1 &&
-      backToFirst,
-    {
-      confirmedFirst,
-      typedSecond,
-      entriesStart,
-      entriesAfterType,
-      typedReplaced,
-      entriesAfterReplace,
-      confirmedSecond,
-      entriesAfterConfirm,
-      backToFirst,
-    },
-  );
-
-  const entriesBeforeClear = await page.evaluate("return history.length;");
   const cleared = await page.evaluate(`
     const button = document.querySelector('.search-form .clear-search[aria-label="Clear search"]');
     if (!button) return false;
@@ -1571,26 +1566,37 @@ async function searchHistoryBack(page, check) {
     `location.hash === "#/search" && document.querySelector(${q(SEARCH_INPUT)})?.value === "" && ${SEARCH_IDLE}`,
     8000,
   );
-  const entriesAfterClear = await page.evaluate("return history.length;");
   await page.evaluate("history.back(); return true;");
   const backToClearedSearch = await waitFor(
     page,
-    `location.hash === "#/search?q=discovery" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "discovery"`,
+    `location.hash === "#/search?q=polish" && ${SEARCH_IDLE} && document.querySelector(${q(SEARCH_INPUT)})?.value === "polish"`,
     8000,
   );
   check(
-    "clearing a confirmed search adds one entry and Back returns to its results",
-    cleared &&
-      emptyRoute &&
-      entriesAfterClear === entriesBeforeClear + 1 &&
-      backToClearedSearch,
+    "typing over a confirmed search adds one entry and then replaces that one",
+    confirmedFirst &&
+      typedSecond &&
+      backAfterTyping &&
+      forwardToTyped &&
+      typedReplaced &&
+      backAfterReplace &&
+      forwardToPolish &&
+      confirmedSecond,
     {
-      cleared,
-      emptyRoute,
-      entriesBeforeClear,
-      entriesAfterClear,
-      backToClearedSearch,
+      confirmedFirst,
+      typedSecond,
+      backAfterTyping,
+      forwardToTyped,
+      typedReplaced,
+      backAfterReplace,
+      forwardToPolish,
+      confirmedSecond,
     },
+  );
+  check(
+    "clearing a confirmed search adds one entry and Back returns to its results",
+    cleared && emptyRoute && backToClearedSearch,
+    { cleared, emptyRoute, backToClearedSearch },
   );
   await emptySearch(page);
 }
@@ -1861,7 +1867,7 @@ async function searchResults(page, check) {
     `);
     const libraryRowReady = await waitFor(
       page,
-      `document.querySelector('#search-source-tab-library')?.getAttribute('aria-selected') === 'true' && [...document.querySelectorAll('.search-results-panel .search-row')].some((button) => button.getAttribute('aria-label')?.includes('Discovery Library Song'))`,
+      `document.querySelector('#search-source-tab-library')?.getAttribute('aria-selected') === 'true' && [...document.querySelectorAll('.search-see-all-view .search-row')].some((button) => button.getAttribute('aria-label')?.includes('Discovery Library Song'))`,
       10_000,
     );
     const catalogPageCompletedWhileLibrary = await waitFor(
@@ -1870,7 +1876,7 @@ async function searchResults(page, check) {
       10_000,
     );
     const libraryRowClicked = await page.evaluate(`
-      const button = [...document.querySelectorAll('.search-results-panel .search-row')]
+      const button = [...document.querySelectorAll('.search-see-all-view .search-row')]
         .find((item) => item.getAttribute('aria-label')?.includes('Discovery Library Song'));
       if (!button || button.disabled) return false;
       button.click();
@@ -2802,15 +2808,17 @@ async function curatorPages(page, check) {
     page,
     `if (String(query?.include ?? "").split(",").includes("curator") && String(path).includes("/playlists/pl.discovery-apple-1")) {
       const data = JSON.parse(JSON.stringify(response.data));
+      data.data[0].attributes.curatorName = "Fixture Activity";
       data.data[0].relationships = { ...data.data[0].relationships, curators: undefined, curator: { data: [{ id: "act-fixture-1", type: "activities" }] } };
       response = { ...response, data };
     }`,
   );
   try {
+    // The saved playlist shows first; wait until the refreshed response lands.
     const ready = await openHash(
       page,
       "#/playlist/pl.discovery-apple-1?source=catalog",
-      `Boolean(document.querySelector(".library-detail-meta .curator-link"))`,
+      `document.querySelector(".library-detail-meta .curator-link")?.textContent.trim() === "Curated by Fixture Activity"`,
       15_000,
     );
     const clicked = await page.evaluate(

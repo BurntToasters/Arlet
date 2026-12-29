@@ -16,6 +16,7 @@ import {
   sleep,
   waitFor,
 } from "./e2e-helpers.js";
+import { reloadWithFixtureOptions } from "./e2e-account-session.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -932,10 +933,30 @@ async function failedRefresh({ page, check }) {
 
 /** Every library playlist page, dialog focus, error text, and fast closing. */
 async function playlistDialogChecks({ page, check }) {
-  await fixtureCall(page, "reset");
-  await fixtureCall(page, "configure", [
-    { manyPlaylists: true, delayPaths: ["offset=100"], delayMs: 800 },
-  ]);
+  const fresh = async (options = {}) => {
+    await page.evaluate(`
+      localStorage.removeItem("arlet.library.view.v1");
+      for (const section of ["playlists", "playlist-folder:root"]) {
+        await window.__TAURI_INTERNALS__.invoke("library_cache_clear_section", {
+          scope: "current-account",
+          section,
+        });
+      }
+      return true;`);
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    const loaded = await reloadWithFixtureOptions(page, options);
+    const connected = await waitFor(
+      page,
+      `document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+      15_000,
+    );
+    return loaded && connected;
+  };
+  const manyLoaded = await fresh({
+    manyPlaylists: true,
+    delayPaths: ["offset=100"],
+    delayMs: 800,
+  });
   const opened = await clickMenuItem(page, "song-a", "add-to-playlist");
   const dialog = await waitFor(
     page,
@@ -962,18 +983,21 @@ async function playlistDialogChecks({ page, check }) {
   );
   check(
     "Add to playlist lists every library playlist page, with a loading line while more arrive",
-    opened && dialog && first && loadingLine && last && optionCount === 120,
-    { opened, dialog, first, loadingLine, last, optionCount },
+    manyLoaded &&
+      opened &&
+      dialog &&
+      first &&
+      loadingLine &&
+      last &&
+      optionCount === 120,
+    { manyLoaded, opened, dialog, first, loadingLine, last, optionCount },
   );
   await page.evaluate(`
     document.querySelector('[aria-label="Close playlist dialog"]')?.click();
     return true;`);
   await waitFor(page, `!document.querySelector(".playlist-dialog-backdrop")`);
 
-  await fixtureCall(page, "configure", [
-    { manyPlaylists: false, delayPaths: [], delayMs: 800 },
-  ]);
-  await fixtureCall(page, "reset");
+  const failedLoaded = await fresh({});
   const failedOpened = await clickMenuItem(page, "song-a", "add-to-playlist");
   const failedDialog = await waitFor(
     page,
@@ -1043,7 +1067,8 @@ async function playlistDialogChecks({ page, check }) {
   }
   check(
     "a failed playlist add keeps focus, stays operable, and shows short redacted text",
-    failedOpened &&
+    failedLoaded &&
+      failedOpened &&
       failedDialog &&
       optionShown &&
       failedFocus &&
@@ -1053,10 +1078,17 @@ async function playlistDialogChecks({ page, check }) {
       failedState.hasSecret === false &&
       failedState.hasRedacted === true &&
       failedState.length <= 500,
-    { failedOpened, failedDialog, optionShown, failedFocus, failedState },
+    {
+      failedLoaded,
+      failedOpened,
+      failedDialog,
+      optionShown,
+      failedFocus,
+      failedState,
+    },
   );
 
-  await fixtureCall(page, "reset");
+  const busyLoaded = await fresh({});
   await clickMenuItem(page, "song-a", "add-to-playlist");
   await waitFor(
     page,
@@ -1096,11 +1128,16 @@ async function playlistDialogChecks({ page, check }) {
   );
   check(
     "Add to playlist shows Adding… while busy, then closes with a notice",
-    adding && stillOpen && released === 1 && closedDuring && addedNotice,
-    { adding, stillOpen, released, closedDuring, addedNotice },
+    busyLoaded &&
+      adding &&
+      stillOpen &&
+      released === 1 &&
+      closedDuring &&
+      addedNotice,
+    { busyLoaded, adding, stillOpen, released, closedDuring, addedNotice },
   );
 
-  await fixtureCall(page, "reset");
+  const fastLoaded = await fresh({});
   await clickMenuItem(page, "song-b", "add-to-playlist");
   await waitFor(
     page,
@@ -1173,12 +1210,14 @@ async function playlistDialogChecks({ page, check }) {
     return true;`);
   check(
     "creating a playlist closes and confirms before its list reload finishes",
-    fastClosed &&
+    fastLoaded &&
+      fastClosed &&
       createdNotice &&
       closedAt - submittedAt < 900 &&
       listDone &&
       listRequest?.completedAt > closedAt,
     {
+      fastLoaded,
       fastClosed,
       createdNotice,
       closeMs: closedAt - submittedAt,

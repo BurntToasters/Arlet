@@ -562,34 +562,35 @@ async function ratingWithoutFavorites(page) {
 // A filtered, part-folded playlist page, left for a playlist and reached again.
 async function checkRemembered(page, record) {
   const folder = `document.querySelector('.playlist-folder-heading[data-context-id="${FOLDER_ID}"]')`;
-  await applyControls(page, {});
-  await waitFor(
+  // The filter text applies after a pause; wait for the cleared list before
+  // clicking, or the click is remembered as a filtered collapse instead.
+  const unfiltered = await waitFor(
     page,
-    `${folder}?.getAttribute("aria-expanded") === "true"`,
-    5000,
+    `!document.querySelector(".library-result-count") && ${folder}?.getAttribute("aria-expanded") === "true"`,
+    8000,
   );
   await page.evaluate(`${folder}?.click(); return true;`);
   const closedBefore = await waitFor(
     page,
-    `${folder}?.getAttribute("aria-expanded") === "false"`,
+    `${folder}?.getAttribute("aria-expanded") === "false" && !document.querySelector('.playlist-tree [data-context-id="lv-pl-01"]')`,
     5000,
   );
   await applyControls(page, { text: "sunday" });
   const filteredOpen = await waitFor(
     page,
-    `${folder}?.getAttribute("aria-expanded") === "true" && document.querySelector('.playlist-tree [data-context-id="lv-pl-01"]') !== null`,
+    `document.querySelector(".library-result-count")?.textContent.trim() === "3 of 6" && ${folder}?.getAttribute("aria-expanded") === "true" && document.querySelector('.playlist-tree [data-context-id="lv-pl-01"]') !== null`,
     8000,
   );
   await applyControls(page, {});
   const restoredClosed = await waitFor(
     page,
-    `${folder}?.getAttribute("aria-expanded") === "false" && !document.querySelector('.playlist-tree [data-context-id="lv-pl-01"]')`,
+    `!document.querySelector(".library-result-count") && ${folder}?.getAttribute("aria-expanded") === "false" && !document.querySelector('.playlist-tree [data-context-id="lv-pl-01"]')`,
     8000,
   );
   record(
     "a filter opens a closed folder with a match, and clearing it restores the closed folder",
-    closedBefore && filteredOpen && restoredClosed,
-    { closedBefore, filteredOpen, restoredClosed },
+    unfiltered && closedBefore && filteredOpen && restoredClosed,
+    { unfiltered, closedBefore, filteredOpen, restoredClosed },
   );
   await page.evaluate(`${folder}?.click(); return true;`);
   await waitFor(
@@ -620,6 +621,7 @@ async function checkRemembered(page, record) {
   );
   await page.evaluate(`${folder}?.click(); return true;`);
   await applyControls(page, {});
+  await waitFor(page, `!document.querySelector(".library-result-count")`, 8000);
 
   const kinds = await page.evaluate(
     "return [...new Set([...document.querySelectorAll('.playlist-tree .library-card-copy small')].map((node) => node.textContent.trim()))];",
@@ -857,7 +859,7 @@ async function checkSongRowKeys(page, record) {
     };
   })()`;
   const press = async (key, options = {}) => {
-    const before = await page.evaluate(focused);
+    const before = await page.evaluate(`return ${focused};`);
     const event = `(() => {
       const active = document.activeElement;
       return active?.dispatchEvent(new KeyboardEvent("keydown", {
@@ -867,14 +869,14 @@ async function checkSongRowKeys(page, record) {
         shiftKey: ${Boolean(options.shiftKey)},
       }));
     })()`;
-    const result = await page.evaluate(event);
+    const result = await page.evaluate(`return ${event};`);
     await sleep(40);
-    return { before, result, after: await page.evaluate(focused) };
+    return { before, result, after: await page.evaluate(`return ${focused};`) };
   };
   await page.evaluate(`
     document.querySelector('.library-track-list li[aria-posinset="1"] [data-row-control="play"]')?.focus();
     return true;`);
-  const first = await page.evaluate(focused);
+  const first = await page.evaluate(`return ${focused};`);
   const downs = [];
   for (let step = 0; step < 3; step += 1) downs.push(await press("ArrowDown"));
   const downOk =
@@ -1284,6 +1286,83 @@ async function checkCuratorSingleRequest(page, record) {
       shown,
       count: requests.length,
       includes: requests.map((r) => r.query?.include),
+    },
+  );
+}
+
+// A fresh Albums list proves Favorites waits for every page and rates once.
+async function checkFavoritesFullList(page, record) {
+  await clearCachedSection(page, "albums");
+  await reloadApp(page);
+  await startFixture(page, {
+    delayPaths: ["offset=100", "offset=200"],
+    delayMs: 1200,
+  });
+  await page.evaluate(
+    `localStorage.removeItem(${q(STORAGE_KEY)}); return true;`,
+  );
+  await openSection(page, "albums");
+  const firstPage = await waitFor(
+    page,
+    `document.querySelectorAll('section[aria-label="Albums"] [data-context-id]').length === 100`,
+    15_000,
+  );
+  const ratingMark = (await snapshot(page)).requests.length;
+  await applyControls(page, { sort: "title-desc", favorites: true });
+  const laterPageStarted = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${ratingMark}).some((request) => request.path.includes("offset=100"))`,
+    8000,
+  );
+  await sleep(500);
+  const earlyRatings = (await snapshot(page)).requests
+    .slice(ratingMark)
+    .filter(
+      (request) =>
+        request.method === "GET" &&
+        request.path.startsWith("/v1/me/ratings/") &&
+        request.query?.ids !== undefined,
+    );
+  const favorites = await expectView(page, "albums", {
+    sort: "title-desc",
+    favorites: true,
+  });
+  await fixtureCall(page, "configure", [{ delayPaths: [] }]);
+  const ratingRequests = (await snapshot(page)).requests
+    .slice(ratingMark)
+    .filter(
+      (request) =>
+        request.method === "GET" &&
+        request.path.startsWith("/v1/me/ratings/") &&
+        request.query?.ids !== undefined,
+    );
+  const ratingCounts = new Map();
+  for (const request of ratingRequests) {
+    for (const id of String(request.query.ids).split(",").filter(Boolean)) {
+      ratingCounts.set(id, (ratingCounts.get(id) ?? 0) + 1);
+    }
+  }
+  const albumIds = Array.from({ length: ALBUM_COUNT }, (_, index) =>
+    albumId(index),
+  );
+  record(
+    "the Favorites filter waits for every page and rates the list once",
+    firstPage &&
+      laterPageStarted &&
+      earlyRatings.length === 0 &&
+      favorites.ok &&
+      sameList(
+        favorites.view.items.map((item) => item.id),
+        [albumId(230), albumId(3)],
+      ) &&
+      albumIds.every((id) => ratingCounts.get(id) === 1),
+    {
+      firstPage,
+      laterPageStarted,
+      earlyRatings: earlyRatings.map((request) => request.query?.ids),
+      ratingRequests: ratingRequests.length,
+      maxPerId: Math.max(0, ...ratingCounts.values()),
+      missing: albumIds.filter((id) => !ratingCounts.has(id)).slice(0, 5),
     },
   );
 }
@@ -1801,75 +1880,18 @@ export async function runLibraryView({ page, check, artifactDir }) {
       clean.summary,
     );
 
-    await fixtureCall(page, "configure", [
-      { delayPaths: ["offset=100", "offset=200"], delayMs: 1200 },
-    ]);
-    const ratingMark = (await snapshot(page)).requests.length;
-    await applyControls(page, { sort: "title-desc", favorites: true });
-    const laterPageStarted = await waitFor(
-      page,
-      `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${ratingMark}).some((request) => request.path.includes("offset=100"))`,
-      8000,
-    );
-    await sleep(500);
-    const earlyRatings = (await snapshot(page)).requests
-      .slice(ratingMark)
-      .filter(
-        (request) =>
-          request.method === "GET" &&
-          request.path.startsWith("/v1/me/ratings/") &&
-          request.query?.ids !== undefined,
-      );
     const favorites = await expectView(page, "albums", {
       sort: "title-desc",
       favorites: true,
     });
-    await fixtureCall(page, "configure", [{ delayPaths: [] }]);
-    const ratingRequests = (await snapshot(page)).requests
-      .slice(ratingMark)
-      .filter(
-        (request) =>
-          request.method === "GET" &&
-          request.path.startsWith("/v1/me/ratings/") &&
-          request.query?.ids !== undefined,
-      );
-    const ratingCounts = new Map();
-    for (const request of ratingRequests) {
-      for (const id of String(request.query.ids).split(",").filter(Boolean)) {
-        ratingCounts.set(id, (ratingCounts.get(id) ?? 0) + 1);
-      }
-    }
-    const albumIds = Array.from({ length: ALBUM_COUNT }, (_, index) =>
-      albumId(index),
-    );
     record(
       "albums favorites show only rated 1, including the page-3 album, not the disliked one",
       favorites.ok &&
         sameList(
           favorites.view.items.map((item) => item.id),
           [albumId(230), albumId(3)],
-        ) &&
-        albumIds.every((id) => ratingCounts.get(id) === 1),
-      {
-        ...favorites.summary,
-        laterPageStarted,
-        earlyRatings: earlyRatings.length,
-        ratingRequests: ratingRequests.length,
-        maxPerId: Math.max(0, ...ratingCounts.values()),
-        missing: albumIds.filter((id) => !ratingCounts.has(id)).slice(0, 5),
-      },
-    );
-    record(
-      "the Favorites filter waits for every page and rates the list once",
-      laterPageStarted &&
-        earlyRatings.length === 0 &&
-        albumIds.every((id) => ratingCounts.get(id) === 1),
-      {
-        laterPageStarted,
-        earlyRatings: earlyRatings.map((request) => request.query?.ids),
-        ratingRequests: ratingRequests.length,
-        maxPerId: Math.max(0, ...ratingCounts.values()),
-      },
+        ),
+      favorites.summary,
     );
 
     await applyControls(page, {
@@ -2275,6 +2297,7 @@ export async function runLibraryView({ page, check, artifactDir }) {
     await checkSongReveal(page, record);
     await checkPlayLibrarySongs(page, record);
     await checkCuratorSingleRequest(page, record);
+    await checkFavoritesFullList(page, record);
 
     // Persistence: choices survive a reload and stay per section.
     await reloadApp(page);
