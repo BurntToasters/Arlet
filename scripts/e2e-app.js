@@ -4340,26 +4340,22 @@ async function run() {
     );
 
     // A page download is refused and permission requests are denied without a prompt.
-    const downloadDir = path.join(artifactDir, "downloads");
-    fs.mkdirSync(downloadDir, { recursive: true });
-    let downloadControlled = true;
-    try {
-      await page.send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        downloadPath: downloadDir,
-        eventsEnabled: true,
-      });
-    } catch {
-      try {
-        await page.send("Page.setDownloadBehavior", {
-          behavior: "allow",
-          downloadPath: downloadDir,
-        });
-      } catch {
-        downloadControlled = false;
-      }
-    }
-    const downloadName = "arlet-e2e-refused-download.txt";
+    const downloadsFolder = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "(New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path",
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 5000 },
+    ).stdout.trim();
+    const downloadsDir =
+      downloadsFolder || path.join(os.homedir(), "Downloads");
+    fs.mkdirSync(downloadsDir, { recursive: true });
+    const downloadName = `arlet-e2e-refused-download-${process.pid}-${Date.now()}.txt`;
+    const downloadPath = path.join(downloadsDir, downloadName);
+    const partialDownloadPath = `${downloadPath}.crdownload`;
     await page.evaluate(`
       const blob = new Blob(["refused"], { type: "text/plain" });
       const url = URL.createObjectURL(blob);
@@ -4371,9 +4367,11 @@ async function run() {
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
       return true;`);
-    await sleep(1200);
-    const downloadedFile = fs.existsSync(path.join(downloadDir, downloadName));
-    fs.rmSync(downloadDir, { recursive: true, force: true });
+    await sleep(1500);
+    const downloadedFile =
+      fs.existsSync(downloadPath) || fs.existsSync(partialDownloadPath);
+    fs.rmSync(downloadPath, { force: true });
+    fs.rmSync(partialDownloadPath, { force: true });
     const permissions = await page.evaluate(`
       const timeout = (ms) => new Promise((resolve) => setTimeout(() => resolve("timeout"), ms));
       const media = await Promise.race([
@@ -4396,12 +4394,10 @@ async function run() {
       return { media, geo, clipboard };`);
     check(
       "main window refuses a page download and denies microphone and location requests",
-      downloadControlled &&
-        !downloadedFile &&
+      !downloadedFile &&
         permissions.media === "NotAllowedError" &&
         permissions.geo === "denied",
       {
-        downloadControlled,
         downloadedFile,
         ...permissions,
       },
@@ -5010,7 +5006,7 @@ async function run() {
           if (state.mode === "signature") {
             return answer("The signature verification failed", "error");
           }
-          if (state.mode === "network" && state.downloads === 2) {
+          if (state.mode === "network" && state.downloads === 1) {
             return answer("error decoding response body", "error");
           }
           return answer(999000002, "ok");
