@@ -229,7 +229,12 @@ async function checkLiveTextEnds(page, check) {
   await fixtureCall(page, "reset");
   await page.evaluate(`location.hash = "#/home"; return true;`);
   await openMenuAndClick(page, "nav-multi", "start-station");
-  await waitFor(page, `${FIXTURE}.snapshot().queue.isStation`);
+  const playing = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().queue.isStation &&
+      ${FIXTURE}.snapshot().queue.index >= 0 &&
+      ${FIXTURE}.snapshot().transitions.some((item) => item.type === "play")`,
+  );
   await fixtureCall(page, "setLive", [true]);
   await fixtureCall(page, "emitTimedMetadata", [
     { title: "On Air Song", artist: "On Air Performer" },
@@ -243,8 +248,8 @@ async function checkLiveTextEnds(page, check) {
   const cleared = await waitFor(page, `!${text}.includes("On Air")`);
   check(
     "live radio shows the performer and drops the text when the song's data ends",
-    shown && cleared,
-    { shown, cleared, text: await page.evaluate(`return ${text};`) },
+    playing && shown && cleared,
+    { playing, shown, cleared, text: await page.evaluate(`return ${text};`) },
   );
   await fixtureCall(page, "reset");
 }

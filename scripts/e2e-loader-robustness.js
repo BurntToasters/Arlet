@@ -192,15 +192,16 @@ const requestMark = async (page) => (await snapshot(page)).requests.length;
 async function ageClock(page) {
   await page.evaluate(`
     window.__ARLET_E2E_CLOCK__ ??= Date.now;
+    const shift = (window.__ARLET_E2E_CLOCK_SHIFT__ ?? 0) + 16 * 60 * 1000;
+    window.__ARLET_E2E_CLOCK_SHIFT__ = shift;
     const real = window.__ARLET_E2E_CLOCK__;
-    Date.now = () => real() + 16 * 60 * 1000;
+    Date.now = () => real() + shift;
     return true;`);
 }
 
 async function restoreClock(page) {
   await page.evaluate(`
     if (window.__ARLET_E2E_CLOCK__) Date.now = window.__ARLET_E2E_CLOCK__;
-    delete window.__ARLET_E2E_CLOCK__;
     return true;`);
 }
 
@@ -1028,6 +1029,7 @@ const albumOffsets = async (page, mark) =>
 // Failure modes: reopening a list shown in part reads the whole library; a
 // whole-list read, from a refresh or a sort, goes on after its page is left.
 async function runListReopen(page, check) {
+  await page.evaluate(`localStorage.removeItem(${q(VIEW_KEY)}); return true;`);
   await replaceCache(
     page,
     "albums",

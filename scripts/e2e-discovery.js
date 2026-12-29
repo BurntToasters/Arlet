@@ -4144,7 +4144,7 @@ async function homeArrival(page, check) {
         "radio",
         "#/radio",
         "/v1/me/recent/radio-stations",
-        `Boolean(document.querySelector(".radio-feed .home-discovery-card")) && ${idleRefresh('button[aria-label="Refresh Radio"]')}`,
+        `Boolean(document.querySelector(".radio-feed")) && ${idleRefresh('button[aria-label="Refresh Radio"]')}`,
       ],
     ]) {
       const opened = await openHash(page, hash, ready, 15_000);
@@ -4245,7 +4245,7 @@ async function markedCards(page, check) {
       'section[aria-labelledby="search-albums-heading"] .home-discovery-card';
     await openHash(
       page,
-      "#/search?q=explicit%20mark",
+      "#/search?q=discovery%20explicit",
       `Boolean(document.querySelector(${q(searchCards)}))`,
       15_000,
     );

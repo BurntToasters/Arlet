@@ -125,6 +125,9 @@ async function startPlayback(page, songs) {
   await page.evaluate(`
     const music = window.MusicKit.getInstance();
     await music.setQueue({ songs: ${JSON.stringify(songs)} });
+    const wait = Math.max(0, (window.__ARLET_E2E_LAST_RAW_PLAY__ ?? -Infinity) + 300 - Date.now());
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    window.__ARLET_E2E_LAST_RAW_PLAY__ = Date.now();
     await music.play();
     return true;`);
   return waitFor(
@@ -134,9 +137,13 @@ async function startPlayback(page, songs) {
 }
 
 async function resumePlayback(page) {
-  await page.evaluate(
-    "await window.MusicKit.getInstance().play(); return true;",
-  );
+  await page.evaluate(`
+    const music = window.MusicKit.getInstance();
+    const wait = Math.max(0, (window.__ARLET_E2E_LAST_RAW_PLAY__ ?? -Infinity) + 300 - Date.now());
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    window.__ARLET_E2E_LAST_RAW_PLAY__ = Date.now();
+    await music.play();
+    return true;`);
   return waitFor(
     page,
     "window.MusicKit.getInstance().playbackState === window.MusicKit.PlaybackStates.playing",
@@ -774,7 +781,7 @@ const transitionsFrom = (page, mark) =>
  * never stops the music; choosing another song pauses that song at once.
  */
 async function checkSleepTimerFollowsTheUser(page, check) {
-  await startPlayback(page, ["song-a", "song-c"]);
+  const repeatStarted = await startPlayback(page, ["song-a", "song-c"]);
   await page.evaluate(`
     window.MusicKit.getInstance().repeatMode = window.MusicKit.PlayerRepeatMode.one;
     window.__ARLET_E2E_MUSIC__.configure({ replayDelayMs: 300 });
@@ -794,8 +801,8 @@ async function checkSleepTimerFollowsTheUser(page, check) {
   const repeatTypes = await transitionsFrom(page, mark);
   check(
     "end of song stops a Repeat One song instead of its replay",
-    repeatPaused && repeatTypes.includes("pause"),
-    { repeatPaused, repeatTypes },
+    repeatStarted && repeatPaused && repeatTypes.includes("pause"),
+    { repeatStarted, repeatPaused, repeatTypes },
   );
   await page.evaluate(`
     window.MusicKit.getInstance().repeatMode = window.MusicKit.PlayerRepeatMode.none;
@@ -879,15 +886,15 @@ async function checkAutoplayContinues(page, check) {
     );
   };
   const turnedOff = await setAutoplay(false);
-  await startPlayback(page, ["song-c"]);
+  const lastStarted = await startPlayback(page, ["song-c"]);
   const mark = (await transitionTypes(page)).length;
   await finish();
   const ended = await waitFor(page, `${BAR_BUTTON} === "Play"`, 3000);
   const types = await transitionsFrom(page, mark);
   check(
     "with autoplay off, playback ends at the end of the queue",
-    turnedOff && ended && !types.includes("finishAutoplay"),
-    { turnedOff, ended, types },
+    turnedOff && lastStarted && ended && !types.includes("finishAutoplay"),
+    { turnedOff, lastStarted, ended, types },
   );
   await setAutoplay(true);
   await page.evaluate(`location.hash = "#/home"; return true;`);

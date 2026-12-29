@@ -203,12 +203,14 @@ async function pauseDuringPendingResume(page, check) {
     );
     const beforeSecondToggle = await state(page);
     const secondToggleAccepted = await clickPlayerToggle(page);
+    // Live pause() does nothing while the player is stopped; either record
+    // shows the second press was taken as Pause.
     const secondPauseRecorded = await waitFor(
       page,
       FIXTURE +
         ".snapshot().transitions.slice(" +
         beforeSecondToggle.transitions.length +
-        ').some((item) => item.type === "pause")',
+        ').some((item) => item.type === "pause" || item.type === "pauseIgnored")',
     );
     const afterSecondPause = await state(page);
     const transitionStart = afterSecondPause.transitions.length;

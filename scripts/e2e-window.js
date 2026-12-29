@@ -77,7 +77,7 @@ public static class ArletE2eNative {
     return found.ToArray();
   }
   // The main window, also while it is hidden in the tray.
-  public static IntPtr Main(uint processId) {
+  public static IntPtr FindMain(uint processId) {
     foreach (var hwnd in TopLevel(processId)) {
       var title = new StringBuilder(64);
       GetWindowText(hwnd, title, title.Capacity);
@@ -107,7 +107,7 @@ public static class ArletE2eNative {
 function native(pid, body) {
   if (!Number.isInteger(pid) || pid <= 0) return { error: "no process" };
   const script = `${NATIVE}
-$main = [ArletE2eNative]::Main(${pid})
+$main = [ArletE2eNative]::FindMain(${pid})
 ${body}`;
   const result = spawnSync(
     "powershell.exe",

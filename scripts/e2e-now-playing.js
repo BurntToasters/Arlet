@@ -917,6 +917,8 @@ async function checkSongActions(page, check) {
     );
     await playSongs(page, songs);
 
+    // MusicKit ignores a play() within 250 ms of the fixture's own play().
+    await sleep(300);
     await openNowPlaying(page);
     await click(page, `document.querySelector(".player-bar .play-button")`);
     await waitFor(page, `${PLAY_LABEL} === "Play"`);

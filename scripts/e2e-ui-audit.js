@@ -996,14 +996,18 @@ async function menuFocus(page, check, trace) {
     await playUpNext(page);
     detail.drawer = await openQueueDrawer(page);
     await waitFor(page, `${MORE_BUTTONS}.length >= 3`);
-    detail.picked = await pickFromRow(page, 1, "favorite");
+    const started = await readPage(page, `return ${MORE_BUTTONS}.length;`);
+    detail.picked = await pickFromRow(page, 1, "play-later");
     detail.kept = await waitFor(
       page,
       `document.activeElement === window.__uiAuditOpener`,
       3000,
     );
-    // Toggle back, so the rating is as it was.
-    await pickFromRow(page, 1, "favorite");
+    detail.added = await waitFor(
+      page,
+      `${MORE_BUTTONS}.length === ${started + 1}`,
+      5000,
+    );
     const before = await readPage(
       page,
       `return ${MORE_BUTTONS}.map((node) => node.getAttribute("aria-label"));`,
@@ -1028,6 +1032,7 @@ async function menuFocus(page, check, trace) {
         detail.drawer &&
         detail.picked &&
         detail.kept &&
+        detail.added &&
         detail.removed &&
         detail.next,
       detail,

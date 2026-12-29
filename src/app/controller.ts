@@ -1196,6 +1196,7 @@ export function createAppController(
     const command = controller[name] as (...args: unknown[]) => unknown;
     controller[name] = ((...args: unknown[]) => {
       sleepTimer.rearm();
+      autoSkip.reset();
       return command(...args);
     }) as never;
   }

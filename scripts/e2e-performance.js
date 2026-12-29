@@ -882,15 +882,24 @@ async function refreshLibrary(page) {
 
 /** A 5,000-song list sorted by date added, read to the end. */
 async function checkSortedSongs(page) {
-  await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+  await page.evaluate(`
+    localStorage.removeItem("arlet.library.view.v1");
+    location.hash = "#/library/songs";
+    return true;`);
   await waitFor(page, `${SONG_ROWS}.length > 0`, 15_000);
-  const sorted = await chooseSort(page, "added-desc");
   await standInForSongs(page);
   try {
+    const refreshed = await refreshLibrary(page);
+    const dated = await waitFor(
+      page,
+      `Boolean(document.querySelector('select[data-library-sort] option[value="added-desc"]'))`,
+      15_000,
+    );
+    let sorted = false;
     let loaded = false;
     const metrics = await measure(page, async () => {
-      const refreshed = await refreshLibrary(page);
-      loaded = refreshed && (await waitFor(page, WHOLE_LIST, 60_000, 200));
+      sorted = refreshed && dated && (await chooseSort(page, "added-desc"));
+      loaded = sorted && (await waitFor(page, WHOLE_LIST, 60_000, 200));
       return {};
     });
     const view = await page.evaluate(`

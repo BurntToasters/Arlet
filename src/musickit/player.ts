@@ -168,6 +168,8 @@ function playerRecord(
 const selectionsInFlight = new WeakMap<object, number>();
 /** play() and skip calls not settled yet. */
 const startsInFlight = new WeakMap<object, number>();
+/** Holds that keep stop and empty-item echoes out of the store. */
+const stopEchoHolds = new WeakMap<object, number>();
 /** Queue replacements whose events still describe the old queue. */
 const queueHolds = new WeakMap<object, number>();
 /** A hold nothing released, because MusicKit never answered, ends here. */
@@ -197,19 +199,25 @@ function hold(counts: WeakMap<object, number>, key: object): () => void {
 
 /** True while an Arlet-initiated song selection on `instance` has not settled. */
 export function isSelectingSong(instance: MusicKit.MusicKitInstance): boolean {
-  return (selectionsInFlight.get(instance) ?? 0) > 0;
+  return (
+    (selectionsInFlight.get(instance) ?? 0) > 0 ||
+    (stopEchoHolds.get(instance) ?? 0) > 0
+  );
 }
 
 /** True while Arlet starts a song itself, so its caller hears of a failure. */
 export function isStartingSong(instance: MusicKit.MusicKitInstance): boolean {
-  return isSelectingSong(instance) || (startsInFlight.get(instance) ?? 0) > 0;
+  return (
+    (selectionsInFlight.get(instance) ?? 0) > 0 ||
+    (startsInFlight.get(instance) ?? 0) > 0
+  );
 }
 
 /** Keeps MusicKit's own stop out of the store for a whole Play. */
 export function holdStopEchoes(
   instance: MusicKit.MusicKitInstance,
 ): () => void {
-  return hold(selectionsInFlight, instance);
+  return hold(stopEchoHolds, instance);
 }
 
 export function holdQueueEvents(

@@ -2,6 +2,7 @@ import {
   friendlyPlaybackMessage,
   httpStatusOf,
   mapErrorToCode,
+  musicKitReasonOf,
   playbackErrorMark,
 } from "../musickit/errors.ts";
 import {
@@ -777,7 +778,15 @@ export function createPlayTracks(
                   return;
                 } catch (error) {
                   // Named unavailable songs go to the skip logic as with IDs.
-                  if (!request.current() || unresolvedIds(error)) throw error;
+                  const reason = musicKitReasonOf(error);
+                  if (
+                    !request.current() ||
+                    unresolvedIds(error) ||
+                    reason === "CONTENT_RESTRICTED" ||
+                    reason === "CONTENT_UNAVAILABLE"
+                  ) {
+                    throw error;
+                  }
                   log(
                     `Queue setup with song details failed; using IDs: ${errorMessage(error)}`,
                   );

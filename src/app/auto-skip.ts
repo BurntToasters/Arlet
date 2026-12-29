@@ -40,6 +40,8 @@ export interface AutoSkip {
   onPlaybackError(error: unknown, options?: { fromStart?: boolean }): boolean;
   /** Real playback resets the consecutive-failure count. */
   onPlaying(): void;
+  /** A fresh song choice starts a new run of skips. */
+  reset(): void;
 }
 
 /** Skips a song that fails when it starts, like Apple Music does. */
@@ -80,6 +82,9 @@ export function createAutoSkip(dependencies: AutoSkipDependencies): AutoSkip {
       return true;
     },
     onPlaying(): void {
+      consecutive = 0;
+    },
+    reset(): void {
       consecutive = 0;
     },
   };

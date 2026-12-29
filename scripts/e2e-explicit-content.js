@@ -1603,6 +1603,12 @@ export async function runExplicitContent({ page, check }) {
       cleanSongIds: ["song-a"],
     },
   ]);
+  const shuffleCleanRatings = await refreshPlaylistRatings(page, [
+    "song-duplicate",
+    "song-c",
+    "song-e",
+    "song-f",
+  ]);
   const shuffleCleanMode = await chooseExplicit(page, "clean");
   await page.evaluate('location.hash = "#/playlist/playlist-1"; return true;');
   const shuffleCleanReady = await waitFor(
@@ -1668,13 +1674,15 @@ export async function runExplicitContent({ page, check }) {
     const shuffleCleanFinal = await snapshot(page);
     check(
       "Clean Shuffle Play falls back to the first clean song when the random start passes it",
-      shuffleCleanSuccesses === SHUFFLE_CLEAN_ATTEMPTS &&
+      shuffleCleanRatings &&
+        shuffleCleanSuccesses === SHUFFLE_CLEAN_ATTEMPTS &&
         shuffleCleanFailures === 0 &&
         shuffleCleanActions.errors.length === 0 &&
         shuffleCleanFinal.queue.activeId === "song-a" &&
         shuffleCleanFinal.queue.items.map((item) => item.id).join(",") ===
           "song-a",
       {
+        shuffleCleanRatings,
         shuffleCleanMode,
         shuffleCleanReady,
         attempts: SHUFFLE_CLEAN_ATTEMPTS,

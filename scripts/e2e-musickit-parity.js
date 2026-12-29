@@ -877,7 +877,7 @@ async function startStation(page) {
   const chipClicked = await page.evaluate(`
     const chip = [...document.querySelectorAll(".browse-chip")].find((node) => node.textContent.trim() === ${q(RADIO_GENRE_CHIP)});
     if (!chip) return false;
-    chip.click();
+    if (chip.getAttribute("aria-pressed") !== "true") chip.click();
     return true;`);
   const cardReady = await waitFor(
     page,

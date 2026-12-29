@@ -2383,6 +2383,7 @@ async function skeletons(page, check) {
   await reloadWithFixtureOptions(page, {
     rejectPaths: stations,
     artworkTemplate: ARTWORK_TEMPLATE,
+    artworkGrid: true,
   });
   const heading = `document.querySelector(".content-scroll .empty-state h2")?.textContent === "Radio could not be loaded"`;
   await page.evaluate(`location.hash = "#/radio"; return true;`);

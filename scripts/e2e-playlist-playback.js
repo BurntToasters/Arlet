@@ -1065,10 +1065,17 @@ export async function runPlaylistPlayback({ page, check }) {
     page,
     `document.querySelector('.context-menu [data-menu-item="play-next"]')`,
   );
+  const nextMark = (await snapshotOf(page)).transitions.length;
   await page.evaluate(`
     document.querySelector('.context-menu [data-menu-item="play-next"]')?.click();
     return true;
   `);
+  await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions
+      .slice(${nextMark})
+      .some((transition) => transition.type === "playNext")`,
+  );
   const afterPlayNext = await page.evaluate(
     "return window.__ARLET_E2E_MUSIC__.snapshot();",
   );
@@ -1083,10 +1090,17 @@ export async function runPlaylistPlayback({ page, check }) {
     page,
     `document.querySelector('.context-menu [data-menu-item="play-later"]')`,
   );
+  const laterMark = (await snapshotOf(page)).transitions.length;
   await page.evaluate(`
     document.querySelector('.context-menu [data-menu-item="play-later"]')?.click();
     return true;
   `);
+  await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions
+      .slice(${laterMark})
+      .some((transition) => transition.type === "playLater")`,
+  );
   const afterPlayLater = await page.evaluate(
     "return window.__ARLET_E2E_MUSIC__.snapshot();",
   );

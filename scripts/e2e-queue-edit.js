@@ -2101,7 +2101,7 @@ async function checkUnplayableRows(page, check, dataDir) {
       `document.querySelectorAll(".now-playing-queue button").length === 2`,
     );
     const upNext = await page.evaluate(
-      `return [...document.querySelectorAll(".now-playing-queue button")].map((node) => node.getAttribute("data-context-playable"));`,
+      `return [...document.querySelectorAll(".now-playing-queue > li")].map((node) => node.getAttribute("data-context-playable"));`,
     );
     check(
       "queue and Playing Next rows of a song that cannot play are marked",

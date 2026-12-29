@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { fixtureCall, sleep, waitFor as pollFor } from "./e2e-helpers.js";
+import {
+  fixtureCall,
+  leaveNoParkedQueue,
+  sleep,
+  waitFor as pollFor,
+} from "./e2e-helpers.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
@@ -92,6 +97,8 @@ async function saveScreenshot(page, artifactDir, name) {
 
 async function staleProbe(page, check) {
   const before = await fresh(page);
+  // A queue restored after reload stays parked, so provider events are ignored.
+  await leaveNoParkedQueue(page);
   await page.evaluate(`
     const instance = window.MusicKit.getInstance();
     const api = instance.api;

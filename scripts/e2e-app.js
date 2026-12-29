@@ -4261,6 +4261,11 @@ async function run() {
       `document.querySelector(".offline-banner")`,
       30_000,
     );
+    const expiredRow = await waitFor(
+      page,
+      `document.body.textContent.includes("Cached Song")`,
+      10_000,
+    );
     const expiredView = await page.evaluate(`return {
       offlineBanner: Boolean(document.querySelector(".offline-banner")),
       cachedRow: document.body.textContent.includes("Cached Song"),
@@ -4268,8 +4273,8 @@ async function run() {
     };`);
     check(
       "an expired token shows the expiry notice and the cached library offline",
-      expiredNotice && expiredBanner && expiredView.cachedRow,
-      expiredView,
+      expiredNotice && expiredBanner && expiredRow && expiredView.cachedRow,
+      { ...expiredView, expiredRow },
     );
     await page.evaluate(
       "sessionStorage.removeItem('arlet-e2e-expired-token'); return true;",
@@ -4816,6 +4821,12 @@ async function run() {
         shownAgain &&
         processAlive(appPid),
       { appPid, hiddenInTray, aliveAfterClose, shownAgain },
+    );
+    const recordedPid = runningArletPid();
+    check(
+      "a second launch leaves the live app as the recorded process",
+      appPid !== undefined && recordedPid === appPid && processAlive(appPid),
+      { appPid, recordedPid },
     );
     try {
       await runTrayChecks({ page, check, appPid });

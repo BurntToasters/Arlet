@@ -74,12 +74,6 @@ fn main() {
         eprintln!("E2E profile validation failed: {error}");
         std::process::exit(1);
     }
-    #[cfg(feature = "e2e")]
-    if let Err(error) = app_paths::record_e2e_process_id() {
-        logging::write_native_log(&format!("E2E process recording failed: {error}"));
-        eprintln!("E2E process recording failed: {error}");
-        std::process::exit(1);
-    }
     if let Err(error) = commands::ensure_supported_windows() {
         commands::show_error_dialog(&error);
         return;
@@ -136,6 +130,14 @@ fn main() {
         .manage(hosted_token::HostedTokenState::default())
         .manage(min_version::MinVersionState::default())
         .setup(move |app| {
+            // After the single-instance gate, so a rejected second launch
+            // cannot replace the running app's recorded process.
+            #[cfg(feature = "e2e")]
+            if let Err(error) = app_paths::record_e2e_process_id() {
+                logging::write_native_log(&format!("E2E process recording failed: {error}"));
+                eprintln!("E2E process recording failed: {error}");
+                std::process::exit(1);
+            }
             // Release pages get neither grant. E2E builds are release builds
             // whose tests resize the window.
             #[cfg(any(debug_assertions, feature = "e2e"))]

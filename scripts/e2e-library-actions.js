@@ -525,10 +525,11 @@ export async function runLibraryActions({ page, check }) {
   );
 
   // Recently Added was just read, so only the add can make it stale.
+  const recentVisit = (await snapshot(page)).requests.length;
   await page.evaluate(`location.hash = "#/library/recent"; return true;`);
   const recentShown = await waitFor(
     page,
-    `document.querySelector(".content-scroll [data-context-id]")`,
+    `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${recentVisit}).some((r) => r.path.startsWith("/v1/me/library/recently-added") && r.completedAt)`,
   );
   await sleep(1500);
   await page.evaluate(`location.hash = "#/settings"; return true;`);
