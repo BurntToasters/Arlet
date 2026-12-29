@@ -26,6 +26,8 @@ interface NativeDiagnostics {
 
 /** Long sessions re-check so a music app left open for days still updates. */
 export const UPDATE_RECHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** Longest the first update check waits for MusicKit to start. */
+export const STARTUP_UPDATE_WAIT_MS = 15_000;
 
 /** Uncaught errors logged per session; one that repeats every frame stops here. */
 export const MAX_UNCAUGHT_ERRORS_LOGGED = 20;
@@ -122,19 +124,15 @@ export async function initializeApplication(
       `Settings initialization failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   });
-  await Promise.all([
-    diagnosticsSettled,
-    settingsSettled,
-    controller.initialize(),
-  ]);
-  controller.log("Arlet shell ready. Sign in to begin listening.");
-  controller.log(
-    "Developer diagnostics: Ctrl+Shift+D (development builds only).",
-  );
-  // Updates are deliberately kicked off only after both persisted settings and
-  // MusicKit are ready. The updater service no-ops in development builds and
-  // coalesces this startup check with a user-triggered Settings check.
-  if (!isDevelopment) {
+  // Updates are checked once persisted settings and MusicKit are ready, or
+  // without MusicKit when it hangs or fails: an update may be the cure. The
+  // updater service no-ops in development builds and coalesces this startup
+  // check with a user-triggered Settings check.
+  let updateChecksStarted = false;
+  const startUpdateChecks = async (): Promise<void> => {
+    await settingsSettled;
+    if (updateChecksStarted || isDevelopment) return;
+    updateChecksStarted = true;
     const runUpdateCheck = (): void => {
       void controller.startupUpdateCheck().catch((error: unknown) => {
         controller.log(
@@ -148,6 +146,24 @@ export async function initializeApplication(
     stopPeriodicUpdateChecks?.();
     const timer = setInterval(runUpdateCheck, UPDATE_RECHECK_INTERVAL_MS);
     stopPeriodicUpdateChecks = () => clearInterval(timer);
+  };
+  const startLimit = setTimeout(
+    () => void startUpdateChecks(),
+    STARTUP_UPDATE_WAIT_MS,
+  );
+  try {
+    await Promise.all([
+      diagnosticsSettled,
+      settingsSettled,
+      controller.initialize(),
+    ]);
+    controller.log("Arlet shell ready. Sign in to begin listening.");
+    controller.log(
+      "Developer diagnostics: Ctrl+Shift+D (development builds only).",
+    );
+  } finally {
+    clearTimeout(startLimit);
+    void startUpdateChecks();
   }
   return controller;
 }

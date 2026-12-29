@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   assertNoTrackedSecrets,
+  checkGpgSigning,
   checkLiveMusicKitToken,
   missingReleaseSettings,
   MUSICKIT_TOKEN_LIVE_MIN_DAYS,
@@ -308,7 +309,7 @@ const AZURE_NAMES = [
 const COMPLETE_SETTINGS = {
   GPG_KEY_ID: "0123456789ABCDEF",
   TAURI_SIGNING_PRIVATE_KEY: "key",
-  AFTER_PACK_LOC: "D:\\archive",
+  AFTER_PACK_LOC: path.join(os.tmpdir(), "arlet-archive"),
   ...Object.fromEntries(AZURE_NAMES.map((name) => [name, "value"])),
 };
 const signedIn = () => {};
@@ -349,6 +350,68 @@ test("release settings follow the fingerprint, signing and channel rules", () =>
     /AZURE_CLIENT_ID/,
   );
   assert.match(missingFor(unsigned, "1.0.0"), /AFTER_PACK_LOC/);
+});
+
+// Ways a setting that is present but unusable could still start a build:
+// - an email or short id as GPG_KEY_ID passes although the draft step refuses it;
+// - a stable accepts a relative archive folder, or one inside the repository;
+// - a key or passphrase that cannot sign, or signs as another key, passes;
+// - the signing probe leaves its temporary files behind.
+test("release settings refuse values that a later step rejects", () => {
+  const badKey = {
+    ...COMPLETE_SETTINGS,
+    GPG_KEY_ID: "release@example.invalid",
+  };
+  assert.match(missingFor(badKey), /full fingerprint/);
+  for (const AFTER_PACK_LOC of ["archive", path.join(root, "archive"), root]) {
+    assert.match(
+      missingFor({ ...COMPLETE_SETTINGS, AFTER_PACK_LOC }),
+      /AFTER_PACK_LOC.*outside the repository/,
+      AFTER_PACK_LOC,
+    );
+  }
+  // A beta does not mirror, so its folder is not checked.
+  assert.equal(
+    missingFor(
+      { ...COMPLETE_SETTINGS, AFTER_PACK_LOC: "archive" },
+      "1.0.0-beta.1",
+    ),
+    "",
+  );
+});
+
+function gpgRunner({ signStatus = 0, fingerprint = "A".repeat(40) } = {}) {
+  const calls = [];
+  const runner = (command, args) => {
+    calls.push({ command, args });
+    if (args.includes("--verify")) {
+      return {
+        status: 0,
+        stdout: `[GNUPG:] VALIDSIG ${fingerprint} 2026-01-01 1 0 4 0 22 10 00 ${fingerprint}\n`,
+        stderr: "",
+      };
+    }
+    fs.writeFileSync(args[args.indexOf("--output") + 1], "signature");
+    return { status: signStatus };
+  };
+  return { calls, runner };
+}
+
+test("the signing probe signs, checks the signer, and cleans up", async () => {
+  const env = { GPG_RELEASE_FINGERPRINT: "A".repeat(40) };
+  const good = gpgRunner();
+  await checkGpgSigning({ env, runner: good.runner });
+  assert.equal(good.calls.length, 2);
+  const signed = good.calls[0].args.at(-1);
+  assert.equal(fs.existsSync(path.dirname(signed)), false);
+  for (const [options, pattern] of [
+    [{ signStatus: 2 }, /gpg cannot sign/],
+    [{ fingerprint: "B".repeat(40) }, /not signed by the release key/],
+  ]) {
+    const bad = gpgRunner(options);
+    await assert.rejects(checkGpgSigning({ env, runner: bad.runner }), pattern);
+    assert.equal(fs.existsSync(path.dirname(bad.calls[0].args.at(-1))), false);
+  }
 });
 
 // The app verifies the hosted token exactly as stored, so padding must not be trimmed away.

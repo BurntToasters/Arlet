@@ -3,7 +3,7 @@
 //! playback items reuse the SMTC `windows-media-control` event so the
 //! frontend has one path for both.
 
-use crate::{auth_popup, settings, window_state, windows_media};
+use crate::{auth_popup, mini_player, settings, window_proc, window_state, windows_media};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -77,6 +77,11 @@ pub fn should_hide_on_close() -> bool {
     )
 }
 
+/// True once Arlet is quitting.
+pub fn is_quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
+
 /// True while the tray icon exists.
 pub fn is_installed() -> bool {
     INSTALLED.load(Ordering::SeqCst)
@@ -96,7 +101,16 @@ pub fn on_second_launch(app: &AppHandle) {
 /// Restores a hidden or minimized main window and brings it forward.
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(auth_popup::MAIN_WINDOW_LABEL) {
+        let was_hidden = !window.is_visible().unwrap_or(true);
         let _ = window.unminimize();
+        // A hidden window keeps its place when its monitor goes away.
+        if was_hidden
+            && !window.is_maximized().unwrap_or(false)
+            && !window.is_fullscreen().unwrap_or(false)
+            && !mini_player::is_active()
+        {
+            window_state::keep_reachable(&window);
+        }
         let _ = window.show();
         // An E2E background launch shows the window without taking focus.
         if !crate::background_launch::enabled() {
@@ -116,10 +130,40 @@ fn toggle_main_window(app: &AppHandle) {
     };
     let visible = window.is_visible().unwrap_or(false);
     let minimized = window.is_minimized().unwrap_or(false);
-    if toggle_hides(visible, minimized) {
+    // A window behind another is brought forward, not hidden.
+    if toggle_hides(visible, minimized) && !window_proc::is_covered(&window) {
         let _ = window.hide();
     } else {
         show_main_window(app);
+    }
+}
+
+/// Set between the two releases of a double-click.
+static DOUBLE_CLICKED: AtomicBool = AtomicBool::new(false);
+
+/// A double-click reports a release, a double-click and a second release. The
+/// second one shows the window, so it cannot hide what the first brought up.
+fn on_icon_event(app: &AppHandle, event: TrayIconEvent) {
+    match event {
+        TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } => DOUBLE_CLICKED.store(true, Ordering::SeqCst),
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state,
+            ..
+        } => match button_state {
+            MouseButtonState::Down => DOUBLE_CLICKED.store(false, Ordering::SeqCst),
+            MouseButtonState::Up => {
+                if DOUBLE_CLICKED.swap(false, Ordering::SeqCst) {
+                    show_main_window(app);
+                } else {
+                    toggle_main_window(app);
+                }
+            }
+        },
+        _ => {}
     }
 }
 
@@ -401,20 +445,12 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         // Left-click toggles the window; the menu opens on right-click only.
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| handle_menu(app, event.id().as_ref()))
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                toggle_main_window(tray.app_handle());
-            }
-        });
+        .on_tray_icon_event(|tray, event| on_icon_event(tray.app_handle(), event));
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
     builder.build(app)?;
+    window_proc::keep_helper_windows_open(app);
     INSTALLED.store(true, Ordering::SeqCst);
     Ok(())
 }

@@ -62,8 +62,8 @@ function escapeRegExp(text) {
 
 /**
  * BCLS heading: `v` prefix and trailing colon both inside the backticks.
- * A beta may carry an RC marker before the colon: `vX.Y.Z-beta.N (RC2):`.
  * The section parser and the stable leftover gate share it so they cannot disagree.
+ * Only the gate allows an RC marker before the colon, to catch one left behind.
  */
 function sectionHeadingSource(versionSource, { beta }) {
   const rc = beta ? "(?: \\(RC\\d*\\))?" : "";
@@ -73,7 +73,7 @@ function sectionHeadingSource(versionSource, { beta }) {
 // Trailing whitespace is ignored so an invisible space cannot hide a section.
 function sectionHeadingPattern(normalizedVersion) {
   const source = sectionHeadingSource(escapeRegExp(normalizedVersion), {
-    beta: normalizedVersion.includes("-beta."),
+    beta: false,
   });
   return new RegExp(`${source}[ \\t]*$`);
 }

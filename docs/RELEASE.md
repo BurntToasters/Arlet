@@ -29,12 +29,13 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
    policy rejects it for stable versions, and CI/release VMs never set it.
 3. **GPG.** Set `GPG_KEY_ID` or `GPG_RELEASE_FINGERPRINT` in `.env` for
    detached `.asc` signatures.
-4. **Archive mirror.** Set `AFTER_PACK_LOC` in `.env` to an absolute archive
-   directory **outside** the repository. Stable releases refuse to finalize
-   without it: after verification, cleaned artifacts are mirrored there with
-   hash checks, because `release:finalize` then resets the checkout to the
-   released commit.
-   Betas skip the mirror unless `OVERRIDE_BETA_MIRROR_SKIP=1`.
+4. **Release mirror.** Set `AFTER_PACK_LOC` in `.env` to an absolute directory
+   **outside** the repository. Stable releases refuse to finalize without it:
+   after verification, cleaned artifacts are mirrored there with hash checks,
+   because `release:finalize` then resets the checkout to the released commit.
+   Betas skip the mirror unless `OVERRIDE_BETA_MIRROR_SKIP=1`. The folder holds
+   the latest mirrored release only, since published names carry no version and
+   each mirror overwrites them. GitHub keeps the older ones.
 5. **MusicKit developer token (hosted).** Release builds embed no token. Each
    launch downloads a signed copy from
    `https://music-api.arlet.rosiecdn.win/musickit/arlet-token.json`, so the
@@ -221,9 +222,8 @@ Azure signing, and live updater feeds remain explicit release-environment gates.
    and is a separate updater migration, not a MusicKit-key rotation.
 
 7. **GitHub CLI.** `gh auth login` with rights to create/edit releases in
-   `BurntToasters/Arlet`. `GH_REPO_OWNER`/`GH_REPO_NAME` retargeting is
-   available only for beta/local recovery; stable runs require the canonical
-   repository. `release:preflight` requires `gh auth status` to pass.
+   `BurntToasters/Arlet`, the only repository the release scripts use.
+   `release:preflight` requires `gh auth status` to pass.
 
 ## License notices
 
@@ -243,16 +243,18 @@ canonical text in `scripts/license-texts/`. Add the missing text there.
   other than `.env.example`, no Vite-exposed MusicKit developer token), and the
   live hosted MusicKit token (step 5).
 - Before any build it also requires the settings the later steps need, and
-  lists every missing one at once: `GPG_KEY_ID` or `GPG_RELEASE_FINGERPRINT`,
-  `TAURI_SIGNING_PRIVATE_KEY`, the `AZURE_*` signing values (unless
-  `SKIP_WIN_CODESIGN=1`), `AFTER_PACK_LOC` for a stable, and a working
-  `gh auth status`. It reads them from the environment, so run it on its own as
+  lists every missing one at once: `GPG_KEY_ID` or `GPG_RELEASE_FINGERPRINT`
+  (16 to 40 hex digits), `TAURI_SIGNING_PRIVATE_KEY`, the `AZURE_*` signing
+  values (unless `SKIP_WIN_CODESIGN=1`), `AFTER_PACK_LOC` for a stable (absolute,
+  outside the repository), and a working `gh auth status`. It reads them from
+  the environment, so run it on its own as
   `npx dotenv -e .env -- npm run release:preflight`.
-- Stable release boundaries reject the recovery overrides `SKIP_WIN_CODESIGN`,
-  `FORCE_UPLOAD`, and `SKIP_RELEASE_MIRROR`, and non-canonical GitHub or updater
-  feed targets (`GH_REPO_OWNER`, `GH_REPO_NAME`, `UPDATER_LIVE_BASE_URL`).
-  These switches remain available only for intentional beta or local
-  development flows.
+- It also signs a small file with the release key, and reads GitHub's releases:
+  it stops for a version that is already published, duplicate or mistagged
+  drafts, a draft at another commit, or a stable not above the latest stable.
+- Stable release boundaries reject the recovery overrides `SKIP_WIN_CODESIGN`
+  and `FORCE_UPLOAD`, and a non-canonical `UPDATER_LIVE_BASE_URL`. These remain
+  available only for intentional beta or local development flows.
 
 ## Release notes contract
 
@@ -283,6 +285,20 @@ rejects `(add release notes)` placeholders, and on stable versions rejects the
 Beta callout and beta download links. Manifest generation reads the local file
 and does not call `gh release view` or another release API to source notes.
 
+## Before the VM
+
+1. Set the version in `package.json` and run `npm run sync-version`. It adds the
+   `CHANGELOG.md` heading to fill in.
+2. For a stable, fold the beta sections of that version into the one stable
+   section, and remove the Beta callout and beta download links.
+3. Run `npm run changelog:check`.
+4. Start the Canary workflow by hand on the release branch
+   (`gh workflow run musickit-canary.yml --ref <branch>`), and open the release
+   pull request early as a draft, so CI runs on it. Fix what those runs show
+   before starting on the VM.
+5. Push the release commit to `beta` (`git push origin <branch>:beta`, which
+   also creates the branch), or merge the pull request into `main` for a stable.
+
 ## Standard flow (Windows release VM)
 
 `npm run b` and `npm run r` replace the local `beta` or `main` branch with
@@ -298,10 +314,15 @@ Run the whole flow inside the Visual Studio developer shell: open it with
 `clang`, which is only on that shell's `PATH`; preflight stops without it.
 
 ```text
-npm run r                        # sync the VM to origin/main
+npm run b                        # beta: sync the VM to origin/beta
+npm run r                        # stable: sync the VM to origin/main
 npm run release:win              # prerelease:prepare (warning + token renewal when due + preflight + licenses), then release:prepare steps (bootstrap + full test:all + clean artifacts + build session), then release:win:continue
 npm run release:win:resume       # after a failure: prerelease:prepare + release:win:continue, reusing the build session (valid 24 h)
 ```
+
+A draft left over from another commit of the same version stops the preflight.
+Delete that draft on GitHub and run again. `release:win -- --skip-check` (betas
+only) reuses it instead, and then deletes its uploaded files before moving it.
 
 The native app E2E needs an interactive Windows desktop because OpenSSH runs
 commands without one, where WebView2 cannot open a window (`0x80070578`,
@@ -328,19 +349,28 @@ by-products is uncommitted or local commits are unpushed) → draft verification
 (installers, checksums, signatures, updater manifests, and
 manifest-to-sidecar references).
 
-### When the mirror or a later step fails
+Each build runs in two parts. `tauri build --no-bundle` compiles with no release
+secret in its environment, then `tauri bundle` makes the installer and signs it
+with the updater key and the Azure values. The compile step also replaces the
+home, Cargo, and checkout paths stored in the binary, and warns if an `.exe`
+still holds the profile path. This split has not run on the release VM yet: the
+first beta build there proves it.
 
-The builds are done and uploaded, and `release/` is intact, so do not rebuild.
-Fix the cause, then run:
+### After both builds succeeded
+
+The installers are finished and signed under `src-tauri/target`, so do not
+rebuild. Fix the cause, then start at the step that failed:
 
 ```text
+npm run release:updater-manifests
+npm run release:sign:gpg         # uploads again; replaces existing assets
 npm run release:finalize         # mirror and reset; safe to repeat
 npm run release:verify:draft
 ```
 
-`release:win:resume` also works after a failed copy, because the build session
-is kept until the copy is verified, but it repeats both builds. After a verified
-copy the session is gone and only the two commands above apply.
+A dropped upload is tried three times before `release:sign:gpg` gives up.
+`release:win:resume` also works until the mirror copy is verified, because the
+build session is kept until then, but it repeats both builds.
 
 ### Unsigned betas
 
@@ -354,6 +384,21 @@ npm run release:publish -- --allow-unsigned-beta
 ```
 
 Stable releases are always signed.
+
+### Publishing
+
+Run `release:publish` where the E2E report is, in the checkout that ran
+`npm run test:e2e:app`. That machine needs:
+
+- `gh auth login`;
+- `GPG_RELEASE_FINGERPRINT` or `GPG_KEY_ID` in `.env`, with the release public
+  key in its keyring;
+- `AZURE_ARTIFACT_SIGNING_PUBLISHER` and `AZURE_ARTIFACT_SIGNING_PUBLISHER_DN`
+  in `.env`, unless publishing with `--allow-unsigned-beta`.
+
+It refuses a missing one before it checks anything else. Alternatively, copy
+that run's folder under `e2e-artifacts/` into the VM checkout at the same commit
+and publish there.
 
 After every platform job finishes:
 
@@ -427,6 +472,35 @@ and its sidecar, and refuses to run until a published stable `/releases/latest`
 exists. This stable-first gate prevents a beta from becoming the stable feed by
 accident.
 
+## Withdraw a bad release
+
+Installs that already have the bad version stay on it until a higher version
+ships. If the minimum-version floor was raised to it, lower the floor first
+(step 6, Rollback).
+
+**Stable.** Make the previous stable the latest one again. The stable and beta
+feeds are read from whichever release is latest.
+
+```powershell
+gh release edit <previous stable tag> --latest --repo BurntToasters/Arlet
+npm run release:check-feed
+```
+
+**Beta.** Put the four beta manifests of the last good release back on the
+latest stable release. `release:sync-beta-manifests` refuses an older version,
+so this is done by hand.
+
+```powershell
+gh release download <last good tag> --repo BurntToasters/Arlet --pattern "latest-windows-beta-*.json" --dir release/withdraw
+gh release upload <latest stable tag> (Get-ChildItem release/withdraw/*.json) --clobber --repo BurntToasters/Arlet
+npm run release:check-feed
+```
+
+If the last good release is the latest stable itself, its own beta manifests
+were overwritten: take them from the `AFTER_PACK_LOC` mirror instead. Then mark
+the bad beta as a draft (`gh release edit <bad tag> --draft`), so that a later
+stable publish does not ask for it to be synced again.
+
 ## Rules
 
 - Never trust "upload succeeded": every publish is followed by a live
@@ -443,6 +517,8 @@ accident.
 - Release steps run with `.env` loaded. Children that run cargo or third-party
   code get an environment without release secrets
   (`scripts/safe-child-env.cjs`), except for what a signing step needs.
+  `tauri:dev` and `tauri:build` follow the same rule through
+  `scripts/tauri-launch.js`.
 - Release sessions expire after 24h and are bound to the exact
   commit/toolchain/lockfiles; stale sessions must not be resumed.
 
@@ -469,9 +545,9 @@ written down here.
   downloaded, or a feed serves a version below the minimum-version floor. It
   needs no keys, so run it by hand after any manual change to release assets.
   The same workflow runs the npm and cargo audits.
-- **Watch the hosted signed files.** The `signed-files` job in the `Canary`
-  workflow checks weekly that the hosted token and the minimum-version policy
-  still have valid signatures.
+- **Watch the hosted signed files.** The `hosted-token` job in the `Canary`
+  workflow also checks weekly that the hosted token and the minimum-version
+  policy still have valid signatures.
 - **Keep the updater key backed up.** If `TAURI_SIGNING_PRIVATE_KEY` is lost,
   existing installs can never auto-update again. The same key signs the hosted
   MusicKit token and minimum-version policy, so losing it also prevents token
@@ -481,6 +557,18 @@ written down here.
   changes the JWT minting key; it does not rotate the Tauri updater trust root.
 - **Recovering a bad hosted token.** Follow the recovery steps in step 5 above.
   Do not rely on republishing an older file.
+
+## Dependency updates
+
+`npm run u` updates npm and Cargo packages. `.cargo/config.toml` holds Cargo to
+versions at least 3 days old, also for `cargo add` and `cargo update`. A plain
+`cargo update` can therefore move a locked version younger than that back to an
+older one; check the `Cargo.lock` diff. For an urgent fix, name each young crate
+that is needed:
+
+```text
+node scripts/cargo-safe-update.mjs --manifest-path src-tauri/Cargo.toml --allow-young name@version --reason "why" -p name --precise version
+```
 
 ## Changing the release tooling
 

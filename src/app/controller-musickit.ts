@@ -15,15 +15,20 @@ import { syncMusicKitQueue } from "../musickit/player.ts";
 import type { AppleMusicLibraryClient } from "../musickit/library.ts";
 import { registerSensitiveValue } from "../platform/redact.ts";
 import {
+  clearLibraryState,
   clearRecentSearches,
   getState,
+  rememberSignedIn,
   restoreRecentSearches,
   setAccountSummary,
   setAuthState,
   setCurrentTrack,
   setDeveloperTokenExpiry,
   setInitializationState,
+  setLibrarySavedCopy,
+  wasSignedIn,
 } from "../state.ts";
+import { TOKEN_EXPIRY_WARNING_DAYS } from "./session-health.ts";
 import {
   reloadAfterDownload,
   safeErrorMessage,
@@ -49,6 +54,13 @@ const ONLINE_RELOAD_DEBOUNCE_MS = 30_000;
 const RECOVERY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000, 600_000];
 /** Bounds the script probe so a hung request cannot stall the schedule. */
 const RECOVERY_PROBE_TIMEOUT_MS = 10_000;
+/** Longest single renewal timer; the warning start is often days away. */
+const RENEWAL_MAX_TIMER_MS = 3_600_000;
+/** Wait before the first look for a newer token, and while Arlet is busy. */
+const RENEWAL_SOON_MS = 90_000;
+/** Wait between looks while there is no newer token. */
+const RENEWAL_RETRY_MS = 86_400_000;
+const DAY_MS = 86_400_000;
 /** Survives the reload a recovery tick triggers, so back-off continues. */
 const RECOVERY_ATTEMPT_KEY = "arlet-musickit-recovery-attempt";
 
@@ -114,6 +126,8 @@ export interface MusicKitStartupDependencies {
   autoSkip: ReturnType<typeof createAutoSkip>;
   sleepTimer: ReturnType<typeof createSleepTimer>;
   syncPlaybackDiagnostics(): void;
+  /** True while a change to the library or a playlist is being saved. */
+  writesRunning(): Promise<boolean>;
 }
 
 /** MusicKit startup, auth probe, and event wiring. The controller owns the instance. */
@@ -136,6 +150,7 @@ export function createMusicKitStartup(
     autoSkip,
     sleepTimer,
     syncPlaybackDiagnostics,
+    writesRunning,
   } = deps;
   const { ensureLibraryCache } = library;
   let restoreAuthProbe: (() => void) | undefined;
@@ -193,6 +208,93 @@ export function createMusicKitStartup(
     scheduleRecovery();
   };
 
+  let renewalTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const renewalWait = (): number | undefined => {
+    const expiresAt = getState().developerTokenExpiresAt;
+    return expiresAt === undefined
+      ? undefined
+      : expiresAt - TOKEN_EXPIRY_WARNING_DAYS * DAY_MS - now();
+  };
+
+  const scheduleRenewal = (delay: number): void => {
+    clearTimeout(renewalTimer);
+    renewalTimer = setTimeout(() => void renewDeveloperToken(), delay);
+  };
+
+  /** Looks for a newer token once the loaded one is close to its end. */
+  const armRenewal = (): void => {
+    const wait = renewalWait();
+    if (wait === undefined) return;
+    scheduleRenewal(
+      wait > 0 ? Math.min(wait, RENEWAL_MAX_TIMER_MS) : RENEWAL_SOON_MS,
+    );
+  };
+
+  /** A reload now would cut off what the user is doing. */
+  const busy = async (): Promise<boolean> => {
+    const { auth, playback: shown, updates } = getState();
+    return (
+      shown.status === "playing" ||
+      shown.status === "loading" ||
+      auth.pending === true ||
+      updates.status === "installing" ||
+      [
+        ...document.querySelectorAll(
+          '[role="dialog"], [role="alertdialog"], dialog[open]',
+        ),
+      ].some((dialog) => dialog.getClientRects().length > 0) ||
+      (await writesRunning())
+    );
+  };
+
+  /**
+   * A token that runs out while Arlet is open costs the Apple sign-in, so a
+   * newer one is taken up before that, at a moment nothing is interrupted.
+   */
+  const renewDeveloperToken = async (): Promise<void> => {
+    const expiresAt = getState().developerTokenExpiresAt;
+    const wait = renewalWait();
+    if (expiresAt === undefined || wait === undefined) return;
+    if (wait > 0) {
+      armRenewal();
+      return;
+    }
+    let token: string | undefined;
+    try {
+      token = (await createNativeTokenProvider().getToken()).token;
+      registerSensitiveValue(token);
+    } catch (error) {
+      log(`Apple Music access not renewed: ${safeErrorMessage(error)}`);
+    }
+    if ((developerTokenExpiry(token) ?? 0) <= expiresAt) {
+      scheduleRenewal(RENEWAL_RETRY_MS);
+      return;
+    }
+    if (await busy()) {
+      scheduleRenewal(RENEWAL_SOON_MS);
+      return;
+    }
+    log("Apple Music access was renewed. Reloading to use it.");
+    reloadAfterDownload();
+  };
+
+  /**
+   * Lets the saved library be read while MusicKit starts, for someone who was
+   * signed in. Sign-out clears it, so it belongs to that account.
+   */
+  const showSavedCopy = async (): Promise<void> => {
+    await ensureLibraryCache();
+    const { initialization, library: shown } = getState();
+    if (
+      initialization.status !== "loading" ||
+      (!shown.account.storefront && !shown.account.lastRefreshAt)
+    ) {
+      return;
+    }
+    setLibrarySavedCopy(true);
+  };
+
   const initializeController = async (): Promise<void> => {
     playbackSession.start();
     // Clears what a failed earlier clear left fenced. It runs before any local
@@ -203,6 +305,7 @@ export function createMusicKitStartup(
     // Opens the SQLite cache during MusicKit configure. Nothing is shown from
     // it here: the account is unknown until configure finishes.
     void library.openLibraryCache();
+    if (wasSignedIn()) void showSavedCopy();
     try {
       const instance = await initialize();
       setMusic(instance);
@@ -253,10 +356,14 @@ export function createMusicKitStartup(
           {
             // While a queue is parked the provider's is empty or stale. Every
             // resume clears the parked queue before it touches the provider.
+            // Nor is it shown once signed out: MusicKit may still hold the
+            // previous account's songs.
             ignoreProviderPlayback: () =>
-              getState().playback.pendingRestore !== undefined,
+              getState().playback.pendingRestore !== undefined ||
+              getState().auth.status !== "authorized",
             onAuthorizationChange: () =>
               accounts.onMusicKitAuthorizationChange(instance),
+            onSongEnded: () => sleepTimer.songEnded(),
             onMusicVolumeChange: (volume) => {
               if (!playback.reflectMusicVolume(volume)) return;
               // Saved on the same debounce as a drag, so it survives a restart.
@@ -278,11 +385,18 @@ export function createMusicKitStartup(
       writeRecoveryAttempt(0);
       setInitializationState({ status: "ready" });
       log("MusicKit initialized successfully.");
+      armRenewal();
       // Saved recents with no signed-in account belong to a session that
       // ended, so they are not carried into the next sign-in.
-      if (!isAuthorized(instance)) clearRecentSearches();
+      if (!isAuthorized(instance)) {
+        clearRecentSearches();
+        rememberSignedIn(false);
+        // The saved library was shown to someone who is not signed in now.
+        if (getState().library.savedCopy) clearLibraryState();
+      }
       if (isAuthorized(instance)) {
         setAuthState({ status: "authorized" });
+        setLibrarySavedCopy(false);
         restoreRecentSearches();
         void accounts.refreshSubscription();
         const cachePromise = ensureLibraryCache();
@@ -322,6 +436,8 @@ export function createMusicKitStartup(
         stopOnlineReload = reloadWhenOnline(now, log);
       }
       scheduleRecovery();
+      // The offline view takes over from here.
+      setLibrarySavedCopy(false);
       if (await library.enterOfflineMode()) {
         log("Showing the cached library offline.");
       }
@@ -333,6 +449,7 @@ export function createMusicKitStartup(
     stopOnlineReloadListener: (): void => {
       stopOnlineReload?.();
       stopRecovery();
+      clearTimeout(renewalTimer);
     },
     stopMusicKitListeners: (): void => {
       stopMusicKitEvents?.();

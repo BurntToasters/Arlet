@@ -7,16 +7,29 @@ import {
   setPlaybackError,
 } from "../state.ts";
 import { normalizeTrack } from "./normalize.ts";
-import { friendlyPlaybackMessage, mapErrorToCode } from "./errors.ts";
+import {
+  friendlyPlaybackMessage,
+  mapErrorToCode,
+  musicKitReasonOf,
+  playbackErrorMark,
+  playbackErrorSince,
+} from "./errors.ts";
 import { redactSensitive } from "../platform/redact.ts";
 import type { PlaybackState } from "../domain/music.ts";
 import {
+  applyPendingPause,
+  areQueueEventsHeld,
+  cancelPendingPause,
   endSeek,
+  isAutoplayHeld,
   isSelectingSong,
+  isStartingSong,
+  queuedSong,
   readMusicKitBitrate,
   seekAwarePosition,
   setAutoplayEnabled,
   syncMusicKitQueue,
+  unstickAutoplayNearEnd,
 } from "./player.ts";
 import {
   isLiveMediaItem,
@@ -57,7 +70,17 @@ export interface MusicKitEventHandlers {
    * and now-playing echoes must not overwrite it.
    */
   ignoreProviderPlayback?: () => boolean;
+  /** A song played to its end. */
+  onSongEnded?: () => void;
 }
+
+/** MusicKit's item states for a song it gave up on. */
+const ITEM_FAILURES: Record<number, string> = {
+  5: "CONTENT_UNAVAILABLE",
+  6: "CONTENT_RESTRICTED",
+  7: "MEDIA_PLAYBACK",
+  8: "CONTENT_UNSUPPORTED",
+};
 
 function mapPlaybackState(state: number): PlaybackState["status"] {
   const states = MusicKit.PlaybackStates;
@@ -89,26 +112,51 @@ export function registerMusicKitEvents(
   handlers: MusicKitEventHandlers = {},
 ): () => void {
   const ignored = (): boolean => handlers.ignoreProviderPlayback?.() === true;
+  // Repeat One stops MusicKit and plays the same song again.
+  const repeatsOne = (): boolean => getState().playback.repeatMode === "one";
+  let replaying = false;
+  /** The song whose failure was reported, so its second report is dropped. */
+  let failedId: string | undefined;
+  let seenErrors = playbackErrorMark();
   const onPlaybackStateChange = (event: Record<string, unknown>): void => {
     if (ignored()) return;
     // `oldState` is the state being left; without `state`, ask the player.
     const state =
       typeof event.state === "number" ? event.state : instance.playbackState;
+    const states = MusicKit.PlaybackStates;
     if (typeof state === "number") {
-      const status = mapPlaybackState(state);
+      let status = mapPlaybackState(state);
       // MusicKit's own stop before Arlet's selection is not the user's stop.
       if (status === "stopped" && isSelectingSong(instance)) return;
+      if (state === states.ended) replaying = repeatsOne();
+      else if (state !== states.stopped) replaying = false;
+      if (status === "stopped" && replaying) status = "loading";
+      // The empty item was passed over for Repeat One, but this stop is real.
+      else if (status === "stopped" && !instance.nowPlayingItem) {
+        if (repeatsOne()) setCurrentTrack(undefined);
+      }
+      if (state === states.playing) {
+        failedId = undefined;
+        seenErrors = playbackErrorMark();
+      }
+      // Past the queue's end nothing starts on its own.
+      if (state === states.paused || state === states.completed) {
+        cancelPendingPause(instance);
+      }
       setPlaybackStatus(status);
     }
     onStateChange?.();
+    if (state === states.ended) handlers.onSongEnded?.();
+    // Last, so a pause sent here is not overwritten by this "playing" report.
+    if (state === states.playing) applyPendingPause(instance);
   };
   let lastItemId: string | undefined;
   const onNowPlayingItemChange = (event: Record<string, unknown>): void => {
     if (ignored()) return;
     const item = (event.item ?? null) as MusicKit.MediaItem | null;
-    // An empty item during Arlet's own selection is the stop echo, not a real
-    // end of the queue.
-    if (!item && isSelectingSong(instance)) return;
+    // An empty item during Arlet's own selection, or before a repeat, is the
+    // stop echo, not a real end of the queue.
+    if (!item && (isSelectingSong(instance) || repeatsOne())) return;
     // Live text belongs to one stream. Drop it when the item changes, and
     // always when the new item is not live.
     if (!item || !isLiveMediaItem(item) || item.id !== lastItemId) {
@@ -117,6 +165,9 @@ export function registerMusicKitEvents(
     // A seek target belongs to the song it was made in.
     if (item?.id !== lastItemId) endSeek();
     lastItemId = item?.id;
+    // The queue is being replaced; the Play reads it once it is in.
+    if (item && areQueueEventsHeld(instance)) return;
+    if (item) unstickAutoplayNearEnd(instance);
     const queueWasSynced = item ? syncMusicKitQueue(instance, event) : false;
     if (item && !queueWasSynced) {
       setCurrentTrack(normalizeTrack(item));
@@ -153,8 +204,7 @@ export function registerMusicKitEvents(
     lastDuration = duration;
     onStateChange?.();
   };
-  const onMediaPlaybackError = (event: Record<string, unknown>): void => {
-    if (ignored()) return;
+  const reportFailure = (event: Record<string, unknown>): void => {
     const safeMessage = redactSensitive(
       friendlyPlaybackMessage({
         ...event,
@@ -166,8 +216,33 @@ export function registerMusicKitEvents(
     onStateChange?.();
   };
 
-  const onQueueItemsChange = (event: Record<string, unknown>): void => {
+  const onMediaPlaybackError = (event: Record<string, unknown>): void => {
     if (ignored()) return;
+    const id = queuedSong(instance).item?.id;
+    if (id !== undefined && id === failedId) return;
+    failedId = id;
+    reportFailure(event);
+  };
+
+  // MusicKit's own handler throws for most song failures, so only the item's
+  // state reports them. Arlet's own starts hear from their calls instead.
+  const onItemStateChange = (event: Record<string, unknown>): void => {
+    if (ignored() || isStartingSong(instance)) return;
+    const item = event as unknown as { id?: string; state?: number };
+    const failure = ITEM_FAILURES[item.state ?? 0];
+    if (!failure || item.id === failedId) return;
+    if (item.id !== queuedSong(instance).item?.id) return;
+    failedId = item.id;
+    // MusicKit logs the real reason before it marks the item.
+    const reason = musicKitReasonOf(playbackErrorSince(seenErrors)) ?? failure;
+    seenErrors = playbackErrorMark();
+    // The player empties after a failure, so name the failed song first.
+    syncMusicKitQueue(instance);
+    reportFailure({ errorCode: reason, reason, message: reason });
+  };
+
+  const onQueueItemsChange = (event: Record<string, unknown>): void => {
+    if (ignored() || areQueueEventsHeld(instance)) return;
     if (syncMusicKitQueue(instance, event)) onQueueChange?.();
     onStateChange?.();
   };
@@ -183,6 +258,8 @@ export function registerMusicKitEvents(
   let loggedAutoplayMismatch: boolean | undefined;
   const onAutoplayEnabledChange = (): void => {
     if (ignored()) return;
+    // Arlet holds it off itself while it replaces a queue.
+    if (isAutoplayHeld(instance)) return;
     queueMicrotask(() => {
       const runtimeEnabled = instance.autoplayEnabled;
       if (typeof runtimeEnabled !== "boolean") return;
@@ -261,6 +338,11 @@ export function registerMusicKitEvents(
     }
   }
 
+  const itemStateName = optionalEventName("mediaItemStateDidChange");
+  if (itemStateName) {
+    listeners.push({ name: itemStateName, callback: onItemStateChange });
+  }
+
   const durationName = optionalEventName("playbackDurationDidChange");
   if (durationName) {
     listeners.push({
@@ -321,7 +403,8 @@ export function registerMusicKitEvents(
       name: metadataName,
       callback: (event) => {
         const metadata = liveMetadataFromEvent(event);
-        if (metadata) setLiveMetadata(metadata);
+        // MusicKit publishes nothing when the song's text ends.
+        if (metadata || !event) setLiveMetadata(metadata);
       },
     });
   }

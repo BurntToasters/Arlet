@@ -1,0 +1,4 @@
+# Cargo refuses versions published less than 3 days ago, for every command that
+# resolves: update, add and `npm run u`. Needs Cargo 1.100 or newer.
+[registry]
+global-min-publish-age = "3 days"

@@ -14,6 +14,31 @@ export function isAuthorized(instance: MusicKit.MusicKitInstance): boolean {
   return instance.isAuthorized;
 }
 
+/** The last window MusicKit opened, which is Apple's sign-in window. */
+let popup: Window | null = null;
+
+export function authPopupState(): "open" | "closed" | "none" {
+  if (!popup) return "none";
+  return popup.closed ? "closed" : "open";
+}
+
+/** MusicKit ends the sign-in attempt once its window is closed. */
+export function closeAuthPopup(): void {
+  try {
+    popup?.close();
+  } catch {
+    // The user can still close it.
+  }
+}
+
+export function focusAuthPopup(): void {
+  try {
+    popup?.focus();
+  } catch {
+    // The user can still bring it forward.
+  }
+}
+
 /** Host only. Authorize URLs carry the developer JWT in the query string. */
 export function describePopupUrl(url: unknown): string {
   const raw = String(url ?? "").trim();
@@ -37,6 +62,7 @@ export function installAuthPopupProbe(
   const wrapped: typeof window.open = (...args) => {
     log(`Auth popup ${describePopupUrl(args[0])}`);
     const opened = openFn(...args);
+    popup = opened;
     if (!opened) {
       log("Auth popup blocked (window.open returned null).");
     }

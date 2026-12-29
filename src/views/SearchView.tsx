@@ -9,11 +9,17 @@ import {
 import { SearchSuggestions } from "../components/SearchSuggestions.tsx";
 import { SearchTile } from "../components/SearchCards.tsx";
 import { EmptyState } from "./EmptyState.tsx";
-import { OfflineState, useOffline } from "./CatalogPage.tsx";
+import {
+  OfflineState,
+  SignInActions,
+  StartingState,
+  useAccess,
+} from "./CatalogPage.tsx";
 import { reportActionError } from "../components/action-errors.ts";
 import { parseRoute, type Route } from "../routing/router.ts";
 import {
   appleDestinationOf,
+  appleLinkIn,
   isAppleLinkText,
   isAppleMusicLink,
   mayBecomeAppleLink,
@@ -34,6 +40,8 @@ import {
   SUGGESTION_DELAY_MS,
   arrivedInOneStep,
   displayFor,
+  insertedText,
+  linkFailure,
   linkedRoute,
   overviewHref,
   type PopupOption,
@@ -46,7 +54,6 @@ import {
 } from "./search-view-sections.tsx";
 import { SearchSourceTabs } from "./search-view-tabs.tsx";
 
-export { trackContextData } from "./search-view-model.ts";
 export { TrackRow } from "./search-view-rows.tsx";
 
 const CANNOT_OPEN_LINK =
@@ -61,7 +68,7 @@ export function SearchView(): JSX.Element {
     state.navigation.kind === "search" ? state.navigation : undefined;
   const routeQuery = route?.query ?? "";
   const expanded = route?.all;
-  const unreachable = useOffline();
+  const access = useAccess();
   const [term, setTerm] = useState(routeQuery);
   const [popupOpen, setPopupOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -188,7 +195,13 @@ export function SearchView(): JSX.Element {
         showInRoute(earlier.current);
         router.navigate(route);
       };
-      if (destination.kind === "route") {
+      // An album from another country's store may have another ID in this one.
+      const local = getState().account?.storefront?.toLowerCase();
+      if (
+        destination.kind === "route" &&
+        (destination.storefront === undefined ||
+          destination.storefront === local)
+      ) {
         open(destination.route);
         return;
       }
@@ -211,21 +224,23 @@ export function SearchView(): JSX.Element {
       const request = linkRequest.current;
       const entry = router.getEntry();
       setOpeningLink(true);
-      void linkedRoute(controller, destination)
-        .catch(() => undefined)
-        .then((route) => {
-          // The text changed, Search was left, or another link was opened.
-          if (request !== linkRequest.current) return;
-          setOpeningLink(false);
-          // Something else was opened within Search.
-          if (router.getEntry() !== entry) return;
-          if (route) open(route);
-          else {
-            reportActionError(
-              destination.kind === "song" ? SONG_NOT_FOUND : CANNOT_OPEN_LINK,
-            );
-          }
-        });
+      const settle = (route: Route | undefined, failure: unknown): void => {
+        // The text changed, Search was left, or another link was opened.
+        if (request !== linkRequest.current) return;
+        setOpeningLink(false);
+        // Something else was opened within Search.
+        if (router.getEntry() !== entry) return;
+        if (route) open(route);
+        else reportActionError(failure);
+      };
+      void linkedRoute(controller, destination).then(
+        (route) =>
+          settle(
+            route,
+            destination.kind === "song" ? SONG_NOT_FOUND : CANNOT_OPEN_LINK,
+          ),
+        (error: unknown) => settle(undefined, linkFailure(error)),
+      );
     },
     [cancelLink, controller, router, showInRoute],
   );
@@ -395,6 +410,27 @@ export function SearchView(): JSX.Element {
     }
   }, [routeQuery, controller, cancelLink, openLink, remember, showInRoute]);
 
+  // A search sent while Apple Music was starting, or before sign-in, runs once
+  // it can. Declared after the effect above, so the first search is not doubled.
+  const termRef = useRef(term);
+  termRef.current = term;
+  useEffect(() => {
+    if (!canPlay || authorizationPending) return;
+    const value = termRef.current.trim();
+    if (!value || isAppleLinkText(value)) return;
+    const held = getState().search;
+    if (
+      held.query === value &&
+      (held.status === "success" || held.status === "loading")
+    ) {
+      return;
+    }
+    window.clearTimeout(debounceTimer.current);
+    lastSearched.current = value;
+    void controller.search(value);
+    showInRoute(value);
+  }, [canPlay, authorizationPending, controller, showInRoute]);
+
   useEffect(() => {
     const value = term.trim();
     if (!value) {
@@ -450,7 +486,20 @@ export function SearchView(): JSX.Element {
     [],
   );
 
-  const onTermInput = (value: string, atOnce: boolean): void => {
+  const onTermInput = (
+    typed: string,
+    atOnce: boolean,
+    data: string | null | undefined,
+  ): void => {
+    // A link pasted beside other text is taken out of it and opened alone.
+    const pasted = atOnce
+      ? appleLinkIn(data ?? insertedText(term, typed))
+      : undefined;
+    const value = pasted ?? typed;
+    // A term set back within one paste is not rendered again.
+    if (pasted !== undefined && inputRef.current) {
+      inputRef.current.value = pasted;
+    }
     cancelLink();
     setTerm(value);
     setActiveIndex(-1);
@@ -527,7 +576,6 @@ export function SearchView(): JSX.Element {
   const top = source === "catalog" ? groups.top : undefined;
   const topDisplay = top ? displayFor(top) : undefined;
   const authorized = state.auth.status === "authorized";
-  const offline = !authorized && unreachable;
   const countLabel = `${total} ${total === 1 ? "result" : "results"}`;
   // Cleared while loading, so an unchanged count is announced again.
   const announcement =
@@ -597,8 +645,14 @@ export function SearchView(): JSX.Element {
           type="search"
           value={term}
           placeholder="Artists, albums, songs, or a link"
+          // Apple refuses very long terms; a shared link still fits.
+          maxLength={1000}
           onInput={(event) =>
-            onTermInput(event.currentTarget.value, arrivedInOneStep(event))
+            onTermInput(
+              event.currentTarget.value,
+              arrivedInOneStep(event),
+              (event as unknown as InputEvent).data,
+            )
           }
           onFocus={() => setPopupOpen(true)}
           onKeyDown={onSearchKeyDown}
@@ -648,26 +702,23 @@ export function SearchView(): JSX.Element {
           }
         />
       </form>
-      {offline ? (
+      {!authorized && access === "offline" ? (
         <OfflineState headingLevel={2} />
+      ) : !authorized && access === "starting" ? (
+        <StartingState />
       ) : !authorized ? (
         <EmptyState
           icon={SearchIcon}
           title="Sign in to search Apple Music"
           description="Connect your Apple Music account to search and start playback."
           action={
-            <button
-              className="primary-button"
-              type="button"
-              disabled={
-                state.initialization.status !== "ready" || authorizationPending
-              }
-              onClick={() =>
+            <SignInActions
+              pending={authorizationPending}
+              disabled={state.initialization.status !== "ready"}
+              onSignIn={() =>
                 void controller.authorize().catch(reportActionError)
               }
-            >
-              {authorizationPending ? "Signing in…" : "Sign in"}
-            </button>
+            />
           }
         />
       ) : (

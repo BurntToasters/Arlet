@@ -10,6 +10,7 @@ import {
 import type { JSX, TargetedMouseEvent } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
+  speakSongAfter,
   useAppController,
   useAppSelector,
   usePlaybackPosition,
@@ -48,7 +49,7 @@ function MiniProgress(): JSX.Element {
       aria-valuenow={Math.round(positionSeconds)}
       aria-valuetext={`${formatTime(positionSeconds)} of ${formatTime(durationSeconds)}`}
     >
-      <span style={{ width: `${progress}%` }} />
+      <span style={{ transform: `scaleX(${progress / 100})` }} />
     </div>
   );
 }
@@ -72,11 +73,16 @@ export function MiniPlayer(): JSX.Element {
   const updateReady = useAppSelector(
     (store) => store.updates.status === "ready",
   );
+  const playRef = useRef<HTMLButtonElement>(null);
   const expandRef = useRef<HTMLButtonElement>(null);
 
-  // The control that opened the mini player is gone with the shell.
+  // The control that opened the mini player is gone with the shell. Play takes
+  // focus, so Space means playback; Exit stands in while nothing can play.
   useLayoutEffect(() => {
-    expandRef.current?.focus({ preventScroll: true });
+    const play = playRef.current;
+    (play && !play.disabled ? play : expandRef.current)?.focus({
+      preventScroll: true,
+    });
   }, []);
 
   // The app menu is not mounted here, and WebView2's own offers Refresh.
@@ -194,17 +200,22 @@ export function MiniPlayer(): JSX.Element {
           data-no-drag
           aria-label="Previous song"
           disabled={!canControl}
-          onClick={() => run(controller.previous)}
+          onClick={() => run(() => speakSongAfter(controller.previous))}
         >
           <SkipBack aria-hidden="true" size={17} fill="currentColor" />
         </button>
         <button
+          ref={playRef}
           className="mini-player-button mini-player-play"
           type="button"
           data-no-drag
           aria-label={playing ? "Pause" : "Play"}
-          disabled={!canControl || loading}
-          onClick={() => run(controller.togglePlayback)}
+          disabled={!canControl}
+          // Busy, not disabled: disabling would drop the keyboard focus.
+          aria-disabled={loading || undefined}
+          onClick={() => {
+            if (!loading) run(controller.togglePlayback);
+          }}
         >
           {loading ? (
             <LoaderCircle
@@ -225,7 +236,7 @@ export function MiniPlayer(): JSX.Element {
           data-no-drag
           aria-label="Next song"
           disabled={!canControl}
-          onClick={() => run(controller.next)}
+          onClick={() => run(() => speakSongAfter(controller.next))}
         >
           <SkipForward aria-hidden="true" size={17} fill="currentColor" />
         </button>

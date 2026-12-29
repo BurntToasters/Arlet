@@ -1,6 +1,9 @@
 /* Helpers shared by the native E2E scenarios. Each scenario keeps its own
  * failure modes in docs/TESTING.md; these only drive the page. */
 
+import fs from "node:fs";
+import path from "node:path";
+
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** URLs blocked while the MusicKit fixture is the only MusicKit (Apple's CDN script). */
@@ -15,6 +18,28 @@ export async function blockFixtureUrls(page, extra = []) {
   await page.send("Network.setBlockedURLs", {
     urls: [...FIXTURE_BLOCKED_URLS, ...extra],
   });
+}
+
+/**
+ * Reloads the page and waits until the new document satisfies `ready`. The old
+ * window is marked first, so the page being replaced cannot satisfy it.
+ */
+export async function reloadPage(page, ready = "true", timeoutMs = 30_000) {
+  await page.evaluate("window.__ARLET_E2E_OLD_PAGE__ = true; return true;");
+  await page.send("Page.reload", { ignoreCache: true });
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const done = await page.evaluate(
+        `return !window.__ARLET_E2E_OLD_PAGE__ && Boolean(${ready});`,
+      );
+      if (done) return true;
+    } catch {
+      // The old document is going away; poll the new one.
+    }
+    await sleep(50);
+  }
+  return false;
 }
 
 /** Calls one method on the injected MusicKit fixture and returns its result. */
@@ -104,4 +129,37 @@ export async function answerQueueQuestion(page, choice = "Clear") {
       ?.click();
     return true;`);
   return waitFor(page, `!${QUEUE_QUESTION}`, 3000);
+}
+
+/**
+ * Saved settings a scenario left different from what every scenario starts
+ * with. A missing key counts as its starting value, and a value that was
+ * already wrong before the scenario is not blamed on it again.
+ */
+export function settingsDrift(expected, before = {}, after = {}) {
+  const value = (settings, key) =>
+    settings[key] === undefined ? expected[key] : settings[key];
+  return Object.fromEntries(
+    Object.keys(expected)
+      .filter(
+        (key) =>
+          value(after, key) !== expected[key] &&
+          value(after, key) !== value(before, key),
+      )
+      .map((key) => [key, value(after, key)]),
+  );
+}
+
+/** The newest run folder, of `names`, holding a passing release proof. */
+export function newestReleaseProof(artifactsRoot, names) {
+  return [...names].sort().findLast((name) => {
+    try {
+      const report = JSON.parse(
+        fs.readFileSync(path.join(artifactsRoot, name, "report.json"), "utf8"),
+      );
+      return report?.passed === true && report.releaseProofEligible === true;
+    } catch {
+      return false;
+    }
+  });
 }

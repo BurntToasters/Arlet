@@ -11,8 +11,15 @@ import {
   X,
 } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "preact/hooks";
+import {
+  shallowEqual,
   useAppController,
   useAppSelector,
   useAppSlices,
@@ -22,10 +29,10 @@ import { upcomingUserCount } from "../app/queue-window.ts";
 import { getState, setUiState } from "../state.ts";
 import { Artwork } from "./Artwork.tsx";
 import { reportActionError, reportQueueEdit } from "./action-errors.ts";
-import { serializeContextRefs } from "./context-refs.ts";
 import { requestContextMenu } from "./context-menu-events.ts";
 import { IconButton } from "./IconButton.tsx";
 import { requestPlaylistDialog } from "./playlist-events.ts";
+import { trackContextAttributes } from "./track-context.ts";
 import { VirtualList } from "./VirtualList.tsx";
 
 // Matches the slide in 07-queue.css.
@@ -78,39 +85,6 @@ interface QueueEntry {
   index: number;
 }
 
-/** Context-menu data for a track row. Callers add the queue index when editable. */
-function trackContextAttributes(track: Track): Record<string, string> {
-  return {
-    "data-context-kind": "track",
-    "data-context-id": track.id,
-    "data-context-title": track.title,
-    "data-context-artist": track.artistName,
-    ...(track.albumRef
-      ? { "data-context-album-ref": serializeContextRefs(track.albumRef) }
-      : {}),
-    ...(track.artistRefs?.length
-      ? {
-          "data-context-artist-refs": serializeContextRefs(track.artistRefs),
-        }
-      : {}),
-    ...(track.albumTitle ? { "data-context-album": track.albumTitle } : {}),
-    ...(track.artwork?.url
-      ? { "data-context-artwork": track.artwork.url }
-      : {}),
-    ...(track.resourceType
-      ? { "data-context-resource-type": track.resourceType }
-      : {}),
-    ...(track.catalogId ? { "data-context-catalog-id": track.catalogId } : {}),
-    ...(track.explicit !== undefined
-      ? { "data-context-explicit": String(track.explicit) }
-      : {}),
-    ...(track.playable === false ? { "data-context-playable": "false" } : {}),
-    ...(track.catalogUrl
-      ? { "data-context-catalog-url": track.catalogUrl }
-      : {}),
-  };
-}
-
 /**
  * The More actions button, shared by user, autoplay and History rows. History
  * passes its own class, so the current queue's rows stay apart.
@@ -135,12 +109,35 @@ function moreAction(track: Track, className = "queue-row-more"): JSX.Element {
   );
 }
 
-export function QueueDrawer(): JSX.Element | null {
-  const state = useAppSlices("playback", "settings", "playHistory");
+export function QueueDrawer(): JSX.Element {
+  // One element, so a shell render, as when a dragged volume is saved, renders
+  // no row.
+  return useMemo(() => <Drawer />, []);
+}
+
+function Drawer(): JSX.Element | null {
+  // Only the fields the rows use: a volume drag replaces `playback` many times
+  // a second, and later saves the settings.
+  const playback = useAppSelector(
+    ({ playback }) => ({
+      queue: playback.queue,
+      queueIndex: playback.queueIndex,
+      queueRest: playback.queueRest,
+      stationPlaying: playback.stationPlaying,
+      autoplayStation: playback.autoplayStation,
+      repeatMode: playback.repeatMode,
+      canAutoplay: playback.modeCapabilities?.autoplay === true,
+    }),
+    shallowEqual,
+  );
+  const autoplayOn = useAppSelector((store) => store.settings.autoplay);
+  const { playHistory } = useAppSlices("playHistory");
   const controller = useAppController();
   const queueOpen = useAppSelector((store) => store.ui.queueOpen);
   // Index of the upcoming row being dragged; only same-drawer drags count.
   const dragFrom = useRef<number | undefined>(undefined);
+  // The row the dragged song is over, and the edge it would land on.
+  const [drop, setDrop] = useState<{ index: number; below: boolean }>();
   // The drawer stays mounted while it slides out.
   const [phase, setPhase] = useState<DrawerPhase>(
     queueOpen ? "open" : "closed",
@@ -289,15 +286,14 @@ export function QueueDrawer(): JSX.Element | null {
 
   if (!queueOpen && phase === "closed") return null;
   const closing = !queueOpen;
-  const queue = state.playback.queue;
-  const current = state.playback.queueIndex;
+  const queue = playback.queue;
+  const current = playback.queueIndex;
   // Clear removes only the user's upcoming songs; autoplay songs stay.
   const upcomingCount = upcomingUserCount(queue, current);
-  const restCount = state.playback.queueRest ?? 0;
+  const restCount = playback.queueRest ?? 0;
   // A station's queue cannot be edited, so its upcoming rows offer no edits.
-  const stationPlaying = state.playback.stationPlaying === true;
+  const stationPlaying = playback.stationPlaying === true;
 
-  const settings = state.settings;
   // Upcoming autoplay songs leave the user's list for their own section, unless
   // that section is hidden, so no song disappears from the drawer.
   const autoplayEntries: QueueEntry[] = [];
@@ -306,20 +302,17 @@ export function QueueDrawer(): JSX.Element | null {
       autoplayEntries.push({ track, index });
   });
   const showAutoplay =
-    state.playback.autoplayStation !== false && autoplayEntries.length > 0;
+    playback.autoplayStation !== false && autoplayEntries.length > 0;
   // With Autoplay off the section stays, empty, so its toggle can turn
   // Autoplay back on. A station has no autoplay songs.
   const showAutoplayOff =
-    !settings.autoplay &&
-    !stationPlaying &&
-    queue.length > 0 &&
-    state.playback.modeCapabilities?.autoplay === true;
+    !autoplayOn && !stationPlaying && queue.length > 0 && playback.canAutoplay;
   const listEntries: QueueEntry[] = queue.flatMap((track, index) =>
     showAutoplay && index > current && track.autoplay ? [] : [{ track, index }],
   );
-  const repeating = (state.playback.repeatMode ?? "off") !== "off";
+  const repeating = (playback.repeatMode ?? "off") !== "off";
   const toggleAutoplay = (): void => {
-    void controller.setAutoplay(!settings.autoplay).catch(reportActionError);
+    void controller.setAutoplay(!autoplayOn).catch(reportActionError);
   };
 
   const playQueueItem = (index: number): void => {
@@ -359,6 +352,11 @@ export function QueueDrawer(): JSX.Element | null {
     void edit.then(settle, settle);
   };
 
+  const endDrag = (): void => {
+    dragFrom.current = undefined;
+    setDrop(undefined);
+  };
+
   const renderRow = ({ track, index }: QueueEntry): JSX.Element => {
     const active = index === current;
     const upcoming = index > current;
@@ -366,37 +364,61 @@ export function QueueDrawer(): JSX.Element | null {
     return (
       <li
         onDragOver={(event) => {
-          if (!editable || dragFrom.current === undefined) return;
+          const from = dragFrom.current;
+          if (!editable || from === undefined) return;
           event.preventDefault();
+          // The song takes this row's place: after it going down.
+          if (from === index) setDrop(undefined);
+          else if (drop?.index !== index) {
+            setDrop({ index, below: from < index });
+          }
+        }}
+        onDragLeave={(event) => {
+          // Also fired on moving between the row's own children.
+          const next = event.relatedTarget;
+          if (next instanceof Node && event.currentTarget.contains(next))
+            return;
+          setDrop((over) => (over?.index === index ? undefined : over));
         }}
         onDrop={(event) => {
           const from = dragFrom.current;
-          dragFrom.current = undefined;
+          endDrag();
           if (from === undefined || !editable || from === index) return;
           event.preventDefault();
           moveTo(from, index);
         }}
       >
         <div
-          className={`queue-row-shell ${active ? "is-active" : ""}`.trim()}
+          className={[
+            "queue-row-shell",
+            active ? "is-active" : "",
+            drop?.index === index
+              ? drop.below
+                ? "is-drop-below"
+                : "is-drop-above"
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
           {...trackContextAttributes(track)}
           {...(editable ? { "data-context-queue-index": String(index) } : {})}
           draggable={editable}
           onDragStart={(event) => {
             if (!editable) return;
+            // A virtual list can unmount a dragged row, which then never ends.
+            setDrop(undefined);
             dragFrom.current = index;
             if (event.dataTransfer) {
               event.dataTransfer.effectAllowed = "move";
               event.dataTransfer.setData("text/plain", String(index));
             }
           }}
-          onDragEnd={() => {
-            dragFrom.current = undefined;
-          }}
+          onDragEnd={endDrag}
         >
           <button
             className={`queue-row ${active ? "is-active" : ""}`.trim()}
             type="button"
+            data-row-play
             aria-label={`${active ? "Playing" : "Play"} ${track.title} by ${track.artistName}`}
             aria-current={active ? "true" : undefined}
             onClick={() => playQueueItem(index)}
@@ -489,7 +511,7 @@ export function QueueDrawer(): JSX.Element | null {
     );
   };
 
-  const history = state.playHistory;
+  const history = playHistory;
   // History rows play on click. Their classes differ from the queue's rows.
   const renderHistoryRow = (track: Track): JSX.Element => (
     <li key={track.id}>
@@ -497,6 +519,7 @@ export function QueueDrawer(): JSX.Element | null {
         <button
           className="queue-history-row"
           type="button"
+          data-row-play
           aria-label={`Play ${track.title} by ${track.artistName}`}
           onClick={(event) => {
             historyPressed.current =
@@ -554,6 +577,7 @@ export function QueueDrawer(): JSX.Element | null {
         <button
           className="queue-row"
           type="button"
+          data-row-play
           aria-label={`Play ${track.title} by ${track.artistName}`}
           onClick={() => playQueueItem(index)}
         >
@@ -655,15 +679,15 @@ export function QueueDrawer(): JSX.Element | null {
                 <div className="queue-autoplay-head">
                   <h3 id="queue-autoplay-heading">Autoplay</h3>
                   <button
-                    className={`queue-autoplay-toggle ${settings.autoplay ? "is-active" : ""}`.trim()}
+                    className={`queue-autoplay-toggle ${autoplayOn ? "is-active" : ""}`.trim()}
                     type="button"
                     aria-label="Autoplay"
-                    aria-pressed={settings.autoplay}
+                    aria-pressed={autoplayOn}
                     disabled={repeating}
                     title={
                       repeating
                         ? "Turn off Repeat to use Autoplay"
-                        : settings.autoplay
+                        : autoplayOn
                           ? "Turn off Autoplay"
                           : "Turn on Autoplay"
                     }

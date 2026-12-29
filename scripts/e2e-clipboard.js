@@ -63,6 +63,10 @@ public static class ArletE2eClipboard {
       // CF_BITMAP 2, CF_DIB 8 and CF_HDROP 15: a text restore would lose them.
       if (IsClipboardFormatAvailable(2) || IsClipboardFormatAvailable(8) ||
           IsClipboardFormatAvailable(15)) return "other";
+      // The same for the formatting of copied rich text.
+      if (IsClipboardFormatAvailable(RegisterClipboardFormat("HTML Format")) ||
+          IsClipboardFormatAvailable(RegisterClipboardFormat("Rich Text Format")))
+        return "other";
       return IsClipboardFormatAvailable(CF_UNICODETEXT) ? "text" : "other";
     } finally {
       CloseClipboard();
@@ -146,7 +150,8 @@ export async function borrowClipboard(page) {
   let reason = {
     empty: null,
     text: null,
-    other: "the clipboard holds an image, files or other non-text content",
+    other:
+      "the clipboard holds an image, files, formatted text or other non-text content",
     unknown: "the clipboard formats could not be inspected",
   }[kind];
   if (kind === "text") {

@@ -13,8 +13,6 @@
 
 import { spawnSync } from "node:child_process";
 import os from "node:os";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { repoRoot } from "./phase0-preflight.js";
 import {
   signMinimumVersionPolicy,
@@ -34,7 +32,7 @@ import {
   scrubSecrets,
   waitForPublicBytes,
 } from "./publish-musickit-token.js";
-import { safeChildEnv } from "./safe-child-env.cjs";
+import { isDirectExecution, messageOf } from "./script-utils.js";
 
 export { MINIMUM_VERSION_PUBLIC_URL };
 export const MINIMUM_VERSION_OBJECT_KEY = "musickit/min-version.json";
@@ -54,9 +52,6 @@ const ZERO = "0.0.0";
 const FEED_TIMEOUT_MS = 20_000;
 const VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.(0|[1-9]\d*))?$/u;
-
-const messageOf = (error) =>
-  error instanceof Error ? error.message : String(error);
 const defaultSleep = (ms) =>
   new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -276,7 +271,6 @@ export async function publishMinimumVersion(options = {}) {
   const issuedAt = options.issuedAt ?? nowSeconds;
   const allowLower = options.allowLower === true;
   const dryRun = options.dryRun === true;
-  const publicEnv = safeChildEnv(env);
   const config = readPublishConfig(env);
 
   const signed = signMinimumVersionPolicy({
@@ -293,9 +287,6 @@ export async function publishMinimumVersion(options = {}) {
   verifyMinimumVersionPolicy({
     root,
     policy: signed,
-    runner,
-    tempRoot,
-    env: publicEnv,
     now: nowSeconds,
   });
   log(
@@ -306,9 +297,6 @@ export async function publishMinimumVersion(options = {}) {
     fetchFn,
     url: MINIMUM_VERSION_PUBLIC_URL,
     root,
-    runner,
-    tempRoot,
-    env: publicEnv,
     now: nowSeconds,
   });
   if (live.published) {
@@ -424,13 +412,7 @@ export async function main(argv, deps = {}) {
     return 1;
   }
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

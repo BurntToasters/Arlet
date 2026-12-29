@@ -31,6 +31,7 @@ import {
 import {
   libraryDetailKey,
   setUiState,
+  wasSignedIn,
   type RuntimeAppState,
 } from "../state.ts";
 import { openSupportPage } from "../platform/support.ts";
@@ -41,6 +42,7 @@ import { canEditOf, editInAppleMusicAttribute } from "./context-target.ts";
 import type { PinnedPlaylist } from "../domain/music.ts";
 import { artworkLinkExpired } from "../musickit/normalize.ts";
 import type { LibrarySection, Route } from "../routing/router.ts";
+import { shortcutHint } from "./IconButton.tsx";
 
 interface NavItem {
   label: string;
@@ -286,6 +288,7 @@ export function Sidebar(): JSX.Element {
     "account",
     "auth",
     "home",
+    "initialization",
     "library",
     "navigation",
     "pins",
@@ -294,16 +297,26 @@ export function Sidebar(): JSX.Element {
   const controller = useAppController();
   const account = state.account;
   const country = storefrontName(account.storefront);
-  const accountTitle =
-    state.auth.status === "authorized" ? "Apple Music" : "Sign in";
-  const accountDetail =
-    state.auth.status !== "authorized"
-      ? "Connect account"
-      : state.auth.sessionExpired
-        ? "Sign in again"
-        : country
-          ? `${country} · Connected`
-          : "Connected";
+  const authorized = state.auth.status === "authorized";
+  // Sign-out, or a start that has yet to say whether the last sign-in holds.
+  const accountWait =
+    state.auth.status === "unauthorized" && state.auth.signingOut === true
+      ? "Signing out…"
+      : !authorized &&
+          wasSignedIn() &&
+          (state.initialization.status === "idle" ||
+            state.initialization.status === "loading")
+        ? "Connecting…"
+        : undefined;
+  const hasAccount = authorized || accountWait !== undefined;
+  const accountTitle = hasAccount ? "Apple Music" : "Sign in";
+  const accountDetail = !authorized
+    ? (accountWait ?? "Connect account")
+    : state.auth.sessionExpired
+      ? "Sign in again"
+      : country
+        ? `${country} · Connected`
+        : "Connected";
   // Key of the pinned playlist a song drag is over, while it can take the drop.
   const [dropTarget, setDropTarget] = useState<string | undefined>(undefined);
   const [query, setQuery] = useState(
@@ -537,7 +550,7 @@ export function Sidebar(): JSX.Element {
           className="sidebar-search-open"
           type="button"
           aria-label="Open search"
-          title="Search"
+          {...shortcutHint("Search", "Ctrl+K")}
           onClick={openSearch}
         >
           <Search aria-hidden="true" size={17} strokeWidth={1.8} />
@@ -599,13 +612,9 @@ export function Sidebar(): JSX.Element {
           type="button"
           // The visible words come first; the CSS rail hides them.
           aria-label={`${accountTitle} ${accountDetail}, ${
-            state.auth.status === "authorized" ? "account" : "Apple Music"
+            hasAccount ? "account" : "Apple Music"
           }`}
-          title={
-            state.auth.status === "authorized"
-              ? "Apple Music account"
-              : "Sign in to Apple Music"
-          }
+          title={hasAccount ? "Apple Music account" : "Sign in to Apple Music"}
           onClick={() => navigate({ kind: "settings" })}
         >
           <span className="account-avatar" aria-hidden="true">

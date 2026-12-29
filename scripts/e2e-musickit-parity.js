@@ -27,7 +27,12 @@ import {
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const PLAYLIST_ID = "playlist-1";
 const PLAYLIST_FIRST_TITLE = "Track A";
-const PLAYLIST_SIZE = 6;
+// Songs MusicKit queues: its setQueue keeps one copy of an ID, and the fixture
+// playlist has one song twice.
+const PLAYLIST_SIZE = 5;
+// Live MusicKit ignores a play() within 250 ms of the one before, which
+// only a script manages between two unrelated clicks.
+const PLAY_SETTLE_MS = 300;
 const REPEAT_SELECTOR = '.player-bar button[aria-label^="Repeat "]';
 const NEXT_SELECTOR = 'button[aria-label="Next song"]';
 const PREVIOUS_SELECTOR = 'button[aria-label="Previous song"]';
@@ -42,6 +47,8 @@ const DRAWER_ROWS = ".queue-drawer .queue-list > li:not([aria-hidden])";
 // Shuffle model: the playlist row picked for the Play check, and the album a
 // parked queue plays from (the same album scripts/e2e-audit-fixes.js parks).
 const CHOSEN_INDEX = 2;
+// Its index in MusicKit's queue, where the earlier duplicate copy is gone.
+const CHOSEN_QUEUE_INDEX = 1;
 const CHOSEN_TITLE = "Track C";
 const CHOSEN_ID = "song-c";
 const ALBUM_ID = "album-1";
@@ -141,6 +148,7 @@ async function startPlaylist(page) {
     `document.querySelectorAll(".library-track-row").length >= 4`,
   );
   if (!rowsReady) return false;
+  await sleep(PLAY_SETTLE_MS);
   await page.evaluate(
     `document.querySelector(".library-track-row")?.click(); return true;`,
   );
@@ -356,6 +364,7 @@ async function openPlaylistRow(page, index, { waiting = false } = {}) {
   );
   if (!rowsReady) return false;
   const at = await transitionCount(page);
+  await sleep(PLAY_SETTLE_MS);
   await page.evaluate(
     `document.querySelectorAll(".library-track-row")[${index}]?.click(); return true;`,
   );
@@ -625,7 +634,13 @@ async function checkRebuildKeepsEditedOrder(page, check) {
   // Forces the rebuild tier: the edit writes the whole queue through setQueue.
   await fixtureCall(page, "configure", [{ nativeQueueEdit: false }]);
   try {
-    const drawerReady = await openDrawer(page);
+    // Turning Shuffle on may queue the second copy again.
+    const drawerReady =
+      (await openQueueDrawer(page)) &&
+      (await waitFor(
+        page,
+        `document.querySelectorAll(${q(DRAWER_ROWS)}).length >= ${PLAYLIST_SIZE}`,
+      ));
     const displayed = await page.evaluate(
       `return [...document.querySelectorAll(${q(DRAWER_ROWS)})].map((row) => row.querySelector(".queue-copy strong")?.textContent ?? null);`,
     );
@@ -641,7 +656,12 @@ async function checkRebuildKeepsEditedOrder(page, check) {
       return true;`);
     const settled = await typeSince(page, mark, "play");
     const after = await snapshot(page);
-    const expected = displayed.filter((_, index) => index !== removeAt);
+    // The rebuild writes the queue through setQueue, which keeps the last of
+    // two copies.
+    const remaining = displayed.filter((_, index) => index !== removeAt);
+    const expected = remaining.filter(
+      (title, index) => remaining.lastIndexOf(title) === index,
+    );
     const pressed = await shufflePressed(page);
     check(
       SHUFFLE_CHECKS.rebuildKeeps,
@@ -864,6 +884,7 @@ async function startStation(page) {
     `[...document.querySelectorAll(".home-discovery-card")].some((node) => node.textContent.includes(${q(RADIO_STATION_CARD)}))`,
   );
   if (!chipClicked || !cardReady) return false;
+  await sleep(PLAY_SETTLE_MS);
   await page.evaluate(`
     const card = [...document.querySelectorAll(".home-discovery-card")].find((node) => node.textContent.includes(${q(RADIO_STATION_CARD)}));
     if (!card || card.disabled) return false;
@@ -944,7 +965,7 @@ async function checkSelectionKeepsPlayer(page, check) {
       !emptyTitle &&
       !mediaLost &&
       after.title === CHOSEN_TITLE &&
-      after.index === CHOSEN_INDEX &&
+      after.index === CHOSEN_QUEUE_INDEX &&
       after.playing,
     {
       repeatOff,
@@ -1707,6 +1728,9 @@ async function logGrew(logDir, text, before) {
  */
 async function checkRefusedStation(page, check, logDir) {
   await repeatOffOnInstance(page);
+  // An account Apple refuses never had a station; drop the one the earlier
+  // checks opened.
+  await fixtureCall(page, "setCurrentTrack", ["song-a"]);
   await fixtureCall(page, "configure", [{ autoplayStation: "refused" }]);
   const mark = (await snapshot(page)).requests.length;
   const logBefore = logCount(logDir, AUTOPLAY_UNAVAILABLE_LINE);
@@ -1988,9 +2012,10 @@ async function checkShuffleOffDuplicate(page, check) {
       turnedOff &&
       settled &&
       sameList(upcomingIdsOf(after), expected) &&
-      after.queue.index === DUPLICATE_OCCURRENCE_INDEX &&
+      // One copy of the duplicate is queued, just before the songs after it.
+      after.queue.index === PLAYLIST_SIZE - expected.length - 1 &&
       after.queue.activeId === "song-duplicate" &&
-      after.queue.items.length === PLAYLIST_ORDER.length &&
+      after.queue.items.length === PLAYLIST_SIZE &&
       now.title === DUPLICATE_TITLE &&
       now.playing &&
       pressed === "false",
@@ -2539,6 +2564,214 @@ async function checkSubscribeLinkRefused(page, check) {
 }
 
 /** Runs the MusicKit parity scenarios and writes their trace and screenshot. */
+const STOP_CHECKS = {
+  radio:
+    "Pause, a media key and the sleep timer release live radio, and Play restarts it",
+  autoplayWait:
+    "a Play starts without waiting for the Autoplay station, which still adds songs",
+  autoplayStuck:
+    "one failed Autoplay request does not keep Autoplay off for the next Play",
+  replay:
+    "the player keeps the song on screen through Repeat One and Previous on the first song",
+  shuffleFail: "a failed Play leaves a resumed shuffled queue in its order",
+};
+const SLEEP_MS = 15 * 60_000;
+const HAS_AUTOPLAY_SONGS = `${FIXTURE}.snapshot().queue.items.some((item) => String(item.id).startsWith("autoplay-"))`;
+
+const clickAlbumFirstRow = (page) =>
+  page.evaluate(
+    `document.querySelector(".library-track-row")?.click(); return true;`,
+  );
+
+/** Arms a 15-minute sleep timer that fires after about a second. */
+async function armShortSleepTimer(page) {
+  await page.evaluate(`
+    window.__ARLET_E2E_NATIVE_SET_TIMEOUT__ ??= window.setTimeout;
+    const native = window.__ARLET_E2E_NATIVE_SET_TIMEOUT__;
+    window.__ARLET_PARITY_TIMER_MAP__ = { ${SLEEP_MS}: 1200 };
+    window.setTimeout = (callback, delay, ...rest) =>
+      native(callback, window.__ARLET_PARITY_TIMER_MAP__[delay] ?? delay, ...rest);
+    document.querySelector(".sleep-timer-button")?.click();
+    return true;`);
+  await waitFor(page, `document.querySelector(".sleep-timer-menu")`);
+  await page.evaluate(`
+    [...document.querySelectorAll(".sleep-timer-menu [role=menuitemradio]")]
+      .find((node) => node.textContent.trim() === "15 minutes")?.click();
+    return true;`);
+  await restoreTimers(page);
+}
+
+/** Live radio cannot pause, so each pause path releases the stream instead. */
+async function checkLiveRadioPause(page, check) {
+  const started = await startStation(page);
+  await fixtureCall(page, "setLive", [true]);
+  const paths = {
+    button: () => clickSelector(page, PLAY_BUTTON_SELECTOR),
+    mediaKey: () =>
+      page.evaluate(
+        `return window.__ARLET_E2E_TAURI_EVENTS__.emit("windows-media-control", "pause") > 0;`,
+      ),
+    sleepTimer: () => armShortSleepTimer(page),
+  };
+  const results = [];
+  for (const [path, pause] of Object.entries(paths)) {
+    await sleep(PLAY_SETTLE_MS);
+    const at = await transitionCount(page);
+    await pause();
+    const stopped = await typeSince(page, at, "stop", 6000);
+    const offered = await waitFor(page, `${PLAY_LABEL} === "Play"`);
+    const ignored = (await transitionsSince(page, at)).some(
+      (item) => item.type === "stationIgnored",
+    );
+    await sleep(PLAY_SETTLE_MS);
+    const restartAt = await transitionCount(page);
+    await clickSelector(page, PLAY_BUTTON_SELECTOR);
+    const restarted =
+      (await typeSince(page, restartAt, "setQueue")) &&
+      (await waitFor(page, `${PLAY_LABEL} === "Pause"`));
+    const station = (await snapshot(page)).queue.isStation;
+    results.push({ path, stopped, offered, ignored, restarted, station });
+    await fixtureCall(page, "setLive", [true]);
+  }
+  check(
+    STOP_CHECKS.radio,
+    started &&
+      results.every(
+        (item) =>
+          item.stopped &&
+          item.offered &&
+          !item.ignored &&
+          item.restarted &&
+          item.station,
+      ),
+    { started, results },
+  );
+}
+
+async function checkAutoplayWait(page, check) {
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    { autoplayStation: "ok", autoplayStationDelayMs: 3000 },
+  ]);
+  const opened = await openAlbum(page);
+  await sleep(PLAY_SETTLE_MS);
+  const at = await transitionCount(page);
+  const clickedAt = Date.now();
+  await clickAlbumFirstRow(page);
+  const played = await typeSince(page, at, "play");
+  const waitedMs = Date.now() - clickedAt;
+  const filled = await waitFor(page, HAS_AUTOPLAY_SONGS, 8000);
+  check(
+    STOP_CHECKS.autoplayWait,
+    opened && played && waitedMs < 2500 && filled,
+    { waitedMs, filled, ids: idsOf(await snapshot(page)) },
+  );
+}
+
+async function checkAutoplayStuck(page, check) {
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [
+    { autoplayStation: "ok", failAutoplayTracks: 1 },
+  ]);
+  const opened = await openAlbum(page);
+  await sleep(PLAY_SETTLE_MS);
+  await clickAlbumFirstRow(page);
+  const failed = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.some((item) => String(item.path).includes("/next-tracks/") && item.status === 500)`,
+  );
+  await waitFor(page, `${PLAY_LABEL} === "Pause"`);
+  const second = await openPlaylistRow(page, 0);
+  const filled = await waitFor(page, HAS_AUTOPLAY_SONGS, 8000);
+  check(STOP_CHECKS.autoplayStuck, opened && failed && second && filled, {
+    failed,
+    second,
+    ids: idsOf(await snapshot(page)),
+  });
+}
+
+/** Live stops and replays a song here; the player must not blank meanwhile. */
+async function checkReplayKeepsSong(page, check) {
+  await fixtureCall(page, "reset");
+  await setShuffleTo(page, false);
+  const started = await openPlaylistRow(page, 0);
+  const repeatOne = await cycleRepeatTo(page, "Repeat one");
+  await fixtureCall(page, "configure", [{ replayDelayMs: 400 }]);
+  const at = await transitionCount(page);
+  await page.evaluate(`
+    const titles = (window.__ARLET_PARITY_TITLES__ = []);
+    const observer = (window.__ARLET_PARITY_TITLE_OBSERVER__ =
+      new MutationObserver(() => titles.push(${TITLE})));
+    observer.observe(document.querySelector(".player-bar"), {
+      subtree: true, childList: true, characterData: true, attributes: true,
+    });
+    return true;`);
+  await fixtureCall(page, "finishCurrentTrack");
+  await sleep(900);
+  await cycleRepeatTo(page, "Repeat off");
+  await fixtureCall(page, "emitPlaybackTime", [1]);
+  await clickSelector(page, PREVIOUS_SELECTOR);
+  await sleep(900);
+  const titles = await page.evaluate(`
+    window.__ARLET_PARITY_TITLE_OBSERVER__.disconnect();
+    return [...new Set(window.__ARLET_PARITY_TITLES__)];`);
+  const types = (await transitionsSince(page, at)).map((item) => item.type);
+  check(
+    STOP_CHECKS.replay,
+    started &&
+      repeatOne &&
+      types.includes("finishRepeatOne") &&
+      types.includes("restartFirst") &&
+      titles.every((title) => title === PLAYLIST_FIRST_TITLE) &&
+      (await readPage(page, PLAY_LABEL)) === "Pause",
+    { titles, types },
+  );
+  await fixtureCall(page, "configure", [{ replayDelayMs: 0 }]);
+}
+
+async function checkFailedPlayKeepsShuffle(page, check) {
+  await fixtureCall(page, "reset");
+  await cycleRepeatTo(page, "Repeat off");
+  const shuffleOn = await setShuffleTo(page, true);
+  const started = await openPlaylistRow(page, 0);
+  const parked = await parkThroughHandoff(page);
+  const resumeAt = await transitionCount(page);
+  await clickSelector(page, PLAY_BUTTON_SELECTOR);
+  const resumed =
+    (await typeSince(page, resumeAt, "setQueue")) &&
+    (await waitFor(page, `${PLAY_LABEL} === "Pause"`));
+  await sleep(PLAY_SETTLE_MS);
+  await clickSelector(page, NEXT_SELECTOR);
+  const moved = await waitFor(page, `${FIXTURE}.snapshot().queue.index === 1`);
+  const before = await snapshot(page);
+  await fixtureCall(page, "configure", [{ rejectSetQueue: true }]);
+  const opened = await openAlbum(page);
+  await clickAlbumFirstRow(page);
+  const refused = await waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent.includes("Fixture queue setup failed"))`,
+  );
+  await sleep(PLAY_SETTLE_MS);
+  const after = await snapshot(page);
+  await fixtureCall(page, "configure", [{ rejectSetQueue: false }]);
+  check(
+    STOP_CHECKS.shuffleFail,
+    shuffleOn &&
+      started &&
+      parked &&
+      resumed &&
+      moved &&
+      opened &&
+      refused &&
+      sameList(idsOf(after), idsOf(before)) &&
+      after.queue.index === before.queue.index,
+    {
+      before: { ids: idsOf(before), index: before.queue.index },
+      after: { ids: idsOf(after), index: after.queue.index },
+    },
+  );
+}
+
 export async function runMusicKitParity({ page, check, logDir, artifactDir }) {
   const modesEnum =
     (await readPage(page, "window.MusicKit?.PlayerRepeatMode")) ?? {};
@@ -2664,6 +2897,32 @@ export async function runMusicKitParity({ page, check, logDir, artifactDir }) {
         await setAutoplaySetting(page, true);
       }
       await cycleRepeatTo(page, "Repeat off");
+      await fixtureCall(page, "reset");
+      await fixtureCall(page, "configure", [{ autoplayStation: "refused" }]);
+    }
+  });
+
+  await group(check, "Start and stop", async () => {
+    try {
+      await guarded(check, STOP_CHECKS.radio, () =>
+        checkLiveRadioPause(page, check),
+      );
+      await guarded(check, STOP_CHECKS.autoplayWait, () =>
+        checkAutoplayWait(page, check),
+      );
+      await guarded(check, STOP_CHECKS.autoplayStuck, () =>
+        checkAutoplayStuck(page, check),
+      );
+      await guarded(check, STOP_CHECKS.replay, () =>
+        checkReplayKeepsSong(page, check),
+      );
+      await guarded(check, STOP_CHECKS.shuffleFail, () =>
+        checkFailedPlayKeepsShuffle(page, check),
+      );
+    } finally {
+      await restoreTimers(page);
+      await cycleRepeatTo(page, "Repeat off");
+      await setShuffleTo(page, false);
       await fixtureCall(page, "reset");
       await fixtureCall(page, "configure", [{ autoplayStation: "refused" }]);
     }

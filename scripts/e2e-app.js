@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 // Native end-to-end gate (Windows, opt-in). Builds a release binary with
-// --features e2e, serves token files from a local fixture signed with a
-// throwaway key (e2e-hosted-token.js), drives the app over WebView2's DevTools
-// Protocol, and writes e2e-artifacts/<timestamp>/ (report.json, arlet.log,
-// screenshots). Failure modes are listed in docs/TESTING.md.
+// --features e2e, serves token files signed with a throwaway key, drives the
+// app over WebView2's DevTools Protocol, and writes e2e-artifacts/<timestamp>/.
+// Failure modes are listed in docs/TESTING.md.
 //
 // Usage: node scripts/e2e-app.js [--skip-build] [--real-token] [--foreground]
-//   [--scenarios name1,name2]
+//          [--scenarios name1,name2] [--launch-checks]
 // --real-token serves MUSICKIT_DEVELOPER_TOKEN through the same fixture (never
 // printed) and checks that Apple accepts it from the release origin.
 // Arlet launches in the background so a run does not take the keyboard;
@@ -29,10 +28,18 @@ import { runLibraryActions } from "./e2e-library-actions.js";
 import { runPlaylistPlayback } from "./e2e-playlist-playback.js";
 import { runFlows } from "./e2e-flows.js";
 import { runLibraryView } from "./e2e-library-view.js";
-import { runLoaderRobustness } from "./e2e-loader-robustness.js";
+import {
+  runDamagedCache,
+  runLoaderRobustness,
+} from "./e2e-loader-robustness.js";
 import { runShortcuts } from "./e2e-shortcuts.js";
 import { runMultiSelect } from "./e2e-multi-select.js";
 import { runMiniPlayer } from "./e2e-mini-player.js";
+import {
+  runTrayChecks,
+  runWindow,
+  runWindowRelaunchChecks,
+} from "./e2e-window.js";
 import { runSongNavigation } from "./e2e-song-navigation.js";
 import { runTransport } from "./e2e-transport.js";
 import { runMusicKitParity } from "./e2e-musickit-parity.js";
@@ -50,7 +57,12 @@ import { runPerformance } from "./e2e-performance.js";
 import { runPolish } from "./e2e-polish.js";
 import { runDiscovery } from "./e2e-discovery.js";
 import { runArtwork } from "./e2e-artwork.js";
-import { runAccountSession } from "./e2e-account-session.js";
+import {
+  FIXTURE_PIN_ID,
+  pinFixturePlaylist,
+  runAccountSession,
+  storedPinIds,
+} from "./e2e-account-session.js";
 import { runCloudResilience } from "./e2e-cloud-resilience.js";
 import { runCatalogExtras } from "./e2e-catalog-extras.js";
 import { runAuditFixes } from "./e2e-audit-fixes.js";
@@ -60,10 +72,22 @@ import { runHandoffSettingsRegressions } from "./e2e-handoff-settings-regression
 import { runUiAudit } from "./e2e-ui-audit.js";
 import { runExplicitContent } from "./e2e-explicit-content.js";
 import { runSessionRestore } from "./e2e-session-restore.js";
-import { blockFixtureUrls, sleep } from "./e2e-helpers.js";
+import {
+  blockFixtureUrls,
+  fixtureCall,
+  newestReleaseProof,
+  reloadPage,
+  settingsDrift,
+  sleep,
+} from "./e2e-helpers.js";
+import { safeChildEnv } from "./safe-child-env.cjs";
 import { connectCdp, findPageTarget } from "./e2e-cdp.js";
-import { withE2eProfileSetup } from "./e2e-profile.js";
-import { startForegroundMonitor } from "./e2e-foreground.js";
+import { removeStaleE2eFolders, withE2eProfileSetup } from "./e2e-profile.js";
+import {
+  keepDisplayAwake,
+  sessionLocked,
+  startForegroundMonitor,
+} from "./e2e-foreground.js";
 import { startHostedTokenFixture } from "./e2e-hosted-token.js";
 import {
   isIgnorableReleaseDirtyPath,
@@ -79,7 +103,13 @@ let DEBUG_PORT;
 let e2eProfileRoot;
 let e2eProfileOwnership;
 let processVerificationFailed = false;
+// Set by Ctrl+C. Nothing new is launched once it is.
+let interrupted = false;
 const ownedAppPids = new Set();
+
+function throwIfInterrupted() {
+  if (interrupted) throw new Error("[e2e-app] run interrupted by the user");
+}
 // Launch-at-startup writes its Run value here, never to the real Run key:
 // the app reads ARLET_E2E_RUN_KEY (Rust side) and the whole key is removed
 // before and after each run.
@@ -155,6 +185,32 @@ const LIVE_QUEUE_MODEL_MARKERS = [
   ["stations/continuous"],
   ["Prepending to the Queue is not supported"],
 ];
+// What the fixture copies about errors, playback calls and queue items, each
+// with what would differ. One of these names is minified and can move.
+const LIVE_BEHAVIOUR_MARKERS = [
+  ["Do=[MKError.Reason", "the eight reasons playback errors are rethrown for"],
+  [
+    "AsyncDebounce(250,{isImmediate:!0})",
+    "play and pause use a 250 ms immediate debounce",
+  ],
+  ["No playable items for queue", "an empty queue is CONTENT_UNAVAILABLE"],
+  [
+    '"Content restricted"',
+    "an emptied restricted queue publishes CONTENT_RESTRICTED",
+  ],
+  [
+    "loadingAutoplayTracks",
+    "the autoplay loading flag is cleared only on success",
+  ],
+  ["stations/next-tracks", "the Autoplay next-tracks request"],
+  [
+    'this.playParams.kind:this.type||"song"',
+    "how a queue item's type is chosen",
+  ],
+  ["Account error.", "a 401 or 403 from me() signs out with no event"],
+  ['"Unauthorized"', "a failed authorize() signs out"],
+  ["streamingRadioSubType", "how live stations are told apart"],
+];
 // Same key set and same numeric values. Extra keys count as drift.
 function enumsEqual(actual, expected) {
   if (!actual || typeof actual !== "object") return false;
@@ -188,6 +244,7 @@ const SCENARIO_REGISTRY = [
   ["shortcuts", runShortcuts],
   ["multi-select", runMultiSelect],
   ["mini-player", runMiniPlayer],
+  ["window", runWindow],
   ["performance", runPerformance],
   ["polish", runPolish],
   ["discovery", runDiscovery],
@@ -278,16 +335,66 @@ async function closeOverlays(page) {
   return open;
 }
 
+// Settings a finished scenario may still leave changed. Each entry is a
+// restore that script lacks, and only these keys are excused.
+const KNOWN_LEFTOVERS = {
+  polish: ["volume"],
+  discovery: ["volume"],
+  "audit-regressions": ["volume", "theme"],
+};
+
+/** The saved settings and the player values a scenario must put back. */
+function scenarioState(page) {
+  return page.evaluate(`
+    const snapshot = window.__ARLET_E2E_MUSIC__.snapshot();
+    const saved = await window.__TAURI_INTERNALS__.invoke("load_settings");
+    return {
+      settings: typeof saved === "string" ? JSON.parse(saved) : saved,
+      volume: snapshot.volume,
+      autoplayEnabled: snapshot.autoplayEnabled,
+    };`);
+}
+
+/** What the scenario changed and did not put back, after time to save it. */
+async function leftChanged(page, name, before, completed) {
+  const expected = {
+    ...DEFAULT_SETTINGS_FOR_E2E,
+    debugMode: true,
+    audioQuality: "high",
+    explicitContent: "auto",
+  };
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    const after = await scenarioState(page);
+    const settings = settingsDrift(expected, before.settings, after.settings);
+    if (completed) {
+      for (const key of KNOWN_LEFTOVERS[name] ?? []) delete settings[key];
+    }
+    const player = {};
+    if (after.autoplayEnabled === false && before.autoplayEnabled !== false) {
+      player.autoplayEnabled = false;
+    }
+    if (
+      after.volume !== 1 &&
+      after.volume !== after.settings.volume &&
+      after.volume !== before.volume
+    ) {
+      player.volume = after.volume;
+    }
+    const clean = !Object.keys({ ...settings, ...player }).length;
+    if (clean || Date.now() >= deadline) return { settings, player };
+    await sleep(100);
+  }
+}
+
 /**
- * Post-scenario isolation guard. Records one check per scenario that the app
- * is signed in (unless the scenario is in SCENARIOS_ENDING_SIGNED_OUT), on the
- * shell rather than the mini player, has no overlay that Escape cannot close,
- * is in EXPECTED_MODES, and has no fixture call held or control changed. It
- * then restores the fixture request controls to defaults, releasing held calls,
- * but does not repair app state: the failing check names the scenario that
- * leaked. Never throws.
+ * Post-scenario isolation guard. One check per scenario: signed in (unless in
+ * SCENARIOS_ENDING_SIGNED_OUT), on the shell, no stuck overlay, EXPECTED_MODES,
+ * no held call or changed control, and no setting, volume or autoplay left
+ * changed. It then resets the fixture controls but not the app, so the failing
+ * check names the scenario that leaked. Never throws.
  */
-async function checkScenarioIsolation(page, name, check) {
+async function checkScenarioIsolation(page, name, check, before, completed) {
   const checkName = `${name} leaves the app ready for the next scenario`;
   const signedOutAllowed = SCENARIOS_ENDING_SIGNED_OUT.has(name);
   let detail;
@@ -308,7 +415,6 @@ async function checkScenarioIsolation(page, name, check) {
           seek: snapshot.seekHeld,
           authorize: snapshot.authorizeHeld,
           playlistAdd: snapshot.playlistAddHeld,
-          playLater: snapshot.playLaterHeld,
         },
         modes: {
           explicitContent: settings.explicitContent,
@@ -337,6 +443,7 @@ async function checkScenarioIsolation(page, name, check) {
     const signedIn =
       state.signedInUi?.includes("Connected") === true &&
       state.fixtureAuthorized;
+    const changed = await leftChanged(page, name, before, completed);
     passed =
       (signedOutAllowed || signedIn) &&
       state.shellVisible &&
@@ -346,8 +453,16 @@ async function checkScenarioIsolation(page, name, check) {
       Object.entries(EXPECTED_MODES).every(
         ([key, value]) => state.modes[key] === value,
       ) &&
-      Object.keys(leftoverControls).length === 0;
-    detail = { signedOutAllowed, ...state, openOverlays, leftoverControls };
+      Object.keys(leftoverControls).length === 0 &&
+      Object.keys(changed.settings).length === 0 &&
+      Object.keys(changed.player).length === 0;
+    detail = {
+      signedOutAllowed,
+      ...state,
+      openOverlays,
+      leftoverControls,
+      changed,
+    };
   } catch (error) {
     detail = { error: String(error?.message ?? error) };
   }
@@ -367,7 +482,7 @@ async function checkScenarioIsolation(page, name, check) {
   // The mark lets the release verifier tell this check from a scenario's own.
   check(
     checkName,
-    passed,
+    passed && restoreError === undefined,
     {
       ...detail,
       ...(restoreError === undefined ? {} : { restoreError }),
@@ -575,7 +690,7 @@ function isSshSession() {
 // launch), so the build needs none and its proof does not record one.
 function build() {
   const source = releaseCheckoutState();
-  const env = { ...process.env, CARGO_TARGET_DIR: TARGET_DIR };
+  const env = { ...safeChildEnv(), CARGO_TARGET_DIR: TARGET_DIR };
   const result = spawnSync(
     "cmd.exe",
     ["/d", "/s", "/c", "npx tauri build --no-bundle --features e2e"],
@@ -1183,8 +1298,12 @@ function pruneOldRuns(artifactsRoot, currentStamp, keep) {
     }
     // Fixed-width ISO stamps sort chronologically, so newest comes last.
     runs.sort();
-    // The current run already occupies one of the `keep` slots.
-    const stale = runs.slice(0, Math.max(0, runs.length - (keep - 1)));
+    // The current run already occupies one of the `keep` slots. The newest
+    // release proof stays however many focused runs follow it.
+    const proof = newestReleaseProof(artifactsRoot, runs);
+    const stale = runs
+      .slice(0, Math.max(0, runs.length - (keep - 1)))
+      .filter((name) => name !== proof);
     let pruned = 0;
     for (const name of stale) {
       try {
@@ -1371,6 +1490,7 @@ function appLaunchEnv({ profileRoot, tokenFixture, webview2Args }) {
  * token once per process, so each hosted-token case needs its own launch.
  */
 async function launchIsolatedApp({ profileRoot, tokenFixture, args = [] }) {
+  throwIfInterrupted();
   const debugPort = await allocateDebugPort();
   const webview2Args = buildWebView2Args(
     `--remote-debugging-port=${debugPort}`,
@@ -1405,8 +1525,10 @@ async function launchIsolatedApp({ profileRoot, tokenFixture, args = [] }) {
     if (!FOREGROUND) {
       await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
     }
+    throwIfInterrupted();
   } catch (error) {
     await stop();
+    throwIfInterrupted();
     throw error;
   }
   return { page, stop, pid: child.pid, port: debugPort };
@@ -1416,14 +1538,22 @@ async function launchIsolatedApp({ profileRoot, tokenFixture, args = [] }) {
 async function withIsolatedApp({ profileRoot, tokenFixture }, body) {
   const app = await launchIsolatedApp({ profileRoot, tokenFixture });
   let result;
+  let failure;
   try {
     result = await body(app);
-  } finally {
-    const stopped = await app.stop();
-    if (!stopped.exited) {
-      throw new Error("the isolated app did not exit after its check");
-    }
+  } catch (error) {
+    failure = { error };
   }
+  const stopped = await app.stop();
+  if (!stopped.exited) {
+    const after = failure
+      ? `; the check had failed: ${failure.error?.message ?? failure.error}`
+      : "";
+    throw new Error(`the isolated app did not exit after its check${after}`, {
+      cause: failure?.error,
+    });
+  }
+  if (failure) throw failure.error;
   return result;
 }
 
@@ -1438,6 +1568,7 @@ async function reconnectAfterRestart({
   port = DEBUG_PORT,
 }) {
   oldPage?.close();
+  throwIfInterrupted();
   const exitDeadline = Date.now() + 30_000;
   while (Date.now() < exitDeadline && processAlive(pid)) {
     await sleep(250);
@@ -1473,9 +1604,12 @@ async function injectMusicFixture(page) {
 /** Records one check. A thrown error fails that check only; the others still run. */
 async function hostedTokenCheck(check, name, body) {
   try {
+    throwIfInterrupted();
     const outcome = await body();
+    throwIfInterrupted();
     check(name, outcome.passed, outcome.detail);
   } catch (error) {
+    throwIfInterrupted();
     check(name, false, String(error?.message ?? error));
   }
 }
@@ -2061,6 +2195,379 @@ async function captureMinimumScreenshot(page, artifactDir) {
   );
 }
 
+/** Stamps each policy later than the one the app cached before it. */
+function newerPolicySigner(tokenFixture) {
+  let issuedAt = Math.floor(Date.now() / 1000);
+  return (floors) =>
+    tokenFixture.signMinimumPolicy({ issuedAt: ++issuedAt, ...floors });
+}
+
+/** waitFor that keeps polling while the old document is being replaced. */
+async function waitAcrossReload(page, expression, timeoutMs, pollMs = 250) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    throwIfInterrupted();
+    try {
+      if (await page.evaluate(`return Boolean(${expression});`)) return true;
+    } catch {
+      // The document is going away; poll the new one.
+    }
+    await sleep(pollMs);
+  }
+  return false;
+}
+
+// Under the 5 s download timeout, so a start that waited for it cannot pass.
+const STALLED_START_LIMIT_MS = 4_500;
+// Past a second 5 s download, had one followed the first.
+const STALLED_SETTLE_MS = 12_000;
+
+/**
+ * Milliseconds from the stalled token request to a configured MusicKit, or
+ * null when MusicKit was not configured within STALLED_START_LIMIT_MS of it.
+ */
+async function musicKitStartAfterStall(page, tokenFixture, index) {
+  await waitUntil(() => tokenFixture.stalledTokenTimes.length > index, 30_000);
+  const askedAt = tokenFixture.stalledTokenTimes[index];
+  if (askedAt === undefined) return null;
+  const configured = await waitAcrossReload(
+    page,
+    "window.MusicKit?.getInstance?.()",
+    askedAt + STALLED_START_LIMIT_MS - Date.now(),
+    100,
+  );
+  return configured ? Date.now() - askedAt : null;
+}
+
+/** Waits until a second download of the stalled file would have started. */
+async function sleepPastStalledDownloads(tokenFixture, index) {
+  const askedAt = tokenFixture.stalledTokenTimes[index] ?? Date.now();
+  await sleep(Math.max(0, askedAt + STALLED_SETTLE_MS - Date.now()));
+}
+
+/**
+ * A token host that accepts requests and never answers. Failure modes: a launch
+ * with a saved token and policy still waits for the downloads; a floor that
+ * arrives after that start raises no gate; the page's call downloads again
+ * after the prefetch timed out, doubling the wait.
+ */
+async function runStalledTokenHostChecks({
+  check,
+  tokenFixture,
+  profileRoot,
+  seedCache,
+  cachePath,
+}) {
+  const { tokens, requests, stalledTokenTimes } = tokenFixture;
+  const launch = (body) => withIsolatedApp({ profileRoot, tokenFixture }, body);
+  const policy = newerPolicySigner(tokenFixture);
+  // A launch against an answering host leaves an allowed policy saved.
+  const saveAllowedPolicy = async () => {
+    tokenFixture.releaseMinimum();
+    tokenFixture.setMode("valid");
+    tokenFixture.setMinimumPolicy(policy(ALLOWED_FLOORS));
+    return launch(async (app) => {
+      await waitForShell(app.page);
+      const status = await settle(app.page, "min_version_status");
+      return status.ok && status.value.required === false;
+    });
+  };
+
+  try {
+    let tokenRequests = null;
+    await hostedTokenCheck(
+      check,
+      "a stalled token host does not hold up MusicKit when a token and policy are saved",
+      async () => {
+        const saved = await saveAllowedPolicy();
+        seedCache(tokenFixture.signFile(tokens.valid));
+        tokenFixture.setMode("stalled");
+        tokenFixture.holdMinimum();
+        const index = stalledTokenTimes.length;
+        const before = requests.stalled;
+        return launch(async (app) => {
+          const startedAfterMs = await musicKitStartAfterStall(
+            app.page,
+            tokenFixture,
+            index,
+          );
+          const result = await settle(app.page, "get_developer_token");
+          await sleepPastStalledDownloads(tokenFixture, index);
+          tokenRequests = requests.stalled - before;
+          return {
+            passed:
+              saved &&
+              startedAfterMs !== null &&
+              result.ok &&
+              result.value === tokens.valid,
+            detail: {
+              policySaved: saved,
+              startedAfterMs,
+              limitMs: STALLED_START_LIMIT_MS,
+              servedSavedToken: result.value === tokens.valid,
+              error: result.ok ? undefined : result.error,
+            },
+          };
+        });
+      },
+    );
+    await hostedTokenCheck(
+      check,
+      "a stalled token host is asked for the token only once in a launch",
+      async () => ({
+        passed: tokenRequests === 1,
+        detail: { tokenRequests },
+      }),
+    );
+
+    await hostedTokenCheck(
+      check,
+      "a floor that arrives after a start from the saved token raises the required-update gate",
+      async () => {
+        seedCache(tokenFixture.signFile(tokens.valid));
+        tokenFixture.setMode("stalled");
+        tokenFixture.setMinimumPolicy(policy(DENIED_FLOORS));
+        tokenFixture.holdMinimum();
+        const index = stalledTokenTimes.length;
+        let outcome;
+        let restored = false;
+        try {
+          outcome = await launch(async (app) => {
+            const startedAfterMs = await musicKitStartAfterStall(
+              app.page,
+              tokenFixture,
+              index,
+            );
+            // Answered only now, after the app has started without it.
+            tokenFixture.releaseMinimum();
+            const gateShown = await waitAcrossReload(
+              app.page,
+              `document.getElementById("update-required-title")`,
+              15_000,
+            );
+            const token = await settleWithCode(app.page, "get_developer_token");
+            return { startedAfterMs, gateShown, tokenCode: token.code ?? null };
+          });
+        } finally {
+          restored = await saveAllowedPolicy();
+        }
+        return {
+          passed:
+            outcome.startedAfterMs !== null &&
+            outcome.gateShown &&
+            outcome.tokenCode === "UPDATE_REQUIRED" &&
+            restored,
+          detail: { ...outcome, allowedPolicyRestored: restored },
+        };
+      },
+    );
+
+    await hostedTokenCheck(
+      check,
+      "a stalled token host without a saved token fails after a single download",
+      async () => {
+        fs.rmSync(cachePath, { force: true });
+        clearSignedInLibraryMeta();
+        tokenFixture.setMode("stalled");
+        const index = stalledTokenTimes.length;
+        const before = requests.stalled;
+        return launch(async (app) => {
+          await waitUntil(() => stalledTokenTimes.length > index, 30_000);
+          const shown = await waitAcrossReload(
+            app.page,
+            WELCOME_TRY_AGAIN_SHOWN,
+            30_000,
+          );
+          const answeredAfterMs = shown
+            ? Date.now() - stalledTokenTimes[index]
+            : null;
+          await sleepPastStalledDownloads(tokenFixture, index);
+          const tokenRequests = requests.stalled - before;
+          return {
+            passed:
+              answeredAfterMs !== null &&
+              answeredAfterMs < 8_000 &&
+              tokenRequests === 1,
+            detail: { answeredAfterMs, tokenRequests },
+          };
+        });
+      },
+    );
+  } finally {
+    tokenFixture.releaseMinimum();
+    tokenFixture.setMode("valid");
+    tokenFixture.setMinimumPolicy(policy(ALLOWED_FLOORS));
+    seedCache(tokenFixture.signFile(tokens.valid));
+  }
+}
+
+// The fixture reports a fixed developer token; MusicKit reports the configured
+// one, which is what the page compares a newly fetched token with.
+const FIXTURE_KEEPS_CONFIGURED_TOKEN = `(() => {
+  sessionStorage.setItem("arlet-e2e-loads",
+    String(Number(sessionStorage.getItem("arlet-e2e-loads") ?? 0) + 1));
+  const musicKit = window.MusicKit;
+  if (!window.__ARLET_E2E_MUSIC__ || !musicKit) return;
+  const configure = musicKit.configure.bind(musicKit);
+  musicKit.configure = (options) => {
+    const instance = configure(options);
+    instance.developerToken = options.developerToken;
+    return instance;
+  };
+})();`;
+const PAGE_LOADS = `Number(sessionStorage.getItem("arlet-e2e-loads"))`;
+// The debug target can carry the app's address while the page is still the
+// blank one it began as. A reload then keeps that page, which has no storage.
+const APP_DOCUMENT = `(location.hostname === "tauri.localhost" || location.protocol === "tauri:") && document.querySelector(".app-shell .player-bar")`;
+
+/** A case that could not be set up fails with where the page was left. */
+async function notReady(page, failure) {
+  const at = await page
+    .evaluate(
+      `return { href: location.href, status: document.querySelector(".titlebar-status")?.textContent.trim() ?? null };`,
+    )
+    .catch((error) => ({ unreadable: String(error?.message ?? error) }));
+  return { ready: false, failure, ...at };
+}
+
+const FIXTURE_CONNECTED = `window.__ARLET_E2E_MUSIC__ && document.querySelector(".app-shell .player-bar") && document.querySelector(".titlebar-status")?.textContent.includes("Connected")`;
+
+/**
+ * Apple answers 401 to the sign-in check while the developer token is still in
+ * date. Failure modes: a newer hosted token is not fetched or not applied; the
+ * reload repeats; an unchanged token is not blamed on the sign-in; a failed
+ * download passes for an unchanged token; the pins are lost.
+ */
+async function runRefusedTokenChecks({
+  check,
+  tokenFixture,
+  profileRoot,
+  seedCache,
+  artifactDir,
+}) {
+  const { tokens, requests } = tokenFixture;
+
+  // Starts signed in on the fixture with the valid token, switches the host to
+  // `mode`, and has Apple refuse the next library requests with 401.
+  const refuse = (mode) => {
+    seedCache(tokenFixture.signFile(tokens.valid));
+    tokenFixture.setMode("valid");
+    return withIsolatedApp({ profileRoot, tokenFixture }, async ({ page }) => {
+      if (!(await waitAcrossReload(page, APP_DOCUMENT, 30_000))) {
+        return notReady(page, "the app's own document never loaded");
+      }
+      await injectMusicFixture(page);
+      await page.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: FIXTURE_KEEPS_CONFIGURED_TOKEN,
+      });
+      const connected = await reloadPage(page, FIXTURE_CONNECTED);
+      if (!connected) {
+        return notReady(page, "the app did not connect on the fixture");
+      }
+      const pinned = await pinFixturePlaylist(page);
+      const loadsBefore = await page.evaluate(`return ${PAGE_LOADS};`);
+      tokenFixture.setMode(mode);
+      const before = requests[mode];
+      await fixtureCall(page, "configure", [{ rejectMeStatus: 401 }]);
+      await page.evaluate(
+        `document.querySelector(".titlebar-status")?.click(); return true;`,
+      );
+      await waitAcrossReload(
+        page,
+        `document.querySelector(".connection-popover")`,
+        8_000,
+      );
+      await page.evaluate(`
+        [...document.querySelectorAll(".connection-popover [role=menuitem]")]
+          .find((node) => node.textContent.trim() === "Refresh this page")?.click();
+        return true;`);
+      const refetched = await waitUntil(() => requests[mode] > before, 15_000);
+      // Long enough for a reload, or for a second one after it.
+      await sleep(8_000);
+      const back = await waitAcrossReload(
+        page,
+        `window.__ARLET_E2E_MUSIC__ && window.MusicKit?.getInstance?.() && document.querySelector(".app-shell .player-bar")`,
+        30_000,
+      );
+      if (!back) {
+        return notReady(page, "the app did not come back after the refusal");
+      }
+      const ui = await page.evaluate(`return {
+        loads: ${PAGE_LOADS},
+        token: window.MusicKit?.getInstance?.()?.developerToken ?? null,
+        sessionNotice: Boolean(document.querySelector(".session-expired-notice")),
+        status: document.querySelector(".titlebar-status")?.textContent.trim() ?? null,
+      };`);
+      const savedPins = await storedPinIds(page);
+      const shot = await page.send("Page.captureScreenshot", { format: "png" });
+      fs.writeFileSync(
+        path.join(artifactDir, `screenshot-refused-token-${mode}.png`),
+        Buffer.from(shot.data, "base64"),
+      );
+      return {
+        ready: pinned && refetched,
+        reloads: ui.loads - loadsBefore,
+        sessionNotice: ui.sessionNotice,
+        status: ui.status,
+        tokenFingerprint: ui.token ? tokenFingerprint(ui.token) : null,
+        pinKept: Array.isArray(savedPins) && savedPins.includes(FIXTURE_PIN_ID),
+      };
+    });
+  };
+
+  try {
+    await hostedTokenCheck(
+      check,
+      "a 401 while the hosted token cannot be downloaded keeps the sign-in",
+      async () => {
+        const seen = await refuse("missing");
+        return {
+          passed:
+            seen.ready &&
+            seen.reloads === 0 &&
+            !seen.sessionNotice &&
+            seen.pinKept,
+          detail: seen,
+        };
+      },
+    );
+    await hostedTokenCheck(
+      check,
+      "a 401 with a newer hosted token reloads once and keeps the sign-in and pins",
+      async () => {
+        const seen = await refuse("renewed");
+        return {
+          passed:
+            seen.ready &&
+            seen.reloads === 1 &&
+            !seen.sessionNotice &&
+            seen.tokenFingerprint === tokenFingerprint(tokens.renewed) &&
+            seen.pinKept,
+          detail: seen,
+        };
+      },
+    );
+    await hostedTokenCheck(
+      check,
+      "a 401 with an unchanged hosted token asks to sign in again without a reload loop",
+      async () => {
+        const seen = await refuse("valid");
+        return {
+          passed:
+            seen.ready &&
+            seen.reloads === 0 &&
+            seen.sessionNotice &&
+            seen.pinKept,
+          detail: seen,
+        };
+      },
+    );
+  } finally {
+    tokenFixture.setMode("valid");
+    seedCache(tokenFixture.signFile(tokens.valid));
+  }
+}
+
 /**
  * Hosted-token checks (release builds). Each case seeds or removes the cache,
  * then runs in a fresh app; the fixture's request counts show the app really
@@ -2078,6 +2585,7 @@ async function captureMinimumScreenshot(page, artifactDir) {
  * - a renewed file with a newer iat but an earlier exp loses to the cache
  *   (the app orders files by (iat, exp));
  * - the throwaway signing key or the fixture server outlives the run.
+ * The stalled-host and refused-token cases list their failure modes above.
  * Minimum-policy checks below cover signed deny/allow, tampering, offline
  * cache behavior, recovery, and the UPDATE_REQUIRED token error.
  * The served-token checks in run() cover the runtime env token and the origin
@@ -2357,6 +2865,21 @@ async function runHostedTokenChecks({
     artifactDir,
   });
 
+  await runStalledTokenHostChecks({
+    check,
+    tokenFixture,
+    profileRoot,
+    seedCache,
+    cachePath,
+  });
+  await runRefusedTokenChecks({
+    check,
+    tokenFixture,
+    profileRoot,
+    seedCache,
+    artifactDir,
+  });
+
   await hostedTokenCheck(
     check,
     "fixture down with a cache serves the cached token",
@@ -2453,6 +2976,7 @@ const RELEASE_QUIT_READY = `
 
 /** Starts a second Arlet on the profile and waits for it to hand over. */
 async function launchSecondInstance({ profileRoot, tokenFixture }) {
+  throwIfInterrupted();
   // The first instance owns the debug port; the handoff must not ask for it.
   const second = spawn(EXE, [], {
     env: appLaunchEnv({
@@ -2751,6 +3275,45 @@ async function runRelaunchChecks({ check, tokenFixture, profileRoot }) {
   } finally {
     await app.stop();
   }
+
+  await runWindowRelaunchChecks({
+    check,
+    launch: () => launchIsolatedApp({ profileRoot, tokenFixture }),
+    waitForShell,
+    secondLaunch: () => launchSecondInstance({ profileRoot, tokenFixture }),
+    processAlive,
+    dataDir: dataDirs().data,
+    defaultSettings: DEFAULT_SETTINGS_FOR_E2E,
+  });
+
+  try {
+    // Not whatever the window checks left in these two files.
+    writeSettings({});
+    fs.rmSync(path.join(dataDirs().data, "window-state.json"), { force: true });
+    tokenFixture.setMode("valid");
+    await runDamagedCache({
+      check,
+      databasePath: path.join(dataDirs().local, "arlet-library.db"),
+      launch: (body) =>
+        withIsolatedApp({ profileRoot, tokenFixture }, async ({ page }) => {
+          if (!(await waitAcrossReload(page, APP_DOCUMENT, 30_000))) {
+            throw new Error("the app's own document never loaded");
+          }
+          await injectMusicFixture(page);
+          if (!(await reloadPage(page, FIXTURE_CONNECTED))) {
+            throw new Error("the app did not connect on the fixture");
+          }
+          return body(page);
+        }),
+    });
+  } catch (error) {
+    throwIfInterrupted();
+    check(
+      "the damaged library database check completes",
+      false,
+      String(error?.message ?? error),
+    );
+  }
 }
 
 async function run() {
@@ -2776,9 +3339,29 @@ async function run() {
   };
   let fullSuite = false;
   let scenarioSelectionError = null;
+  let launchChecks = false;
+  const runStartedAt = Date.now();
+  // Milliseconds per phase and scenario, in the order they ran.
+  const scenarioDurations = {};
+  let phaseStartedAt;
+  const endPhase = (phase) => {
+    scenarioDurations[phase] = Date.now() - phaseStartedAt;
+    phaseStartedAt = Date.now();
+  };
   const check = (name, passed, detail, mark) => {
-    checks.push({ name, passed: Boolean(passed), detail, ...mark });
-    console.log(`[e2e-app] ${passed ? "PASS" : "FAIL"} ${name}`);
+    // A scenario that left something unrun gives the reason in its detail.
+    const skipped =
+      mark?.skipped === true || typeof detail?.skipped === "string";
+    checks.push({
+      name,
+      passed: Boolean(passed),
+      detail,
+      ...mark,
+      ...(skipped && { skipped: true }),
+      atMs: Date.now() - runStartedAt,
+    });
+    const result = !passed ? "FAIL" : skipped ? "SKIP" : "PASS";
+    console.log(`[e2e-app] ${result} ${name}`);
     // test:all shows only an output tail, so the reason must be printed too.
     if (!passed && detail !== undefined) {
       const text = typeof detail === "string" ? detail : JSON.stringify(detail);
@@ -2789,6 +3372,8 @@ async function run() {
   let child;
   let page;
   let foreground;
+  let releaseDisplay;
+  let staleFolders;
   let runKeyMayExist = false;
   let musicRuntimeCapabilities;
   let buildProof;
@@ -2797,12 +3382,16 @@ async function run() {
   let childSpawnError;
   let startupArguments = [];
   let webviewBrowserArguments = "";
-  let interrupted = false;
+  interrupted = false;
   let webviewDiagnostics;
   let appProcessRecord;
   let childOutput = { stdout: "", stderr: "" };
   let startedAt = new Date().toISOString();
   const onInterrupt = () => {
+    if (interrupted) {
+      console.error("[e2e-app] Still cleaning up; please wait.");
+      return;
+    }
     interrupted = true;
     console.error("[e2e-app] Interrupted; stopping this isolated E2E process.");
     try {
@@ -2821,8 +3410,9 @@ async function run() {
       console.error(`[e2e-app] Process cleanup failed: ${error.message}`);
     }
   };
-  process.once("SIGINT", onInterrupt);
-  process.once("SIGBREAK", onInterrupt);
+  // Stays on through cleanup: a second press must not end it half way.
+  process.on("SIGINT", onInterrupt);
+  process.on("SIGBREAK", onInterrupt);
   try {
     fs.mkdirSync(artifactDir, { recursive: true });
     const scenarioSelection = selectScenarios(process.argv.slice(2));
@@ -2846,8 +3436,22 @@ async function run() {
     if (realToken && !realTokenValue) {
       fail("--real-token needs MUSICKIT_DEVELOPER_TOKEN (run via dotenv)");
     }
+    launchChecks = fullSuite || process.argv.includes("--launch-checks");
+    // A locked desktop has no clipboard, which a full run cannot pass without.
+    if (sessionLocked()) {
+      if (fullSuite) {
+        fail(
+          "the PC is locked; unlock it, then start the full run again and leave it unlocked",
+        );
+      }
+      console.warn(
+        "[e2e-app] warning: the PC is locked, so clipboard checks cannot work",
+      );
+    }
+    releaseDisplay = keepDisplayAwake();
     const skipBuild = process.argv.includes("--skip-build");
     if (!skipBuild) build();
+    throwIfInterrupted();
     buildProof = verifyE2eBuildProof();
     // The report's run interval covers scenarios; the separately recorded
     // build proof must precede it to qualify for release publication.
@@ -2870,6 +3474,13 @@ async function run() {
     }
     if (/arlet\.exe/iu.test(running.stdout ?? "")) {
       fail("close every running Arlet instance first (single-instance app)");
+    }
+    // Only now, with no Arlet running, is an old test folder surely unused.
+    staleFolders = removeStaleE2eFolders();
+    if (staleFolders.removed.length || staleFolders.failed.length) {
+      console.log(
+        `[e2e-app] old test folders: ${JSON.stringify(staleFolders)}`,
+      );
     }
 
     DEBUG_PORT = await allocateDebugPort();
@@ -2896,6 +3507,7 @@ async function run() {
       },
     );
     foreground = FOREGROUND ? undefined : startForegroundMonitor();
+    phaseStartedAt = Date.now();
     startupArguments = [
       `--remote-debugging-port=${DEBUG_PORT}`,
       "--remote-debugging-address=127.0.0.1",
@@ -3110,6 +3722,20 @@ async function run() {
         status: liveScript.status,
         error: liveScript.error,
         missingMarkers: missingQueueMarkers,
+      },
+    );
+    const changedBehaviour = LIVE_BEHAVIOUR_MARKERS.filter(
+      ([marker]) => !liveScript.text.includes(marker),
+    ).map(([marker, meaning]) => ({ marker, meaning }));
+    check(
+      "live MusicKit script keeps the error and playback rules the E2E fixture copies",
+      liveScript.ok && changedBehaviour.length === 0,
+      {
+        url: MUSICKIT_LIVE_SCRIPT_URL,
+        bytes: liveScript.text.length,
+        status: liveScript.status,
+        error: liveScript.error,
+        missingMarkers: changedBehaviour,
       },
     );
 
@@ -3554,9 +4180,7 @@ async function run() {
     });
     // Reload on the library route: Settings has no offline banner.
     await page.evaluate(`location.hash = "#/library/songs";`);
-    await page.send("Page.reload", { ignoreCache: true });
-    await sleep(1000);
-    const banner = await waitFor(
+    const banner = await reloadPage(
       page,
       `document.querySelector(".offline-banner")`,
       45_000,
@@ -3628,12 +4252,9 @@ async function run() {
     await page.evaluate(
       "sessionStorage.setItem('arlet-e2e-expired-token', '1'); return true;",
     );
-    await page.send("Page.reload", { ignoreCache: true });
-    await sleep(1000);
-    const expiredNotice = await waitFor(
+    const expiredNotice = await reloadPage(
       page,
       `document.querySelector(".token-expiry-notice")?.textContent.includes("expired")`,
-      30_000,
     );
     const expiredBanner = await waitFor(
       page,
@@ -3972,12 +4593,9 @@ async function run() {
     // fixture is injected only by DevTools; production code has no test hook.
     let fixtureScript = await injectMusicFixture(page);
     await page.evaluate('location.hash = "#/home";');
-    await page.send("Page.reload", { ignoreCache: true });
-    await sleep(1000);
-    const fixtureReady = await waitFor(
+    const fixtureReady = await reloadPage(
       page,
       "window.__ARLET_E2E_MUSIC__ && document.querySelector('.app-shell .player-bar')",
-      30_000,
     );
     check("deterministic MusicKit fixture starts", fixtureReady, {
       seed: MUSIC_FIXTURE_SEED,
@@ -4009,10 +4627,14 @@ async function run() {
         { fixture: fixtureEnums, live: LIVE_MUSICKIT_ENUMS },
       );
       const scenarioByName = new Map(SCENARIO_REGISTRY);
+      endPhase("startup");
       for (const name of selectedScenarios) {
         const scenario = scenarioByName.get(name);
         if (!scenario) continue;
+        throwIfInterrupted();
+        let before = {};
         try {
+          before = await scenarioState(page);
           // A scenario that lifted the CDN block (or a restart that left it
           // off) must not hand the next scenario the real MusicKit.
           await blockFixtureUrls(page);
@@ -4030,6 +4652,12 @@ async function run() {
             profileRoot: dataDirs().root,
             artifactDir,
             tokenFixture: hostedTokenFixture,
+            // Shows a hidden or minimized window the way a user would.
+            showAgain: () =>
+              launchSecondInstance({
+                profileRoot: dataDirs().root,
+                tokenFixture: hostedTokenFixture,
+              }),
             // A real process restart. The fixture is installed again in the
             // new process, which the scenario continues on. The optional
             // fixture options are applied before the app's first script runs.
@@ -4054,12 +4682,9 @@ async function run() {
               }
               let ready;
               try {
-                await page.send("Page.reload", { ignoreCache: true });
-                await sleep(1000);
-                ready = await waitFor(
+                ready = await reloadPage(
                   page,
                   `window.__ARLET_E2E_MUSIC__ && document.querySelector(".app-shell .player-bar")`,
-                  30_000,
                 );
               } finally {
                 if (injection) {
@@ -4074,7 +4699,11 @@ async function run() {
           completedScenarios.push(name);
         } catch (error) {
           check(`${name} completes`, false, String(error?.message ?? error));
-        } finally {
+        }
+        throwIfInterrupted();
+        // Each step is guarded: a dead page must not end the other scenarios.
+        const unreadable = [];
+        try {
           const screenshot = await page.send("Page.captureScreenshot", {
             format: "png",
           });
@@ -4082,6 +4711,10 @@ async function run() {
             path.join(artifactDir, `screenshot-${name}.png`),
             Buffer.from(screenshot.data, "base64"),
           );
+        } catch (error) {
+          unreadable.push(`screenshot: ${error?.message ?? error}`);
+        }
+        try {
           const trace = await page.evaluate(
             "return window.__ARLET_E2E_MUSIC__.snapshot();",
           );
@@ -4097,8 +4730,47 @@ async function run() {
             path.join(artifactDir, traceName),
             `${JSON.stringify(trace, null, 2)}\n`,
           );
-          await checkScenarioIsolation(page, name, check);
+        } catch (error) {
+          unreadable.push(`fixture trace: ${error?.message ?? error}`);
         }
+        await checkScenarioIsolation(
+          page,
+          name,
+          check,
+          before,
+          completedScenarios.includes(name),
+        );
+        const answers = await page
+          .evaluate("return true;", { timeoutMs: 10_000 })
+          .catch(() => false);
+        if (unreadable.length || !answers) {
+          check(`${name} leaves a page that answers`, false, {
+            answers,
+            unreadable,
+          });
+        }
+        if (!answers) {
+          page.close();
+          killOwnedArlet();
+          await waitForArletExit();
+          const app = await launchIsolatedApp({
+            profileRoot: dataDirs().root,
+            tokenFixture: hostedTokenFixture,
+          });
+          page = app.page;
+          DEBUG_PORT = app.port;
+          appProcessRecord = readAppProcessRecord();
+          await waitAcrossReload(page, APP_DOCUMENT, 30_000);
+          fixtureScript = await injectMusicFixture(page);
+          check(
+            `the app is relaunched after ${name}`,
+            await reloadPage(
+              page,
+              `window.__ARLET_E2E_MUSIC__ && document.querySelector(".app-shell .player-bar")`,
+            ),
+          );
+        }
+        endPhase(name);
       }
     }
     await page.send("Page.removeScriptToEvaluateOnNewDocument", {
@@ -4145,6 +4817,12 @@ async function run() {
         processAlive(appPid),
       { appPid, hiddenInTray, aliveAfterClose, shownAgain },
     );
+    try {
+      await runTrayChecks({ page, check, appPid });
+    } catch (error) {
+      throwIfInterrupted();
+      check("the tray checks complete", false, String(error?.message ?? error));
+    }
     // Tray off: closing the window quits instead of hiding.
     const trayDisabled = await settle(page, "save_settings", {
       json: JSON.stringify({ ...DEFAULT_SETTINGS_FOR_E2E, trayIcon: false }),
@@ -4360,19 +5038,30 @@ async function run() {
       },
     );
 
+    endPhase("close and quit");
+
     // Hosted-token cases start fresh apps, so they run once the main app has
     // stopped (a single-instance app cannot be relaunched while it runs).
-    await runHostedTokenChecks({
-      check,
-      tokenFixture: hostedTokenFixture,
-      profileRoot: profile.root,
-      artifactDir,
-    });
-    await runRelaunchChecks({
-      check,
-      tokenFixture: hostedTokenFixture,
-      profileRoot: profile.root,
-    });
+    if (launchChecks) {
+      await runHostedTokenChecks({
+        check,
+        tokenFixture: hostedTokenFixture,
+        profileRoot: profile.root,
+        artifactDir,
+      });
+      await runRelaunchChecks({
+        check,
+        tokenFixture: hostedTokenFixture,
+        profileRoot: profile.root,
+      });
+      endPhase("launch checks");
+    } else {
+      check(
+        "the hosted-token, minimum-version and relaunch checks are skipped in a focused run",
+        true,
+        { skipped: "add --launch-checks to run them" },
+      );
+    }
   } catch (error) {
     const native = profile
       ? readTestLog()
@@ -4394,8 +5083,6 @@ async function run() {
       childExit: child?.exitInfo ?? null,
     });
   } finally {
-    process.off("SIGINT", onInterrupt);
-    process.off("SIGBREAK", onInterrupt);
     try {
       page?.close();
     } catch (error) {
@@ -4481,11 +5168,13 @@ async function run() {
     }
     if (foreground) {
       try {
-        const summary = foreground.stop();
+        const summary = await foreground.stop();
         saveJson(artifactDir, "foreground.json", summary);
         check(
           "background launch: Arlet never became the active window or covered it",
           summary.samples > 0 &&
+            !summary.exitedEarly &&
+            summary.maxGapMs <= summary.gapLimitMs &&
             summary.arletSamples === 0 &&
             summary.aboveSamples === 0,
           summary,
@@ -4498,6 +5187,7 @@ async function run() {
         );
       }
     }
+    releaseDisplay?.();
     if (profile) {
       try {
         const testLog = readTestLog();
@@ -4613,6 +5303,12 @@ async function run() {
     scenarioSelectionError,
     musicFixtureSeed: MUSIC_FIXTURE_SEED,
     musicRuntimeCapabilities,
+    launchChecks,
+    skippedChecks: checks
+      .filter((entry) => entry.skipped)
+      .map((entry) => entry.name),
+    scenarioDurations,
+    staleFolders: staleFolders ?? null,
     startup: {
       debugPort: DEBUG_PORT ?? null,
       browserArguments: startupArguments,
@@ -4637,6 +5333,20 @@ async function run() {
     checks,
   };
   saveJson(artifactDir, "report.json", report);
+  process.off("SIGINT", onInterrupt);
+  process.off("SIGBREAK", onInterrupt);
+  const slowest = Object.entries(scenarioDurations)
+    .sort(([, left], [, right]) => right - left)
+    .slice(0, 10)
+    .map(([phase, ms]) => `${phase} ${(ms / 1000).toFixed(1)}s`);
+  if (slowest.length) {
+    console.log(`[e2e-app] slowest: ${slowest.join(", ")}`);
+  }
+  if (report.skippedChecks.length) {
+    console.log(
+      `[e2e-app] ${report.skippedChecks.length} check(s) skipped: ${report.skippedChecks.join(", ")}`,
+    );
+  }
   console.log(`[e2e-app] artifact: ${path.relative(root, artifactDir)}`);
   if (!scenarioSelectionError) {
     pruneOldRuns(path.join(root, "e2e-artifacts"), stamp, keepRunCount());

@@ -84,7 +84,7 @@ function CuratorPlaylistCard({
             artwork: playlist.artwork,
           }}
           size="lg"
-          alt={`${playlist.name} artwork`}
+          alt=""
           className="library-card-art"
         />
         <span className="library-card-copy">

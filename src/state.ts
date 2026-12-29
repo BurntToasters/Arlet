@@ -136,6 +136,26 @@ function emptySearchGroups(): SearchResourceGroups {
   };
 }
 
+/** Not a secret: only chooses what the pages show while MusicKit starts. */
+const SIGNED_IN_KEY = "arlet.account.signed-in";
+
+export function rememberSignedIn(signedIn: boolean): void {
+  try {
+    if (signedIn) searchStorage()?.setItem(SIGNED_IN_KEY, "1");
+    else searchStorage()?.removeItem(SIGNED_IN_KEY);
+  } catch {
+    // Only the look of the next start depends on it.
+  }
+}
+
+export function wasSignedIn(): boolean {
+  try {
+    return searchStorage()?.getItem(SIGNED_IN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 const RECENT_SEARCHES_KEY = "arlet.search.recent";
 const RECENT_SEARCH_LIMIT = 10;
 const RECENT_SEARCH_MAX_LENGTH = 200;
@@ -379,13 +399,18 @@ export function subscribePlaybackPosition(listener: () => void): () => void {
 }
 
 export function setAuthState(auth: AuthState): void {
+  if (auth.status === "authorized") rememberSignedIn(true);
   // Never copy the Music User Token into the renderable application store.
   update({
     ...state,
     auth:
       auth.status === "authorized"
         ? { status: "authorized", pending: false }
-        : { status: "unauthorized", pending: false },
+        : {
+            status: "unauthorized",
+            pending: false,
+            ...(auth.signingOut === true ? { signingOut: true } : {}),
+          },
   });
 }
 
@@ -452,6 +477,13 @@ export function setLibraryOffline(offline: boolean): void {
   });
 }
 
+export function setLibrarySavedCopy(savedCopy: boolean): void {
+  update({
+    ...state,
+    library: { ...state.library, savedCopy },
+  });
+}
+
 export function setLibraryHydrated(hydrated: boolean): void {
   update({
     ...state,
@@ -509,15 +541,21 @@ export function appendLibraryCollectionItems<T extends { id: string }>(
   options: {
     next?: string;
     source?: LibraryDataSource;
+    status?: LibraryLoadStatus;
     lastUpdatedAt?: number;
   } = {},
 ): void {
   const current = state.library.collections[section];
   const seen = new Set(current.items.map((item) => item.id));
-  const appended = items.filter((item) => !seen.has(item.id));
+  // Several pages can arrive at once, and a list can repeat across them.
+  const appended = items.filter((item) => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  });
   setLibraryCollectionItems(section, [...current.items, ...appended], {
     source: options.source ?? current.source,
-    status: "success",
+    status: options.status ?? "success",
     next: options.next,
     lastUpdatedAt: options.lastUpdatedAt ?? current.lastUpdatedAt,
     stale: false,

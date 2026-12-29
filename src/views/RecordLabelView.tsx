@@ -39,7 +39,7 @@ function LabelShelf({
       data-label-shelf={id}
     >
       <h2 id={`${id}-heading`}>{title}</h2>
-      <AlbumCardGrid albums={cards} fallbackSource="catalog" />
+      <AlbumCardGrid albums={cards} fallbackSource="catalog" showArtist />
     </section>
   );
 }

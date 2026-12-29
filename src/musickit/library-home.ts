@@ -134,6 +134,8 @@ function readRecommendationGroup(
 ): void {
   const groupRecord = asRecord(group);
   if (!groupRecord) return;
+  // Home has its own Recently Played shelf.
+  if (recommendationAttributes(group).kind === "recently-played") return;
   const items: HomeResource[] = [];
   const nested: unknown[] = [];
   for (const child of recommendationChildren(group)) {
@@ -267,8 +269,9 @@ export function createHomeMethods(request: MusicRequest) {
         normalizeHomeResource,
       ),
     async getRecommendations(limit = 10): Promise<HomeRecommendationSection[]> {
-      // Default recommendations endpoint does not expose a limit query. Slice
-      // normalized groups locally and apply limit to each content section.
+      // Apple documents `limit` and `offset` here, but says the limit may count
+      // related objects rather than groups, which no live account has shown.
+      // So none is sent; `limit` trims each shelf's items.
       const raw = await request("/v1/me/recommendations");
       return normalizeRecommendationGroups(raw, limit);
     },

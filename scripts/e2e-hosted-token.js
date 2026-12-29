@@ -16,6 +16,7 @@ import {
   signMusicKitTokenPayload,
 } from "./publish-musickit-token.js";
 import { signedMusicKitTokenPayload } from "./release-preflight.js";
+import { writeTokenDirMarker } from "./e2e-profile.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TAURI_CLI = path.join(
@@ -43,6 +44,7 @@ export const HOSTED_TOKEN_MODES = Object.freeze([
   "older",
   "renewed",
   "missing",
+  "stalled",
 ]);
 
 const encodeSegment = (value) =>
@@ -137,7 +139,12 @@ function signTokenFile(key, token) {
  *   renewed  iat now, exp +30 days, served in "renewed" mode (replaces a cache with a later exp)
  *   bad      iat -2 h, exp +120 days, served in "badSignature" mode, signed by another key
  *
+ * In "stalled" mode the token request is accepted and never answered; its
+ * arrival time is kept in stalledTokenTimes.
+ *
  * `/min-version.json` answers 404 until setMinimumPolicy(policy) sets a body.
+ * holdMinimum() leaves its requests open until releaseMinimum() answers them
+ * with the policy set then.
  * Policies can be signed with the throwaway token key, the throwaway impostor
  * key, or the token-purpose bytes. Its request count is minimumRequests.
  */
@@ -158,6 +165,7 @@ export async function startHostedTokenFixture({
       server.closeAllConnections();
     });
   try {
+    writeTokenDirMarker(dir);
     const signing = generateSigningKey(dir, "signing");
     const impostor = generateSigningKey(dir, "impostor");
     const tokens = {
@@ -226,25 +234,32 @@ export async function startHostedTokenFixture({
     let minimumBody = null;
     let minimumUnavailable = false;
     let minimumRequests = 0;
+    let minimumHeld = false;
+    const heldMinimum = [];
+    const stalledTokenTimes = [];
+    const answerMinimum = (response) => {
+      if (minimumUnavailable) {
+        response.writeHead(503, { Connection: "close" });
+        response.end();
+        return;
+      }
+      if (minimumBody === null) {
+        response.writeHead(404, { Connection: "close" });
+        response.end();
+        return;
+      }
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(minimumBody)),
+        Connection: "close",
+      });
+      response.end(minimumBody);
+    };
     server = http.createServer((request, response) => {
       if (request.method === "GET" && request.url === MINIMUM_PATH) {
         minimumRequests += 1;
-        if (minimumUnavailable) {
-          response.writeHead(503, { Connection: "close" });
-          response.end();
-          return;
-        }
-        if (minimumBody === null) {
-          response.writeHead(404, { Connection: "close" });
-          response.end();
-          return;
-        }
-        response.writeHead(200, {
-          "Content-Type": "application/json",
-          "Content-Length": String(Buffer.byteLength(minimumBody)),
-          Connection: "close",
-        });
-        response.end(minimumBody);
+        if (minimumHeld) heldMinimum.push(response);
+        else answerMinimum(response);
         return;
       }
       if (request.method !== "GET" || request.url !== TOKEN_PATH) {
@@ -253,6 +268,10 @@ export async function startHostedTokenFixture({
         return;
       }
       requests[mode] += 1;
+      if (mode === "stalled") {
+        stalledTokenTimes.push(Date.now());
+        return;
+      }
       if (mode === "missing") {
         response.writeHead(404, {
           "Content-Type": "text/plain",
@@ -279,6 +298,7 @@ export async function startHostedTokenFixture({
       publicKey: signing.publicKey,
       tokens,
       requests,
+      stalledTokenTimes,
       get mode() {
         return mode;
       },
@@ -312,6 +332,16 @@ export async function startHostedTokenFixture({
       },
       get minimumRequests() {
         return minimumRequests;
+      },
+      holdMinimum() {
+        minimumHeld = true;
+      },
+      /** Answers the held policy requests; ones the app gave up on are skipped. */
+      releaseMinimum() {
+        minimumHeld = false;
+        for (const response of heldMinimum.splice(0)) {
+          if (!response.destroyed) answerMinimum(response);
+        }
       },
       /** A file signed with the fixture key, for seeding the app's cache. */
       signFile,

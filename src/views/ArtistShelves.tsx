@@ -87,15 +87,22 @@ function AlbumShelf({
   id,
   title,
   albums,
+  showArtist,
 }: {
   id: string;
   title: string;
   albums: ResourceLike[];
+  /** For a shelf that mixes artists. */
+  showArtist?: boolean;
 }): JSX.Element | null {
   if (albums.length === 0) return null;
   return (
     <Shelf id={id} title={title}>
-      <AlbumCardGrid albums={albums} fallbackSource="catalog" />
+      <AlbumCardGrid
+        albums={albums}
+        fallbackSource="catalog"
+        showArtist={showArtist}
+      />
     </Shelf>
   );
 }
@@ -136,24 +143,6 @@ function TopSongs({
                 numberClassName="library-row-number"
                 copyClassName="library-row-copy"
                 durationClassName="library-row-duration"
-                contextData={{
-                  "data-context-kind": "track",
-                  "data-context-id": track.id,
-                  "data-context-title": track.title,
-                  "data-context-artist": track.artistName,
-                  ...(track.albumTitle
-                    ? { "data-context-album": track.albumTitle }
-                    : {}),
-                  ...(track.artwork?.url
-                    ? { "data-context-artwork": track.artwork.url }
-                    : {}),
-                  ...(track.resourceType
-                    ? { "data-context-resource-type": track.resourceType }
-                    : {}),
-                  ...(track.catalogId
-                    ? { "data-context-catalog-id": track.catalogId }
-                    : {}),
-                }}
               />
             ))}
           </ol>
@@ -202,7 +191,7 @@ function PlaylistCard({ playlist }: { playlist: ResourceLike }): JSX.Element {
         <Artwork
           track={toTrack(playlist)}
           size="lg"
-          alt={`${playlist.title} artwork`}
+          alt=""
           className="library-card-art"
         />
         <span className="library-card-copy">
@@ -242,7 +231,7 @@ function SimilarArtistCard({ artist }: { artist: ResourceLike }): JSX.Element {
         <Artwork
           track={toTrack(artist)}
           size="lg"
-          alt={`${artist.title} artwork`}
+          alt=""
           className="library-card-art artist-card-art"
         />
         <span className="library-card-copy">
@@ -309,11 +298,13 @@ export function ArtistShelves({
         id="artist-compilations"
         title="Compilations"
         albums={shelfResources(shelves?.compilations)}
+        showArtist
       />
       <AlbumShelf
         id="artist-appears-on"
         title="Appears On"
         albums={shelfResources(shelves?.appearsOn)}
+        showArtist
       />
       {playlists.length ? (
         <Shelf id="artist-essentials" title="Essentials">

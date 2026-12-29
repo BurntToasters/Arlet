@@ -1,6 +1,7 @@
 //! Local-only playback queue snapshot, restored paused after restart. The song
 //! list is one file; the place in it, saved far more often, is a second one.
 
+use crate::json_store;
 use serde_json::Value;
 
 static SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -23,10 +24,6 @@ fn session_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 
 fn position_path(session: &std::path::Path) -> std::path::PathBuf {
     session.with_file_name("playback-position.json")
-}
-
-fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
-    path.with_extension("json.bak")
 }
 
 fn validate_session_json(json: &str) -> Result<(), String> {
@@ -113,62 +110,40 @@ fn apply_position(session: String, position: Option<&str>) -> String {
     value.to_string()
 }
 
-/// Returns the first copy that validates: the main file, then the backup.
-fn select_session(main: Option<&str>, backup: Option<&str>) -> Option<String> {
-    [main, backup]
-        .into_iter()
-        .flatten()
-        .find(|text| validate_session_json(text).is_ok())
-        .map(str::to_string)
-}
-
-/// Oversized or unreadable files count as missing, so a bad file never blocks startup.
-fn read_capped(path: &std::path::Path, max_bytes: usize) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > max_bytes as u64 {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
-}
-
-fn read_session_text(path: &std::path::Path) -> Option<String> {
-    let main = read_capped(path, MAX_SESSION_BYTES);
-    let backup = read_capped(&backup_path(path), MAX_SESSION_BYTES);
-    let session = select_session(main.as_deref(), backup.as_deref())?;
-    let position = read_capped(&position_path(path), MAX_POSITION_BYTES);
-    Some(apply_position(session, position.as_deref()))
+/// A damaged list falls back to the backup, then to none. An unreadable one is
+/// an error. The place in it is optional, so a bad position file is ignored.
+fn read_session_text(path: &std::path::Path) -> Result<Option<String>, String> {
+    let Some(session) = json_store::load(path, MAX_SESSION_BYTES, |content| {
+        validate_session_json(content).is_ok()
+    })
+    .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let position = json_store::read_bounded_text(&position_path(path), MAX_POSITION_BYTES)
+        .ok()
+        .flatten();
+    Ok(Some(apply_position(session, position.as_deref())))
 }
 
 fn write_session_text(path: &std::path::Path, json: &str) -> Result<(), String> {
     validate_session_json(json)?;
-    // Only a valid current file may replace the backup, so a corrupt save
-    // never erases the last good copy.
-    if read_capped(path, MAX_SESSION_BYTES)
-        .is_some_and(|content| validate_session_json(&content).is_ok())
-    {
-        let _ = std::fs::copy(path, backup_path(path));
-    }
-    crate::settings::atomic_write_text(path, json)
+    json_store::save(path, json, MAX_SESSION_BYTES, |current| {
+        validate_session_json(&current).is_ok().then_some(current)
+    })
 }
 
 fn write_position_text(path: &std::path::Path, json: &str) -> Result<(), String> {
     parse_position(json)?;
-    crate::settings::atomic_write_text(path, json)
+    json_store::atomic_write_text(path, json)
 }
 
 fn remove_session_files(path: &std::path::Path) -> Result<(), String> {
-    let mut failures = Vec::new();
-    for saved in [path.to_path_buf(), position_path(path)] {
-        // An interrupted save leaves its temp file, which holds account data too.
-        let temporary = saved.with_extension("json.tmp");
-        for file in [backup_path(&saved), temporary, saved] {
-            if let Err(error) = std::fs::remove_file(file) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    failures.push(error.to_string());
-                }
-            }
-        }
-    }
+    // Both are tried, so one locked file does not keep the other.
+    let failures: Vec<String> = [path.to_path_buf(), position_path(path)]
+        .iter()
+        .filter_map(|saved| json_store::remove(saved).err())
+        .collect();
     if failures.is_empty() {
         Ok(())
     } else {
@@ -179,7 +154,7 @@ fn remove_session_files(path: &std::path::Path) -> Result<(), String> {
 #[tauri::command(async)]
 pub fn load_playback_session(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let _guard = lock_session()?;
-    Ok(read_session_text(&session_path(&app)?))
+    read_session_text(&session_path(&app)?)
 }
 
 #[tauri::command(async)]
@@ -249,30 +224,5 @@ mod tests {
     fn more_than_max_items_is_rejected() {
         assert!(validate_session_json(&session_doc(MAX_SESSION_ITEMS)).is_ok());
         assert!(validate_session_json(&session_doc(MAX_SESSION_ITEMS + 1)).is_err());
-    }
-
-    #[test]
-    fn corrupt_main_falls_back_to_valid_backup() {
-        let good = session_doc(2);
-        assert_eq!(
-            select_session(Some("{broken"), Some(&good)).as_deref(),
-            Some(good.as_str())
-        );
-    }
-
-    #[test]
-    fn valid_main_wins_over_backup() {
-        let main = session_doc(1);
-        let backup = session_doc(2);
-        assert_eq!(
-            select_session(Some(&main), Some(&backup)).as_deref(),
-            Some(main.as_str())
-        );
-    }
-
-    #[test]
-    fn corrupt_main_and_backup_load_nothing() {
-        assert_eq!(select_session(Some("nope"), Some("[1,2]")), None);
-        assert_eq!(select_session(None, None), None);
     }
 }

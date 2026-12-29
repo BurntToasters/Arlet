@@ -13,6 +13,7 @@ import {
   readCopiedText,
   restoreClipboard,
 } from "./e2e-clipboard.js";
+import { reloadWithFixtureOptions } from "./e2e-account-session.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -1268,7 +1269,7 @@ async function searchHistory(page, check) {
   await goBack(page);
   const returned = await waitFor(
     page,
-    `location.hash === "#/search?q=polish" && ${SEARCH_INPUT}?.value === "polish" && Boolean(${ALBUM_CARD}) && document.activeElement?.tagName === "H1"`,
+    `location.hash === "#/search?q=polish" && ${SEARCH_INPUT}?.value === "polish" && Boolean(${ALBUM_CARD}) && document.activeElement === ${ALBUM_CARD}?.querySelector(".home-discovery-card")`,
     8000,
   );
   await sleep(NO_REQUEST_MS);
@@ -1332,6 +1333,7 @@ async function searchSeeAll(page, check) {
       8000,
     );
   };
+  const onSeeAllAlbums = `document.activeElement === document.querySelector('button[aria-label="See all albums"]')`;
   const backToResults = () =>
     clickWhenReady(
       page,
@@ -1350,7 +1352,7 @@ async function searchSeeAll(page, check) {
   await goBack(page);
   const back = await waitFor(
     page,
-    `${overview} && ${atScroll(left)} && document.activeElement?.tagName === "H1"`,
+    `${overview} && ${atScroll(left)} && ${onSeeAllAlbums}`,
     10_000,
   );
   check(
@@ -1363,11 +1365,11 @@ async function searchSeeAll(page, check) {
   await backToResults();
   const returned = await waitFor(
     page,
-    `${overview} && ${atScroll(left)} && document.activeElement?.tagName === "H1"`,
+    `${overview} && ${atScroll(left)} && ${onSeeAllAlbums}`,
     10_000,
   );
   check(
-    "Back to results restores the place and keeps focus on the page",
+    "Back to results restores the place and the See all button",
     reopened && returned,
     { reopened, returned, active: await page.evaluate(ACTIVE) },
   );
@@ -1537,6 +1539,17 @@ async function pageScroll(page, check) {
     await clickWhenReady(page, refresh, 15_000);
     await waitFor(page, `${long} && ${refresh}`, 15_000);
     const top = await scrollPage(page, 2000);
+    // A row in view, as a keyboard user would have it when leaving.
+    const row = await page.evaluate(`
+      const box = ${SCROLLER}.getBoundingClientRect();
+      const node = [...document.querySelectorAll("button.library-track-row")].find((item) => {
+        const rect = item.getBoundingClientRect();
+        return rect.top > box.top + 40 && rect.bottom < box.bottom - 40;
+      });
+      node?.focus({ preventScroll: true });
+      return node?.closest("[data-context-id]")?.getAttribute("data-context-id") ?? null;
+    `);
+    const onRow = `document.activeElement?.matches("button.library-track-row") && document.activeElement.closest("[data-context-id]")?.getAttribute("data-context-id") === ${q(row)}`;
     const fresh = await openRoute(
       page,
       "#/home",
@@ -1545,13 +1558,13 @@ async function pageScroll(page, check) {
     await goBack(page);
     const back = await waitFor(
       page,
-      `${restored(songs, top)} && document.activeElement?.tagName === "H1"`,
+      `${restored(songs, top)} && ${onRow}`,
       10_000,
     );
     check(
       "a new page starts at the top, and Back returns to the place in a long list",
-      top > 500 && fresh && back,
-      { top, fresh, back, active: await page.evaluate(ACTIVE) },
+      top > 500 && row !== null && fresh && back,
+      { top, row, fresh, back, active: await page.evaluate(ACTIVE) },
     );
 
     await page.evaluate("history.forward(); return true;");
@@ -1607,20 +1620,41 @@ async function pageScroll(page, check) {
     await waitFor(page, `!(${long}) && ${refresh}`, 15_000);
   }
 
-  await openRoute(
-    page,
-    "#/browse",
-    `${SCROLLER}.scrollHeight > ${SCROLLER}.clientHeight + 300`,
-    15_000,
-  );
-  const top = await scrollPage(page, 300);
-  await openRoute(page, "#/home", `${SCROLLER}.scrollTop === 0`);
+  const albumCard = `document.querySelector('section[aria-labelledby="browse-albums-heading"] .home-discovery-card')`;
+  await openRoute(page, "#/browse", `Boolean(${albumCard})`, 15_000);
+  const top = await page.evaluate(`
+    const card = ${albumCard};
+    card.scrollIntoView({ block: "center" });
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    card.focus({ preventScroll: true });
+    return ${SCROLLER}.scrollTop;
+  `);
+  await page.evaluate(`${albumCard}.click(); return true;`);
+  await waitFor(page, `location.hash.startsWith("#/album/")`, 8000);
   await goBack(page);
   const back = await waitFor(page, restored("#/browse", top), 10_000);
   check("Back returns to the same place on Browse", top > 100 && back, {
     top,
     now: await page.evaluate(`return ${SCROLLER}.scrollTop;`),
   });
+  const onCard = await waitFor(
+    page,
+    `document.activeElement === ${albumCard}`,
+    5000,
+  );
+  await pressKey(page, "Tab");
+  await sleep(200);
+  const next = await page.evaluate(`
+    return {
+      sameCard: ${albumCard}.closest(".card-shell")?.contains(document.activeElement) === true,
+      moved: Math.abs(${SCROLLER}.scrollTop - ${top}),
+    };
+  `);
+  check(
+    "after Back, focus is on the opened card and Tab carries on from there",
+    onCard && next.sameCard && next.moved <= 2,
+    { onCard, next, active: await page.evaluate(ACTIVE) },
+  );
 }
 
 /*
@@ -2343,19 +2377,41 @@ async function skeletons(page, check) {
     { seen, label, gone },
   );
 
-  await fixtureCall(page, "configure", [
-    { delayPaths: [], rejectPaths: ["/v1/catalog/us/stations"] },
-  ]);
-  await page.evaluate(`location.hash = "#/settings"; return true;`);
+  // A reload, since a Radio loaded moments ago is kept and asks for nothing.
+  const stations = ["/v1/catalog/us/stations", "/v1/me/recent/radio-stations"];
+  await openRoute(page, "#/home", `!document.querySelector(".radio-feed")`);
+  await reloadWithFixtureOptions(page, {
+    rejectPaths: stations,
+    artworkTemplate: ARTWORK_TEMPLATE,
+  });
+  const heading = `document.querySelector(".content-scroll .empty-state h2")?.textContent === "Radio could not be loaded"`;
   await page.evaluate(`location.hash = "#/radio"; return true;`);
-  await sleep(2500);
+  const failed = await waitFor(page, heading, 15_000);
+  const refused = (await snapshot(page)).requests.filter((request) =>
+    stations.some((entry) => request.path.startsWith(entry)),
+  ).length;
   const stuck = await page.evaluate(
     `return Boolean(document.querySelector(".skeleton-status"));`,
   );
-  check("a failed first load ends the skeleton instead of keeping it", !stuck, {
-    stuck,
-  });
+  check(
+    "a failed first load ends the skeleton instead of keeping it",
+    failed && refused >= 3 && !stuck,
+    { failed, refused, stuck },
+  );
   await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+  await clickWhenReady(
+    page,
+    `document.querySelector(".content-scroll .empty-action button")`,
+  );
+  const retried = await waitFor(
+    page,
+    `Boolean(document.querySelector(".radio-feed .home-discovery-card")) && document.activeElement === document.querySelector(".content-scroll h1")`,
+    10_000,
+  );
+  check("Try again on Radio's error page loads it and keeps focus", retried, {
+    retried,
+    active: await page.evaluate(ACTIVE),
+  });
 
   // Refresh with cards already on screen must keep them, not swap in a skeleton.
   await fixtureCall(page, "configure", [

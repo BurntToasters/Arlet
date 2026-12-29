@@ -2,12 +2,23 @@ import {
   friendlyPlaybackMessage,
   httpStatusOf,
   mapErrorToCode,
+  playbackErrorMark,
 } from "../musickit/errors.ts";
 import {
+  assertStarted,
+  cancelPendingPause,
   changeToMediaAtIndex,
+  endShuffleLease,
+  holdAutoplayOff,
   holdProviderShuffleOff,
+  holdQueueEvents,
+  holdStopEchoes,
   isProviderShuffleHeldOff,
   latestSeek,
+  pausePlayer,
+  playSpaced,
+  providerStartWith,
+  queuedSong,
   queueDescriptorsForTracks,
   queueOptionsForTracks,
   preparePlaybackModesForPlay,
@@ -16,6 +27,7 @@ import {
   seekToTime,
   setProviderQueue,
   setShuffleMode,
+  skipSerial,
   syncMusicKitQueue,
 } from "../musickit/player.ts";
 import { labelOccurrences } from "../musickit/queue-edit.ts";
@@ -56,6 +68,7 @@ import { waitingSongs } from "./queue-memory.ts";
 import type { PlaybackContext, PlaybackSession } from "./playback.ts";
 import {
   beginQueueSetup,
+  markQueuePlaced,
   stationShuffle,
   waitForCleanClear,
 } from "./queue-setup.ts";
@@ -77,6 +90,12 @@ const PLAY_TIMING_TIMEOUT_MS = 60_000;
 const MAX_UNAVAILABLE_BATCHES = 4;
 /** Pause before retrying a queue setup that failed on a song lookup. */
 const SET_QUEUE_RETRY_DELAY_MS = 600;
+
+/** Autoplay as the settings ask for it; Clean always keeps it off. */
+export function autoplayWanted(): boolean {
+  const { settings } = getState();
+  return settings.explicitContent !== "clean" && settings.autoplay;
+}
 
 const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -174,6 +193,8 @@ export function restoreBeforePlay(
     void (async () => instance.stop())().catch(() => undefined);
     return { newListStays: false };
   }
+  // The station this Play named never started.
+  if (!taken) session.station = before.station;
   if (before.queue.length === 0) {
     before.cleared?.discard();
     // A restriction can empty the queue MusicKit accepted.
@@ -237,6 +258,9 @@ export function createPlayRequests(context: PlaybackContext) {
     options: { selection?: boolean } = {},
   ) => {
     const intent = ++session.playIntent;
+    if (instance) cancelPendingPause(instance);
+    if (!options.selection) session.listIntent += 1;
+    const list = session.listIntent;
     let shuffleReady = true;
     if (!options.selection) {
       // Any new play replaces a station; playStation sets it again after this.
@@ -247,6 +271,8 @@ export function createPlayRequests(context: PlaybackContext) {
     const pauses = session.pauseCount;
     return {
       current: (): boolean => intent === session.playIntent,
+      /** True until another queue replaces this one; row clicks do not. */
+      ownsList: (): boolean => list === session.listIntent,
       shuffleReady,
       mayStart: (): boolean =>
         intent === session.playIntent &&
@@ -256,24 +282,59 @@ export function createPlayRequests(context: PlaybackContext) {
     };
   };
 
+  /** A live station cannot pause, so it is stopped instead. */
+  const silence = (instance: MusicKit.MusicKitInstance): void => {
+    const live = instance.capabilities?.canPause === false;
+    if (session.station && live && instance.nowPlayingItem) {
+      context.releaseLiveStation?.();
+    } else {
+      pausePlayer(instance);
+    }
+  };
+
   /**
    * Starts audio only while the request may. A request paused during setup
    * stays paused, even if MusicKit started playing after its selection.
+   * Throws when MusicKit answered but nothing started.
    */
   const startAudio = async (
     instance: MusicKit.MusicKitInstance,
     request: ReturnType<typeof beginPlayRequest>,
     shouldStart = true,
   ): Promise<void> => {
-    if (request.mayStart() && shouldStart) {
-      await instance.play();
-      // A policy can arrive while MusicKit's asynchronous play call is still
-      // settling; pause again after it resolves so it cannot win that race.
-      if (isUpdateRequired()) instance.pause();
-    } else if (request.current()) instance.pause();
+    if (!request.mayStart() || !shouldStart) {
+      if (!request.current()) return;
+      silence(instance);
+      // MusicKit's own stop was kept out of the status.
+      if (getState().playback.status === "loading") setPlaybackStatus("paused");
+      return;
+    }
+    const mark = playbackErrorMark();
+    const skips = skipSerial();
+    /** A newer Play or a skip now says what plays. */
+    const overtaken = (): boolean =>
+      !request.current() || skipSerial() !== skips;
+    try {
+      // A new songs queue starts by selection, which fails with MusicKit's
+      // reason and is never ignored as a repeated play().
+      if (!session.station && !instance.nowPlayingItem) {
+        const { index, total } = queuedSong(instance);
+        if (total > 0) await changeToMediaAtIndex(instance, index ?? 0);
+      }
+      if (overtaken()) return;
+      const judged = await playSpaced(instance, request.mayStart);
+      // A pause or a required update can arrive while MusicKit starts.
+      if (!request.mayStart()) {
+        if (request.current()) silence(instance);
+        return;
+      }
+      if (judged && !overtaken()) assertStarted(instance, mark);
+    } catch (error) {
+      if (!overtaken()) throw error;
+    }
   };
 
-  return { beginPlayRequest, startAudio, reportPlayFailure };
+  return { beginPlayRequest, startAudio, reportPlayFailure, silence };
 }
 
 export type PlayRequests = ReturnType<typeof createPlayRequests>;
@@ -291,6 +352,10 @@ export function createPlayTracks(
     resumedAt: (before: BeforePlay) => void;
     /** Called once this Play no longer holds the queue. */
     setupDone: () => void;
+    /** Puts Autoplay back to what the settings ask for. */
+    syncAutoplay: (instance: MusicKit.MusicKitInstance) => void;
+    /** True when auto-skip moved past a song that failed to start. */
+    skipStart: (error: unknown) => boolean;
   },
 ) {
   const { requireMusic, log, session } = context;
@@ -454,6 +519,8 @@ export function createPlayTracks(
         setPlaybackStatus(after.status);
         maybeRefillQueue(false, true);
       }
+      // Queue events were ignored while the queue was replaced.
+      if (taken && after.newListStays) syncMusicKitQueue(instance);
       return after.newListStays;
     };
     // MusicKit still reads a station's shuffle (off) until the new queue is in.
@@ -539,21 +606,30 @@ export function createPlayTracks(
     before.cleared ??= cleared;
     const generation = session.restGeneration;
     const listToken = continuation.continuationToken();
+    const keepOrder = options.keepOrder === true;
     const sendQueue = async (options: MusicKit.QueueOptions): Promise<void> => {
-      await setProviderQueue(instance, options, () => {
-        if (!request.current()) {
-          throw new Error("Play request is no longer current.");
-        }
-        if (
-          getState().settings.explicitContent === "clean" &&
-          tracks.some((track) => track.explicit !== false)
-        ) {
-          throw new Error(
-            "Clean was enabled while the queue was being prepared. Try Play again.",
-          );
-        }
-      });
+      // MusicKit reports the old queue while it replaces it.
+      const releaseEvents = holdQueueEvents(instance);
+      try {
+        await setProviderQueue(instance, options, () => {
+          if (!request.current()) {
+            throw new Error("Play request is no longer current.");
+          }
+          if (
+            getState().settings.explicitContent === "clean" &&
+            tracks.some((track) => track.explicit !== false)
+          ) {
+            throw new Error(
+              "Clean was enabled while the queue was being prepared. Try Play again.",
+            );
+          }
+        });
+      } finally {
+        releaseEvents();
+      }
       taken = true;
+      // A held Shuffle shuffles the new queue, never the one that was kept.
+      if (!keepOrder && request.current()) endShuffleLease(instance);
     };
     /**
      * Under a content restriction MusicKit removes explicit songs from the
@@ -632,6 +708,15 @@ export function createPlayTracks(
       );
     }
     clearPlaybackError();
+    const releaseEchoes = holdStopEchoes(instance);
+    let releaseQueueEvents = (): void => {};
+    let releaseAutoplay = (): void => {};
+    /** The start is over: stops count again and Autoplay comes back. */
+    const startSettled = (): void => {
+      releaseEchoes();
+      releaseAutoplay();
+      deps.syncAutoplay(instance);
+    };
     // Inserts wait on this while the Play replaces the provider queue, so they
     // plan against the new queue instead of the one being replaced.
     try {
@@ -653,6 +738,9 @@ export function createPlayTracks(
         );
       }
       let batchStart = split.startIndex;
+      releaseQueueEvents = holdQueueEvents(instance);
+      // setQueue would wait for Autoplay and take the old station's songs.
+      releaseAutoplay = holdAutoplayOff(instance, autoplayWanted);
       setQueue([...batch], batchStart);
       // A Play starts a new collection, the whole list in the order it came,
       // unless it rebuilds the list already playing.
@@ -675,7 +763,10 @@ export function createPlayTracks(
             batch,
             async (entries) => {
               const queued = entries.map((entry) => entry.track);
-              const startWith = keptStartIndex(entries, batchStart);
+              const startWith = providerStartWith(
+                queued,
+                keptStartIndex(entries, batchStart),
+              );
               const options = { ...queueOptionsForTracks(queued), startWith };
               // Song details skip MusicKit's lookup; IDs are the fallback.
               const detailed = queueDescriptorsForTracks(queued);
@@ -769,83 +860,104 @@ export function createPlayTracks(
       // selected rather than read as already in place.
       // MusicKit can only seek a loaded song, and selecting it loads it.
       const resumeSeconds = options.resumeSeconds ?? 0;
+      releaseQueueEvents();
+      if (request.current()) syncMusicKitQueue(instance);
       const index = providerStartIndex(
         instance,
         queue,
         start,
         reconciled.moved || resumeSeconds > 0,
       );
-      if (index !== undefined && request.current()) {
-        const selected = await changeToMediaAtIndex(instance, index);
-        if (!selected) {
-          throw new Error(
-            "Selecting a song in Playing Next is not available right now.",
-          );
-        }
-        step("select");
-      }
-      // The rest of the playlist is still recorded below for a paused queue.
-      let retriedById = false;
-      try {
-        await startAudio(instance, request, options.startPaused !== true);
-      } catch (error) {
-        // MusicKit took the song details but could not start them: queue the
-        // same songs by ID once, which makes it look them up first.
-        if (!usedDetails || !request.current()) throw error;
-        log(
-          `Playback from song details failed; retrying by ID: ${errorMessage(error)}`,
-        );
-        usedDetails = false;
-        retriedById = true;
-        // By ID MusicKit looks the songs up, so one it cannot resolve is
-        // dropped (or retried by its library ID) as on the first setup.
-        const retried = await withResolvableTracks(
-          queue,
-          async (entries) => {
-            await sendQueue({
-              ...queueOptionsForTracks(entries.map((entry) => entry.track)),
-              startWith: keptStartIndex(entries, start),
-            });
-          },
-          request.current,
-        );
-        const retriedStart = keptStartIndex(retried.entries, start);
-        queue = retried.entries.map((entry) => entry.track);
-        start = retriedStart;
-        if (retried.skipped.length) {
-          log(`Skipped ${retried.skipped.length} unavailable songs.`);
-          if (request.current()) {
-            setQueue(queue, start);
-            const message = skippedMessage(retried.skipped.length);
-            if (message) reportActionError(new Error(message));
-          }
-        }
-        const reconciledRetry = reconcileRestrictedDrops(
-          instance,
-          queue,
-          start,
-        );
-        queue = reconciledRetry.queue;
-        start = reconciledRetry.start;
-        restricted ||= reconciledRetry.restricted === true;
-        if (request.current()) session.historyAnchor = queue[start];
-        // Same -1 position as the first setup when the retried start was removed.
-        const retriedIndex = reconciledRetry.moved
-          ? providerStartIndex(instance, queue, start, true)
-          : undefined;
-        if (retriedIndex !== undefined && request.current()) {
-          const selected = await changeToMediaAtIndex(instance, retriedIndex);
-          if (!selected) {
+      const skips = skipSerial();
+      let skippedStart = false;
+      const startChosen = async (chosen: number | undefined): Promise<void> => {
+        if (chosen !== undefined && request.current()) {
+          if (!(await changeToMediaAtIndex(instance, chosen))) {
             throw new Error(
               "Selecting a song in Playing Next is not available right now.",
             );
           }
           step("select");
         }
+        // Next, Previous and queue edits need not wait for the audio.
+        if (request.current()) markQueuePlaced(session);
         await startAudio(instance, request, options.startPaused !== true);
+      };
+      /** A song that cannot play is skipped, as when the queue reaches it. */
+      const skipPast = (error: unknown): void => {
+        // The user's own skip or newer Play already moved on.
+        if (!request.current()) throw error;
+        if (skipSerial() !== skips) return;
+        if (!deps.skipStart(error)) throw error;
+        skippedStart = true;
+      };
+      // The rest of the playlist is still recorded below for a paused queue.
+      let retriedById = false;
+      try {
+        await startChosen(index);
+      } catch (error) {
+        // MusicKit took the song details but could not start them: queue the
+        // same songs by ID once, which makes it look them up first.
+        if (!usedDetails || !request.current() || skipSerial() !== skips) {
+          skipPast(error);
+        } else {
+          log(
+            `Playback from song details failed; retrying by ID: ${errorMessage(error)}`,
+          );
+          usedDetails = false;
+          retriedById = true;
+          setPlaybackStatus("loading");
+          // By ID MusicKit looks the songs up, so one it cannot resolve is
+          // dropped (or retried by its library ID) as on the first setup.
+          const retried = await withResolvableTracks(
+            queue,
+            async (entries) => {
+              const queued = entries.map((entry) => entry.track);
+              await sendQueue({
+                ...queueOptionsForTracks(queued),
+                startWith: providerStartWith(
+                  queued,
+                  keptStartIndex(entries, start),
+                ),
+              });
+            },
+            request.current,
+          );
+          const retriedStart = keptStartIndex(retried.entries, start);
+          queue = retried.entries.map((entry) => entry.track);
+          start = retriedStart;
+          if (retried.skipped.length) {
+            log(`Skipped ${retried.skipped.length} unavailable songs.`);
+            if (request.current()) {
+              setQueue(queue, start);
+              const message = skippedMessage(retried.skipped.length);
+              if (message) reportActionError(new Error(message));
+            }
+          }
+          const reconciledRetry = reconcileRestrictedDrops(
+            instance,
+            queue,
+            start,
+          );
+          queue = reconciledRetry.queue;
+          start = reconciledRetry.start;
+          restricted ||= reconciledRetry.restricted === true;
+          if (request.current()) session.historyAnchor = queue[start];
+          // Same -1 position as the first setup when the retried start was removed.
+          const retriedIndex = reconciledRetry.moved
+            ? providerStartIndex(instance, queue, start, true)
+            : undefined;
+          try {
+            await startChosen(retriedIndex);
+          } catch (again) {
+            skipPast(again);
+          }
+        }
       }
+      startSettled();
       step(retriedById ? "play() after ID retry" : "play()");
-      if (resumeSeconds > 0 && request.current()) {
+      const moved = skippedStart || skipSerial() !== skips;
+      if (resumeSeconds > 0 && request.current() && !moved) {
         // A seek made while the queue was set up is the newer position.
         const seek = latestSeek();
         const target =
@@ -859,7 +971,7 @@ export function createPlayTracks(
       }
       // Labels the chosen song's collection index on the queue MusicKit now
       // holds, after its own shuffle, so a duplicate names the copy playing.
-      if (request.current()) {
+      if (request.ownsList()) {
         let choice = keepsCollection ? keptChoice : startIndex;
         if (restricted) {
           // MusicKit takes no explicit song under this restriction, so none is
@@ -887,16 +999,16 @@ export function createPlayTracks(
         setRest(rest, heldByProvider(instance, queue).at(-1));
         // The first batch is under the refill threshold; append the next
         // songs now rather than on MusicKit's next event.
-        maybeRefillQueue(false, request.current());
+        maybeRefillQueue(false, request.ownsList());
       }
       logWhenAudible(request, startedAt, steps);
-      if (request.current()) {
+      if (request.ownsList()) {
         if (replaces) await deps.listReplaced(before);
         else if (!options.sameList) deps.resumedAt(before);
       }
       // Identifies this Play's queue for later pages (`appendContinuation`);
       // undefined once a newer Play replaced it.
-      return request.current() && generation === session.restGeneration
+      return request.ownsList() && generation === session.restGeneration
         ? listToken
         : undefined;
     } catch (error) {
@@ -917,6 +1029,8 @@ export function createPlayTracks(
       throw error;
     } finally {
       releaseSave?.();
+      releaseQueueEvents();
+      startSettled();
       releaseQueueSetup();
       deps.setupDone();
     }

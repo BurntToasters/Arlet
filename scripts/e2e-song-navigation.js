@@ -225,7 +225,7 @@ export async function runSongNavigation({ page, check }) {
 
   try {
     await fixtureCall("configure", {
-      delayPaths: ["/v1/me/library/songs/nav-delayed"],
+      delayPaths: ["/songs/nav-delayed"],
     });
     await fixtureCall("setCurrentTrack", "nav-delayed");
     await waitFor(
@@ -242,7 +242,7 @@ export async function runSongNavigation({ page, check }) {
     const delayedRequests = (delayedSnapshot?.requests ?? []).filter(
       (request) =>
         String(request?.path ?? request?.url ?? request).includes(
-          "/v1/me/library/songs/nav-delayed",
+          "/songs/nav-delayed",
         ),
     );
     check(
@@ -259,13 +259,13 @@ export async function runSongNavigation({ page, check }) {
 
   try {
     await fixtureCall("configure", {
-      delayPaths: ["/v1/me/library/songs/nav-race"],
+      delayPaths: ["/songs/nav-race"],
       delayMs: 1000,
     });
     await fixtureCall("setCurrentTrack", "nav-race");
     const raceLookupStarted = await waitFor(
       page,
-      `window.__ARLET_E2E_MUSIC__.snapshot().requests.some((request) => String(request?.path ?? request?.url ?? request).includes('/v1/me/library/songs/nav-race'))`,
+      `window.__ARLET_E2E_MUSIC__.snapshot().requests.some((request) => String(request?.path ?? request?.url ?? request).includes('/songs/nav-race'))`,
       5000,
     );
     await openPlayerContextMenu(page);
@@ -321,12 +321,12 @@ export async function runSongNavigation({ page, check }) {
     );
     const mark = (await fixtureCall("snapshot")).requests.length;
     await fixtureCall("configure", {
-      rejectPaths: ["/v1/me/library/songs/nav-error"],
+      rejectPaths: ["/songs/nav-error"],
     });
     await fixtureCall("setCurrentTrack", "nav-error");
     const lookupRejected = await waitFor(
       page,
-      `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${mark}).some((request) => request.path.includes('/v1/me/library/songs/nav-error') && Boolean(request.error))`,
+      `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${mark}).some((request) => request.path.includes('/songs/nav-error') && Boolean(request.error))`,
       10_000,
     );
     // Long enough for the refusal to reach the screen if anything showed it.

@@ -231,6 +231,12 @@
           "markdownDescription": "Enables the get_log_dir command without any pre-configured scope."
         },
         {
+          "description": "Enables the is_window_shown command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-is-window-shown",
+          "markdownDescription": "Enables the is_window_shown command without any pre-configured scope."
+        },
+        {
           "description": "Enables the library_cache_clear command without any pre-configured scope.",
           "type": "string",
           "const": "allow-library-cache-clear",
@@ -399,6 +405,12 @@
           "markdownDescription": "Enables the set_window_fx command without any pre-configured scope."
         },
         {
+          "description": "Enables the start_window_drag command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-start-window-drag",
+          "markdownDescription": "Enables the start_window_drag command without any pre-configured scope."
+        },
+        {
           "description": "Enables the supports_window_fx command without any pre-configured scope.",
           "type": "string",
           "const": "allow-supports-window-fx",
@@ -469,6 +481,12 @@
           "type": "string",
           "const": "deny-get-log-dir",
           "markdownDescription": "Denies the get_log_dir command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the is_window_shown command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-is-window-shown",
+          "markdownDescription": "Denies the is_window_shown command without any pre-configured scope."
         },
         {
           "description": "Denies the library_cache_clear command without any pre-configured scope.",
@@ -637,6 +655,12 @@
           "type": "string",
           "const": "deny-set-window-fx",
           "markdownDescription": "Denies the set_window_fx command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the start_window_drag command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-start-window-drag",
+          "markdownDescription": "Denies the start_window_drag command without any pre-configured scope."
         },
         {
           "description": "Denies the supports_window_fx command without any pre-configured scope.",

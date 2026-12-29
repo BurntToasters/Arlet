@@ -3,10 +3,11 @@ import type { JSX } from "preact";
 import { useAppController, useAppRouter } from "../app/context.tsx";
 import { Artwork } from "../components/Artwork.tsx";
 import { SongRow } from "../components/SongRow.tsx";
+import { CardTitle } from "../components/SearchCards.tsx";
 import { CardActions, CardShell } from "../components/CardActions.tsx";
 import { reportActionError } from "../components/action-errors.ts";
 import type { Album, Artist, Playlist, Track } from "../domain/music.ts";
-import { itemTrack, trackContextData } from "./search-view-model.ts";
+import { itemTrack } from "./search-view-model.ts";
 
 export function TrackRow({
   track,
@@ -32,7 +33,6 @@ export function TrackRow({
       numberClassName="search-row-number"
       copyClassName="search-row-copy"
       durationClassName="search-row-duration"
-      contextData={trackContextData(track)}
     />
   );
 }
@@ -76,12 +76,17 @@ export function ResourceCard({
         <Artwork
           track={track}
           size="lg"
-          alt={`${title} artwork`}
+          alt=""
           className="home-discovery-art"
         />
         {track.artwork ? null : <Icon aria-hidden="true" />}
         <span className="home-discovery-copy">
-          <strong title={title}>{title}</strong>
+          <CardTitle
+            title={title}
+            explicit={
+              kind === "album" && "explicit" in item && item.explicit === true
+            }
+          />
           <small>{track.artistName}</small>
         </span>
         <span className="home-discovery-source">

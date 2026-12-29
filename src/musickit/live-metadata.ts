@@ -57,13 +57,14 @@ function readText(value: unknown): string {
 }
 
 /**
- * Reads title and artist from a timed-metadata event. The payload shape is
- * not fixed across MusicKit releases, so the nested `timedMetadata` or
- * `metadata` object is preferred and the event itself is the fallback.
+ * Reads title and artist from a timed-metadata event. MusicKit publishes its
+ * TimedMetadata object bare, with the artist in `performer`, and publishes
+ * nothing when the current cue ends.
  */
 export function liveMetadataFromEvent(
-  event: Record<string, unknown>,
+  event: Record<string, unknown> | undefined,
 ): LiveMetadata | undefined {
+  if (!event) return undefined;
   for (const candidate of [event.timedMetadata, event.metadata, event]) {
     if (typeof candidate === "string") {
       const title = readText(candidate);
@@ -73,7 +74,9 @@ export function liveMetadataFromEvent(
     const record = asRecord(candidate);
     if (!record) continue;
     const title = readText(record.title ?? record.name ?? record.songName);
-    const artist = readText(record.artist ?? record.artistName);
+    const artist = readText(
+      record.performer ?? record.artist ?? record.artistName,
+    );
     if (title || artist) return { title, artist };
   }
   return undefined;

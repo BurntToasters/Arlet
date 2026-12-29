@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 
-/* Temporary stable-Cargo fallback. Remove after supported stable Cargo ships
- * global minimum publish age; then restore direct `cargo update` call sites. */
+/* `cargo update` with extra checks. Cargo itself holds back versions younger than
+ * the age in .cargo/config.toml. This adds the Git source and registry checks, a
+ * second age check against the crates.io index, and an atomic lock file install. */
 
-import { execFile, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import console from "node:console";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
   copyFileSync,
-  cpSync,
   existsSync,
   fsyncSync,
-  lstatSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -23,13 +22,10 @@ import {
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { createServer } from "node:http";
-import { URL } from "node:url";
-import { promisify } from "node:util";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
 
-export const CARGO_SAFE_UPDATE_POLICY_VERSION = 5;
-export const CARGO_SAFE_UPDATE_VERSION = 5;
+export const CARGO_SAFE_UPDATE_POLICY_VERSION = 6;
+export const CARGO_SAFE_UPDATE_VERSION = 6;
 export const MIN_PUBLISH_AGE_MS = 72 * 60 * 60 * 1000;
 const CRATES_IO_INDEX = "https://index.crates.io";
 const CRATES_IO_REGISTRY_SOURCES = new Set([
@@ -37,16 +33,6 @@ const CRATES_IO_REGISTRY_SOURCES = new Set([
   "registry+sparse+https://index.crates.io",
   "registry+sparse+https://index.crates.io/",
 ]);
-const execFileAsync = promisify(execFile);
-const IGNORED_COPY_DIRECTORIES = new Set([
-  ".git",
-  "node_modules",
-  "target",
-  "dist",
-  "release",
-  "coverage",
-]);
-
 export function parseArguments(argv) {
   const cargoArgs = [];
   const allowYoung = [];
@@ -154,33 +140,6 @@ function run(command, args, { cwd = process.cwd(), env = process.env } = {}) {
   return result;
 }
 
-async function runAsync(
-  command,
-  args,
-  { cwd = process.cwd(), env = process.env } = {},
-) {
-  try {
-    return await execFileAsync(command, args, {
-      cwd,
-      env,
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-      shell: false,
-    });
-  } catch (error) {
-    const detail = [error.stdout, error.stderr]
-      .filter(Boolean)
-      .join("\n")
-      .trim();
-    throw new Error(
-      `${command} ${args.join(" ")} failed${detail ? `\n${detail}` : ""}`,
-      {
-        cause: error,
-      },
-    );
-  }
-}
-
 function cargoMetadata(cargoArgs, cwd, env) {
   const result = run(
     "cargo",
@@ -252,15 +211,6 @@ function packageOverride(set, pkg, value) {
   return set.has(`${pkg.name}@${value}`);
 }
 
-export function cargoSupportsTemporaryLockfile(env = process.env) {
-  const version = run("cargo", ["--version"], { env }).stdout;
-  const match = version.match(/cargo\s+(\d+)\.(\d+)/i);
-  if (!match) return false;
-  const major = Number(match[1]);
-  const minor = Number(match[2]);
-  return major > 1 || (major === 1 && minor >= 97);
-}
-
 // P1: Authoritative workspace root via `cargo locate-project --workspace`.
 // Fails closed if Cargo cannot determine the workspace root.
 // Do NOT fall back silently to dirname(manifest) for ambiguous workspaces.
@@ -292,115 +242,16 @@ export function locateWorkspaceRoot(
   return path.dirname(path.resolve(workspaceManifest));
 }
 
-// Kept for backward compatibility and for unit tests that construct synthetic workspaces.
-// Production flow uses locateWorkspaceRoot() exclusively.
-export function findWorkspaceRoot(manifest) {
-  let directory = path.dirname(path.resolve(manifest));
-  let outermostWorkspace = null;
-  while (true) {
-    const candidateToml = path.join(directory, "Cargo.toml");
-    if (existsSync(candidateToml)) {
-      try {
-        const contents = readFileSync(candidateToml, "utf8");
-        if (/^\[workspace\]/m.test(contents)) {
-          outermostWorkspace = directory;
-        }
-      } catch {
-        // ignore read errors
-      }
-    }
-    const parent = path.dirname(directory);
-    if (parent === directory) break;
-    directory = parent;
-  }
-  if (outermostWorkspace !== null) return outermostWorkspace;
-  return path.dirname(path.resolve(manifest));
-}
-
-function copyWorkspace(sourceRoot, destinationRoot) {
-  cpSync(sourceRoot, destinationRoot, {
-    recursive: true,
-    filter(source) {
-      const relative = path.relative(sourceRoot, source);
-      if (!relative) return true;
-      const first = relative.split(path.sep)[0];
-      if (IGNORED_COPY_DIRECTORIES.has(first)) return false;
-      try {
-        return !lstatSync(source).isSymbolicLink();
-      } catch {
-        return false;
-      }
-    },
-  });
-}
-
-function rewriteManifestArguments(
-  cargoArgs,
-  originalCwd,
-  copiedRoot,
-  sourceRoot,
-) {
-  const rewritten = [...cargoArgs];
-  for (let index = 0; index < rewritten.length; index += 1) {
-    if (rewritten[index] === "--manifest-path") {
-      const original = path.resolve(originalCwd, rewritten[index + 1]);
-      rewritten[index + 1] = path.join(
-        copiedRoot,
-        path.relative(sourceRoot, original),
-      );
-    } else if (rewritten[index].startsWith("--manifest-path=")) {
-      const original = path.resolve(
-        originalCwd,
-        rewritten[index].slice("--manifest-path=".length),
-      );
-      rewritten[index] =
-        `--manifest-path=${path.join(copiedRoot, path.relative(sourceRoot, original))}`;
-    }
-  }
-  return rewritten;
-}
-
-export function prepareCandidate({
-  cargoArgs,
-  cwd,
-  realLock,
-  baselineMetadata,
-  tempRoot,
-  workspaceRoot,
-  cargoEnv = process.env,
-}) {
-  const useTemporaryLockfile = cargoSupportsTemporaryLockfile(cargoEnv);
-  const dryArgs = cargoArgs.filter(
-    (argument) => argument !== "--dry" && argument !== "--dry-run",
-  );
-  if (useTemporaryLockfile) {
-    const candidateLock = path.join(tempRoot, "Cargo.lock");
-    if (realLock && existsSync(realLock)) {
-      copyFileSync(realLock, candidateLock);
-    }
-    // IMPORTANT: if no existing lockfile, leave candidateLock NONEXISTENT!
-    return {
-      args: dryArgs,
-      cwd,
-      env: { ...cargoEnv, CARGO_RESOLVER_LOCKFILE_PATH: candidateLock },
-      candidateLock,
-      copiedWorkspace: false,
-    };
-  }
-
-  // Fallback for Cargo < 1.97: copy entire workspace
-  const sourceRoot =
-    workspaceRoot ??
-    baselineMetadata?.workspace_root ??
-    path.dirname(manifestPath(cargoArgs, cwd));
-  const copiedRoot = path.join(tempRoot, "workspace");
-  copyWorkspace(sourceRoot, copiedRoot);
+/** The environment for `cargo update`. The candidate goes to a temporary lock file. */
+export function updateEnvironment(overrides, candidateLock, env = process.env) {
   return {
-    args: rewriteManifestArguments(dryArgs, cwd, copiedRoot, sourceRoot),
-    cwd: copiedRoot,
-    env: cargoEnv,
-    candidateLock: path.join(copiedRoot, "Cargo.lock"),
-    copiedWorkspace: true,
+    ...env,
+    CARGO_RESOLVER_LOCKFILE_PATH: candidateLock,
+    CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE: "3 days",
+    // Cargo has no per-crate exception, so an override lets the whole run pick
+    // young versions; validateCandidate refuses every one that was not named.
+    CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE:
+      overrides.allowYoung.size > 0 ? "allow" : "deny",
   };
 }
 
@@ -413,121 +264,6 @@ function registryIndexBase(source) {
 
 function isCratesIoRegistry(source) {
   return CRATES_IO_REGISTRY_SOURCES.has(source);
-}
-
-export function filterRegistryIndex(
-  body,
-  baseline,
-  overrides,
-  now = Date.now(),
-) {
-  const baselineVersions = new Set(
-    baseline
-      .filter((pkg) => isCratesIoRegistry(pkg.source))
-      .map((pkg) => `${pkg.name}@${pkg.version}`),
-  );
-  const filtered = [];
-
-  for (const line of body.split(/\r?\n/u)) {
-    if (!line.trim()) continue;
-    let record;
-    try {
-      record = JSON.parse(line);
-    } catch (error) {
-      throw new Error("crates.io index returned malformed JSON", {
-        cause: error,
-      });
-    }
-
-    const key = `${record.name}@${record.vers}`;
-    const published = parsePublishTime(record.pubtime);
-    if (
-      baselineVersions.has(key) ||
-      overrides.allowYoung.has(key) ||
-      isPublishAgeAllowed(published, now)
-    ) {
-      filtered.push(line);
-    }
-  }
-
-  return filtered.length > 0 ? `${filtered.join("\n")}\n` : "";
-}
-
-async function startCratesIoAgeFilter({
-  baseline,
-  overrides,
-  tempRoot,
-  now = Date.now(),
-}) {
-  const server = createServer(async (request, response) => {
-    try {
-      if (request.method !== "GET" && request.method !== "HEAD") {
-        response.writeHead(405).end();
-        return;
-      }
-
-      const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
-      const upstreamUrl = `${CRATES_IO_INDEX}${pathname}`;
-      const upstream = await globalThis.fetch(upstreamUrl, {
-        headers: { accept: "application/json" },
-        signal: globalThis.AbortSignal.timeout(30_000),
-      });
-      const upstreamBody = await upstream.text();
-      if (!upstream.ok) {
-        response.writeHead(upstream.status, { "content-type": "text/plain" });
-        response.end(request.method === "HEAD" ? undefined : upstreamBody);
-        return;
-      }
-
-      const body =
-        pathname === "/config.json"
-          ? upstreamBody
-          : filterRegistryIndex(upstreamBody, baseline, overrides, now);
-      response.writeHead(200, {
-        "content-type": upstream.headers.get("content-type") ?? "text/plain",
-        "cache-control": "no-store",
-      });
-      response.end(request.method === "HEAD" ? undefined : body);
-    } catch (error) {
-      response.writeHead(502, { "content-type": "text/plain" });
-      response.end(
-        `cargo-safe-update registry filter failed: ${error.message}`,
-      );
-    }
-  });
-
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve(undefined));
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    throw new Error("Unable to start local crates.io age filter");
-  }
-
-  const configPath = path.join(tempRoot, "cargo-age-filter.toml");
-  writeFileSync(
-    configPath,
-    [
-      "[source.crates-io]",
-      'replace-with = "cargo-safe-age-filter"',
-      "",
-      "[source.cargo-safe-age-filter]",
-      `registry = "sparse+http://127.0.0.1:${address.port}/"`,
-      "",
-    ].join("\n"),
-  );
-
-  return {
-    cargoArgs: ["--config", configPath],
-    async close() {
-      await new Promise((resolve) => {
-        server.close(resolve);
-        server.closeAllConnections?.();
-      });
-    },
-  };
 }
 
 async function readRegistryRecord(pkg) {
@@ -856,15 +592,11 @@ async function main() {
     throw new Error(`Cargo manifest not found: ${manifest}`);
 
   const tempRoot = mkdtempSync(path.join(os.tmpdir(), "cargo-safe-update-"));
-  const cargoEnv = {
-    ...process.env,
-    CARGO_HOME: path.join(tempRoot, "cargo-home"),
-  };
   let releaseUpdateLock;
 
   try {
-    // Use Cargo's authoritative workspace root determination inside isolated Cargo state.
-    const workspaceRoot = locateWorkspaceRoot(manifest, cwd, cargoEnv);
+    // Use Cargo's authoritative workspace root determination.
+    const workspaceRoot = locateWorkspaceRoot(manifest, cwd);
     releaseUpdateLock = acquireUpdateLock(workspaceRoot);
     const destinationLock = path.join(workspaceRoot, "Cargo.lock");
     const originalLock = {
@@ -872,44 +604,26 @@ async function main() {
       existed: existsSync(destinationLock),
       bytes: existsSync(destinationLock) ? readFileSync(destinationLock) : null,
     };
-    const baselineMetadata = originalLock.existed
-      ? cargoMetadata(parsed.cargoArgs, cwd, cargoEnv)
-      : null;
-    const baseline = baselineMetadata ? selectedPackages(baselineMetadata) : [];
+    const baseline = originalLock.existed
+      ? selectedPackages(cargoMetadata(parsed.cargoArgs, cwd, process.env))
+      : [];
 
-    const candidate = prepareCandidate({
-      cargoArgs: parsed.cargoArgs,
-      cwd,
-      realLock: originalLock.existed ? originalLock.path : null,
-      baselineMetadata,
-      tempRoot,
-      workspaceRoot,
-      cargoEnv,
-    });
+    // Without a lock file to copy, the candidate must not exist yet.
+    const candidateLock = path.join(tempRoot, "Cargo.lock");
+    if (originalLock.existed) copyFileSync(destinationLock, candidateLock);
+    const args = parsed.cargoArgs.filter(
+      (argument) => argument !== "--dry" && argument !== "--dry-run",
+    );
+    const env = updateEnvironment(parsed, candidateLock);
 
-    let updateResult;
-    const ageFilter = await startCratesIoAgeFilter({
-      baseline,
-      overrides: parsed,
-      tempRoot,
-    });
     try {
-      updateResult = await runAsync(
-        "cargo",
-        ["update", ...ageFilter.cargoArgs, ...candidate.args],
-        {
-          cwd: candidate.cwd,
-          env: candidate.env,
-        },
-      );
+      const updateResult = run("cargo", ["update", ...args], { cwd, env });
+      if (updateResult.stdout) process.stdout.write(updateResult.stdout);
+      if (updateResult.stderr) process.stderr.write(updateResult.stderr);
     } catch (error) {
       restoreRealLock(originalLock.path, originalLock);
       throw error;
-    } finally {
-      await ageFilter.close();
     }
-    if (updateResult.stdout) process.stdout.write(updateResult.stdout);
-    if (updateResult.stderr) process.stderr.write(updateResult.stderr);
 
     // Verify real workspace lock was not created or modified before approval
     if (!originalLock.existed) {
@@ -929,12 +643,7 @@ async function main() {
       }
     }
 
-    const candidateMetadata = cargoMetadata(
-      candidate.args,
-      candidate.cwd,
-      candidate.env,
-    );
-    const candidateLock = candidate.candidateLock;
+    const candidateMetadata = cargoMetadata(args, cwd, env);
     if (!existsSync(candidateLock)) {
       throw new Error(`Candidate Cargo.lock not found: ${candidateLock}`);
     }
@@ -962,13 +671,7 @@ async function main() {
       return;
     }
 
-    installValidatedLock(
-      candidateLock,
-      originalLock,
-      parsed.cargoArgs,
-      cwd,
-      cargoEnv,
-    );
+    installValidatedLock(candidateLock, originalLock, parsed.cargoArgs, cwd);
     console.log(`Validated Cargo.lock installed: ${originalLock.path}`);
     if (parsed.reason)
       console.log(`Emergency override reason: ${parsed.reason}`);
@@ -985,6 +688,11 @@ const isMainModule = process.argv[1] && isDirectExecutionOf(import.meta.url);
 if (isMainModule) {
   main().catch((error) => {
     console.error(`cargo-safe-update: ${error.message}`);
+    if (process.env.npm_lifecycle_event === "u") {
+      console.error(
+        "cargo-safe-update: package-lock.json was already updated; only the Cargo half failed.",
+      );
+    }
     process.exitCode = 1;
   });
 }

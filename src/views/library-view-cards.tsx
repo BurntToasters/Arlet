@@ -1,6 +1,6 @@
 import { Album as AlbumIcon, ListMusic, UserRound } from "lucide-preact";
 import type { JSX } from "preact";
-import { useAppController } from "../app/context.tsx";
+import { useAppController, useAppSelector } from "../app/context.tsx";
 import { Artwork } from "../components/Artwork.tsx";
 import { CardActions, CardShell } from "../components/CardActions.tsx";
 import {
@@ -8,6 +8,7 @@ import {
   editInAppleMusicAttribute,
 } from "../components/context-target.ts";
 import { SongRow } from "../components/SongRow.tsx";
+import { CardTitle } from "../components/SearchCards.tsx";
 import type { Track } from "../domain/music.ts";
 import { resourceSource } from "./detail-context.ts";
 import { toTrack, type ResourceLike } from "./library-view-convert.ts";
@@ -55,7 +56,7 @@ export function LibraryTrackRow({
       numberClassName="library-row-number"
       copyClassName="library-row-copy"
       durationClassName="library-row-duration"
-      contextData={{ ...contextData(resource, "track"), ...collectionContext }}
+      contextData={collectionContext}
       discTrackNumbers={discTrackNumbers}
       selected={selected}
       onSelect={onSelect ? (event) => onSelect(event, index) : undefined}
@@ -88,8 +89,13 @@ export function ResourceCard({
   const Icon =
     kind === "album" ? AlbumIcon : kind === "artist" ? UserRound : ListMusic;
   const trackLike = toTrack(resource);
+  // The saved copy shown while MusicKit starts is for reading only.
+  const savedOnly = useAppSelector(
+    (state) =>
+      state.library.savedCopy === true && state.auth.status !== "authorized",
+  );
   // Artists have no collection playback, so only albums and playlists get Play.
-  const collectionKind = kind === "artist" ? undefined : kind;
+  const collectionKind = kind === "artist" || savedOnly ? undefined : kind;
   return (
     <CardShell
       listItem={listItem}
@@ -116,12 +122,15 @@ export function ResourceCard({
           <Artwork
             track={trackLike}
             size="lg"
-            alt={`${resource.title} artwork`}
+            alt=""
             className="library-card-art"
           />
         )}
         <span className="library-card-copy">
-          <strong title={resource.title}>{resource.title}</strong>
+          <CardTitle
+            title={resource.title}
+            explicit={kind === "album" && resource.explicit === true}
+          />
           <small title={resource.artistName}>
             {resource.artistName ?? KIND_LABELS[kind]}
           </small>

@@ -115,6 +115,34 @@ function normalizeOptions(
   };
 }
 
+/**
+ * Apple may send no added date for songs, and sorting by one would then do
+ * nothing. Until songs are loaded, every sort is offered.
+ */
+export function capabilitiesForItems(
+  section: LibrarySection,
+  items: readonly { dateAdded?: string }[],
+): LibraryViewCapabilities | undefined {
+  const capabilities = libraryViewCapabilities(section);
+  const undated =
+    section === "songs" &&
+    items.length > 0 &&
+    !items.some((item) => item.dateAdded);
+  return capabilities && undated
+    ? { ...capabilities, sorts: TITLE_SORTS }
+    : capabilities;
+}
+
+/** A saved sort the list cannot use shows as the default, and stays saved. */
+export function offeredOptions(
+  options: LibraryViewOptions,
+  capabilities: LibraryViewCapabilities | undefined,
+): LibraryViewOptions {
+  return !capabilities || capabilities.sorts.includes(options.sort)
+    ? options
+    : { ...options, sort: defaultViewOptions.sort };
+}
+
 export function loadViewOptions(section: LibrarySection): LibraryViewOptions {
   const capabilities = libraryViewCapabilities(section);
   if (!capabilities) return { ...defaultViewOptions };
@@ -156,12 +184,10 @@ function addedTime(item: SortableItem): number | undefined {
 }
 
 function compareAdded(
-  left: SortableItem,
-  right: SortableItem,
+  leftTime: number | undefined,
+  rightTime: number | undefined,
   direction: 1 | -1,
 ): number {
-  const leftTime = addedTime(left);
-  const rightTime = addedTime(right);
   if (leftTime === undefined || rightTime === undefined) {
     // Undated items go last in both directions.
     if (leftTime === rightTime) return 0;
@@ -170,24 +196,12 @@ function compareAdded(
   return direction * (leftTime - rightTime);
 }
 
-export function compareItems(
-  left: SortableItem,
-  right: SortableItem,
-  sort: LibrarySort,
-): number {
-  switch (sort) {
-    case "title-asc":
-      return collator.compare(left.title, right.title);
-    case "title-desc":
-      return collator.compare(right.title, left.title);
-    case "added-desc":
-      return compareAdded(left, right, -1);
-    case "added-asc":
-      return compareAdded(left, right, 1);
-    default:
-      return 0;
-  }
-}
+/** Quotation marks, and an article after them, do not count when sorting. */
+const IGNORED_START =
+  /^["'\u2018\u2019\u201a\u201c\u201d\u201e\u00ab\u00bb\s]*(?:(?:the|an|a)\s+(?=\S))?["'\u2018\u2019\u201c\u201d]*/iu;
+
+const titleKey = (title: string): string =>
+  title.replace(IGNORED_START, "") || title;
 
 /** Returns a new array. Items that compare equal keep their original order. */
 export function sortItems<T extends SortableItem>(
@@ -195,17 +209,43 @@ export function sortItems<T extends SortableItem>(
   sort: LibrarySort,
 ): T[] {
   if (sort === "default") return [...items];
-  return [...items].sort((left, right) => compareItems(left, right, sort));
+  // Each key is worked out once, not at every comparison.
+  if (sort === "title-asc" || sort === "title-desc") {
+    const direction = sort === "title-asc" ? 1 : -1;
+    return items
+      .map((item) => ({ item, key: titleKey(item.title) }))
+      .sort(
+        (left, right) =>
+          direction *
+          (collator.compare(left.key, right.key) ||
+            collator.compare(left.item.title, right.item.title)),
+      )
+      .map(({ item }) => item);
+  }
+  const direction = sort === "added-asc" ? 1 : -1;
+  return items
+    .map((item) => ({ item, time: addedTime(item) }))
+    .sort((left, right) => compareAdded(left.time, right.time, direction))
+    .map(({ item }) => item);
 }
 
-/** Letters NFD cannot split, and the apostrophes a keyboard does not type. */
+/** Letters NFD cannot split, and the quote marks a keyboard does not type. */
 const FOLDED_CHARACTERS: Readonly<Record<string, string>> = {
   ø: "o",
   ł: "l",
   ß: "ss",
+  æ: "ae",
+  œ: "oe",
+  đ: "d",
+  ð: "d",
+  þ: "th",
+  ı: "i",
   "\u2018": "'",
   "\u2019": "'",
   "\u02bc": "'",
+  "\u201c": '"',
+  "\u201d": '"',
+  "\u201e": '"',
 };
 
 /** Lowercase, with accents removed, so "Beyonce" matches "Beyoncé". */
@@ -215,7 +255,7 @@ export function foldText(value: string): string {
     .normalize("NFD")
     .replace(/\p{M}/gu, "")
     .replace(
-      /[øłß\u2018\u2019\u02bc]/gu,
+      /[øłßæœđðþı\u2018\u2019\u02bc\u201c\u201d\u201e]/gu,
       (character) => FOLDED_CHARACTERS[character] ?? character,
     );
 }
@@ -226,13 +266,19 @@ export interface SearchableItem {
   albumTitle?: string;
 }
 
-/** An empty query matches everything. */
-export function matchesText(item: SearchableItem, text: string): boolean {
-  const query = foldText(text.trim());
-  if (!query) return true;
-  return [item.title, item.artistName, item.albumTitle].some(
-    (value) => value !== undefined && foldText(value).includes(query),
-  );
+/**
+ * A test for one query: every word of it, in any of the item's names. An empty
+ * query matches everything.
+ */
+export function textMatcher(text: string): (item: SearchableItem) => boolean {
+  const words = foldText(text).split(/\s+/u).filter(Boolean);
+  if (words.length === 0) return () => true;
+  return (item) => {
+    const names = [item.title, item.artistName, item.albumTitle].map((value) =>
+      foldText(value ?? ""),
+    );
+    return words.every((word) => names.some((name) => name.includes(word)));
+  };
 }
 
 export function matchesContent(

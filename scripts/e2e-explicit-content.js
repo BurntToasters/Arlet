@@ -306,6 +306,74 @@ async function countTransitions(page, type, reason) {
   ).length;
 }
 
+/** Re-reads playlist-1 (Ctrl+R) and waits for its second page, song-e and -f. */
+async function reloadPlaylist(page) {
+  await page.evaluate("location.hash = " + q(PLAYLIST_HASH) + "; return true;");
+  const onPlaylist = await waitFor(
+    page,
+    `document.querySelector("h1")?.textContent.trim() === ${q(PLAYLIST_NAME)}`,
+  );
+  if (!onPlaylist) return false;
+  const since = (await snapshot(page)).requests.length;
+  await page.evaluate(`
+    window.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "r",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    }));
+    return true;
+  `);
+  const answered = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.includes("/playlists/playlist-1/tracks?offset=4") && item.completedAt)`,
+  );
+  // The rows take the new ratings on the next render.
+  await sleep(500);
+  return answered;
+}
+
+// A song Apple gives no rating is not known to be clean, so Clean skips it.
+// song-e is rated "clean" above; here it loses that rating, while song-f gains
+// one to show the playlist was read again. The click is on song-a, so the queue
+// covers both.
+async function checkCleanSkipsUnrated(page, check) {
+  await chooseExplicit(page, "auto");
+  await fixtureCall(page, "configure", [
+    {
+      cleanSongIds: ["song-a", PLAYLIST_LAST_ID],
+      unratedIds: [PLAYLIST_CLEAN_ID],
+    },
+  ]);
+  const reloaded = await reloadPlaylist(page);
+  const chosen = await chooseExplicit(page, "clean");
+  const before = await countTransitions(page, "setQueue");
+  const clicked = await clickTrackRow(page, "song-a");
+  const queued = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().transitions.filter((item) => item.type === "setQueue").length > ${before}`,
+  );
+  const queue = await latestSetQueue(page);
+  check(
+    "Clean skips a song with no content rating",
+    reloaded &&
+      chosen &&
+      clicked &&
+      queued &&
+      queue?.ids?.includes("song-a") &&
+      queue?.ids?.includes(PLAYLIST_LAST_ID) &&
+      !queue?.ids?.includes(PLAYLIST_CLEAN_ID) &&
+      !queue?.ids?.includes(DUPLICATE_ID),
+    { reloaded, chosen, clicked, queued, queue },
+  );
+  await chooseExplicit(page, "auto");
+  await fixtureCall(page, "configure", [
+    { cleanSongIds: ["song-a"], unratedIds: [] },
+  ]);
+  await reloadPlaylist(page);
+  await chooseExplicit(page, "clean");
+}
+
 /** Records arlet:action-notice and arlet:action-error details until stopActionWatch. */
 function startActionWatch(page) {
   return page.evaluate(`
@@ -825,6 +893,8 @@ export async function runExplicitContent({ page, check }) {
       rejectedEquivalents,
     },
   );
+
+  await checkCleanSkipsUnrated(page, check);
 
   const final = await snapshot(page);
   check(

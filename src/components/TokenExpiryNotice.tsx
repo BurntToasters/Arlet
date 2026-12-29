@@ -2,10 +2,12 @@ import { CircleAlert, X } from "lucide-preact";
 import type { JSX } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { useAppSlices } from "../app/context.tsx";
-import { isDeveloperTokenExpired } from "../app/session-health.ts";
-import { reloadAfterDownload } from "../app/controller-support.ts";
+import {
+  isDeveloperTokenExpired,
+  TOKEN_EXPIRY_WARNING_DAYS,
+} from "../app/session-health.ts";
+import { reconnect } from "./OfflineBanner.tsx";
 
-export const TOKEN_EXPIRY_WARNING_DAYS = 14;
 const DAY_MS = 86_400_000;
 const WARNING_MS = TOKEN_EXPIRY_WARNING_DAYS * DAY_MS;
 /** Longest single timer; the warning start is often days away. */
@@ -40,7 +42,7 @@ function nextBoundaryAt(
 export function TokenExpiryNotice({
   now = Date.now,
   isDevelopment = import.meta.env.DEV,
-  reload = reloadAfterDownload,
+  reload = reconnect,
 }: {
   now?: () => number;
   isDevelopment?: boolean;

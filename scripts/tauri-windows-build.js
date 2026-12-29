@@ -7,14 +7,15 @@
 //   node scripts/tauri-windows-build.js --target <triple> --bundles nsis
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   assertStableReleaseOverridesAllowed,
   WINDOWS_SIGNING_ENV,
 } from "./release-policy.cjs";
-import { safeChildEnv, updaterSignerEnv } from "./safe-child-env.cjs";
+import { bundleSigningEnv, safeChildEnv } from "./safe-child-env.cjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(scriptDir, "..");
@@ -72,16 +73,40 @@ if (!/^[a-z0-9,-]+$/i.test(bundles)) {
   throw new Error(`Invalid --bundles value "${bundles}".`);
 }
 
-// Every build.rs and proc-macro in the dependency tree can read the environment. Only
-// what signing needs gets through: the updater key, and Azure's values when code signing
-// is on, because `tauri build` runs both signers itself.
-function buildEnv() {
-  const env = updaterSignerEnv();
-  if (skipSigning) return env;
-  for (const [name, value] of Object.entries(process.env)) {
-    if (/^AZURE_/i.test(name)) env[name] = value;
-  }
+// Compiling gets no secret: every build.rs, proc-macro and Vite plugin in the
+// dependency tree can read the environment. Rust also stores full source paths for
+// panic messages, so the local ones are replaced.
+function compileEnv() {
+  const env = safeChildEnv();
+  const existing =
+    env.CARGO_ENCODED_RUSTFLAGS !== undefined
+      ? env.CARGO_ENCODED_RUSTFLAGS.split("\x1f")
+      : String(env.RUSTFLAGS ?? "").split(/\s+/);
+  const home = os.homedir();
+  const remaps = [
+    [home, "home"],
+    [env.CARGO_HOME?.trim() || path.join(home, ".cargo"), "cargo"],
+    [root, "arlet"],
+  ].map(([from, to]) => `--remap-path-prefix=${from}=${to}`);
+  env.CARGO_ENCODED_RUSTFLAGS = [...existing.filter(Boolean), ...remaps].join(
+    "\x1f",
+  );
   return env;
+}
+
+// A warning only: a dependency can still embed a path through env!().
+function warnAboutLocalPaths(releaseDir) {
+  if (!existsSync(releaseDir)) return;
+  const home = Buffer.from(os.homedir()).toString("latin1").toLowerCase();
+  for (const name of readdirSync(releaseDir)) {
+    if (!name.toLowerCase().endsWith(".exe")) continue;
+    const bytes = readFileSync(path.join(releaseDir, name), "latin1");
+    if (bytes.toLowerCase().includes(home)) {
+      console.warn(
+        `[tauri-windows-build] WARNING: ${name} still contains this machine's profile path.`,
+      );
+    }
+  }
 }
 
 // Tauri uses the directory holding makensis.exe as the NSIS resource root.
@@ -134,7 +159,7 @@ function run(cmd, cmdArgs, options = {}) {
   const result = spawnSync(cmd, cmdArgs, {
     cwd: root,
     stdio: "inherit",
-    env: buildEnv(),
+    env: bundleSigningEnv(),
     // Node refuses to spawn .cmd shims without a shell (CVE-2024-27980).
     shell: process.platform === "win32" && /\.cmd$/i.test(cmd),
     ...options,
@@ -156,31 +181,28 @@ function powershell(script, scriptArgs = []) {
   ]);
 }
 
-// Build via the Tauri CLI so tauri.conf.json remains the bundle authority.
+// Build via the Tauri CLI so tauri.conf.json remains the bundle authority. Compiling
+// and bundling are separate runs, so that only the second one holds the keys.
 const tauri = process.platform === "win32" ? "npx.cmd" : "npx";
-const tauriEnv = buildEnv();
+run(
+  tauri,
+  ["tauri", "build", "--no-bundle", "--target", target, "--", "--locked"],
+  { env: compileEnv() },
+);
+warnAboutLocalPaths(path.join(root, "src-tauri", "target", target, "release"));
+
+const bundleEnv = bundleSigningEnv();
 const nsisPath = correctedNsisPath();
 if (nsisPath) {
   const key =
-    Object.keys(tauriEnv).find((name) => name.toLowerCase() === "nsis_path") ??
+    Object.keys(bundleEnv).find((name) => name.toLowerCase() === "nsis_path") ??
     "NSIS_PATH";
-  tauriEnv[key] = nsisPath;
+  bundleEnv[key] = nsisPath;
   console.log(`[tauri-windows-build] Using NSIS root: ${nsisPath}`);
 }
-run(
-  tauri,
-  [
-    "tauri",
-    "build",
-    "--target",
-    target,
-    "--bundles",
-    bundles,
-    "--",
-    "--locked",
-  ],
-  { env: tauriEnv },
-);
+run(tauri, ["tauri", "bundle", "--target", target, "--bundles", bundles], {
+  env: bundleEnv,
+});
 
 // Sign the produced installer + binaries, then verify.
 if (!skipSigning) {

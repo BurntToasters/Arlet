@@ -26,6 +26,26 @@ export interface SearchTileProps {
   featured?: boolean;
 }
 
+/** A card's title line, with the "E" mark beside it so a long title is cut first. */
+export function CardTitle({
+  title,
+  explicit,
+}: {
+  title: string;
+  explicit?: boolean;
+}): JSX.Element {
+  const name = <strong title={title}>{title}</strong>;
+  if (!explicit) return name;
+  return (
+    <span className="card-title-row">
+      {name}
+      <span className="explicit-badge" role="img" aria-label="Explicit">
+        E
+      </span>
+    </span>
+  );
+}
+
 /**
  * Card for a search result that has no album-style tile: the top result,
  * stations, and curators. Rows stay in the Play/More pattern of CardShell.
@@ -49,15 +69,21 @@ export function SearchTile({
       <ArtworkImage
         track={{ title, artistName: subtitle, artwork }}
         size={featured ? "xl" : "lg"}
-        alt={`${title} artwork`}
+        alt=""
         className="search-tile-art"
       />
       <span className="search-tile-copy">
         <small className="search-tile-kind">{kindLabel}</small>
-        <strong title={title}>{title}</strong>
+        <CardTitle
+          title={title}
+          explicit={
+            contextData?.["data-context-kind"] === "album" &&
+            contextData["data-context-explicit"] === "true"
+          }
+        />
         {/* A result with no artist or curator would name its type twice. */}
         {subtitle.toLowerCase() === kindLabel.toLowerCase() ? null : (
-          <small>{subtitle}</small>
+          <small title={subtitle}>{subtitle}</small>
         )}
       </span>
     </>

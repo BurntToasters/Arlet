@@ -1,7 +1,8 @@
 #!/bin/sh
-# Shared by commit-msg and prepare-commit-msg. Strips Co-authored-by trailers
-# that include an email so GitHub does not add extra contributors. Prefix the
-# email with `!` to keep a human co-author (`<!you@example.com>`).
+# Run by commit-msg only: a second pass would remove the lines the first one kept.
+# Strips Co-authored-by trailers that include an email so GitHub does not add extra
+# contributors. Prefix the email with `!` to keep a human co-author
+# (`<!you@example.com>`).
 # Bypass with: git commit --no-verify
 
 set -e

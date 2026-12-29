@@ -61,7 +61,10 @@ const OVERFLOW_PROBE = `
 /*
  * Window chrome and sidebar. Failure modes: the rail search icon is dead; at
  * 500px title bar controls are gone or overlap; a press without movement
- * starts a native drag; the snap overlay keeps an old scale.
+ * starts a native drag; a drag starts with the button already up, after which
+ * Windows ignores every later one; the maximize button looks the same when the
+ * window is maximized; the connection popover stays open after Tab; the snap
+ * overlay keeps an old scale.
  */
 
 async function withViewport(page, width, height, body, scale = 1) {
@@ -221,10 +224,12 @@ async function checkNarrowTitlebar(page, check) {
 }
 
 async function checkWindowDrag(page, check) {
-  const DRAG = "plugin:window|start_dragging";
+  // The command checks the button natively; the plugin's one does not.
+  const DRAG = "start_window_drag";
+  const UNCHECKED_DRAG = "plugin:window|start_dragging";
   const MAXIMIZE = "plugin:window|toggle_maximize";
   try {
-    const held = await holdCommands(page, [DRAG, MAXIMIZE]);
+    const held = await holdCommands(page, [DRAG, UNCHECKED_DRAG, MAXIMIZE]);
     if (!held) {
       // Without the stub a mouse drag would move the real window.
       check("the title bar drag check can hold native commands", false, {});
@@ -235,7 +240,7 @@ async function checkWindowDrag(page, check) {
       return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };`);
     const read = () =>
       page.evaluate(
-        `return { drags: ${heldCount(DRAG)}, maximizes: ${heldCount(MAXIMIZE)} };`,
+        `return { drags: ${heldCount(DRAG)}, unchecked: ${heldCount(UNCHECKED_DRAG)}, maximizes: ${heldCount(MAXIMIZE)} };`,
       );
 
     await mouse(page, "mouseMoved", x, y);
@@ -257,7 +262,11 @@ async function checkWindowDrag(page, check) {
     const after = await read();
     check(
       "the window drag starts only once the pressed pointer moves",
-      clicked.drags === 0 && nudged.drags === 0 && dragged && after.drags === 1,
+      clicked.drags === 0 &&
+        nudged.drags === 0 &&
+        dragged &&
+        after.drags === 1 &&
+        after.unchecked === 0,
       { clicked, nudged, dragged, after },
     );
 
@@ -276,6 +285,85 @@ async function checkWindowDrag(page, check) {
   } finally {
     await releaseCommands(page);
   }
+  // Nothing is held now, so this asks the real window with no button down.
+  const refused = await page.evaluate(`
+    try {
+      return { started: await window.__TAURI_INTERNALS__.invoke("start_window_drag") };
+    } catch (error) {
+      return { error: String(error) };
+    }`);
+  check(
+    "a drag asked for with the button up is refused natively",
+    refused.started === false,
+    refused,
+  );
+}
+
+const WINDOW_BUTTON = `document.querySelector(".window-controls .window-control:nth-child(2)")`;
+
+// Uses the real window, and leaves it as it was.
+async function checkMaximizeIcon(page, check) {
+  const read = () =>
+    page.evaluate(`
+      const button = ${WINDOW_BUTTON};
+      return {
+        label: button?.getAttribute("aria-label") ?? null,
+        icon: button?.querySelector("svg")?.innerHTML ?? null,
+        same: button === window.__ARLET_E2E_MAXIMIZE__,
+      };`);
+  const press = async (label) => {
+    await page.evaluate(`${WINDOW_BUTTON}?.click(); return true;`);
+    return waitFor(
+      page,
+      `${WINDOW_BUTTON}?.getAttribute("aria-label") === "${label}"`,
+    );
+  };
+  await page.evaluate(
+    `window.__ARLET_E2E_MAXIMIZE__ = ${WINDOW_BUTTON}; return true;`,
+  );
+  const before = await read();
+  const maximized = await press("Restore window");
+  const during = await read();
+  const restored = maximized && (await press("Maximize window"));
+  const after = await read();
+  await page.evaluate(`delete window.__ARLET_E2E_MAXIMIZE__; return true;`);
+  check(
+    "a maximized window shows a restore icon on the same button",
+    maximized &&
+      restored &&
+      Boolean(before.icon) &&
+      during.icon !== before.icon &&
+      after.icon === before.icon &&
+      during.same &&
+      after.same,
+    { before, during, after, maximized, restored },
+  );
+}
+
+async function checkConnectionTab(page, check) {
+  await page.evaluate(
+    `document.querySelector(".titlebar-status")?.focus(); document.querySelector(".titlebar-status")?.click(); return true;`,
+  );
+  const opened = await waitFor(
+    page,
+    `document.activeElement?.closest(".connection-popover")`,
+  );
+  await pressTab(page);
+  const closed = await waitFor(
+    page,
+    `!document.querySelector(".connection-popover")`,
+    3000,
+  );
+  check("Tab closes the connection popover", opened && closed, {
+    opened,
+    closed,
+  });
+  if (!closed) {
+    await page.evaluate(
+      `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;`,
+    );
+  }
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
 }
 
 async function checkSnapScale(page, check) {
@@ -351,14 +439,43 @@ async function checkLabels(page, check) {
     { account },
   );
   const tooltips = await page.evaluate(`
-    return ['.titlebar [aria-label="Go back"]', '.player-bar [aria-label="Toggle shuffle"]'].map((selector) => {
-      const node = document.querySelector(selector);
+    return ['.titlebar .mobile-menu-button', ...document.querySelectorAll(".window-controls button"), '.player-bar [aria-label="Toggle shuffle"]'].map((target) => {
+      const node = typeof target === "string" ? document.querySelector(target) : target;
       return { label: node?.getAttribute("aria-label") ?? null, title: node?.getAttribute("title") ?? null };
     });`);
   check(
     "icon buttons show their label as a tooltip",
-    tooltips.every((item) => item.label && item.title === item.label),
+    tooltips.length === 5 &&
+      tooltips.every((item) => item.label && item.title === item.label),
     { tooltips },
+  );
+  const history = await page.evaluate(`
+    return ['.titlebar [aria-label="Go back"]', '.titlebar [aria-label="Go forward"]'].map((selector) => {
+      const node = document.querySelector(selector);
+      return { title: node?.getAttribute("title") ?? null, keys: node?.getAttribute("aria-keyshortcuts") ?? null };
+    });`);
+  check(
+    "Back and Forward show their keys in the tooltip",
+    history[0].title === "Go back (Alt+←)" &&
+      history[0].keys === "Alt+ArrowLeft" &&
+      history[1].title === "Go forward (Alt+→)" &&
+      history[1].keys === "Alt+ArrowRight",
+    { history },
+  );
+  // Every player bar button drawn as an icon alone. The tooltip is the name,
+  // with its keys after it where it has some.
+  const bar = await page.evaluate(`
+    return [...document.querySelectorAll(".player-bar button")]
+      .filter((node) => !node.matches(".player-artwork-button") && (node.matches(".sleep-timer-button") || !node.textContent.trim()))
+      .map((node) => ({ label: node.getAttribute("aria-label") ?? "", title: node.getAttribute("title") }));`);
+  const named = ({ label, title }) =>
+    label.startsWith("Sleep timer")
+      ? title === "Sleep timer"
+      : title === label || Boolean(title?.startsWith(`${label} (`));
+  check(
+    "every icon button in the player bar shows its name as a tooltip",
+    bar.length >= 5 && bar.every(named),
+    { unnamed: bar.filter((item) => !named(item)), count: bar.length },
   );
 }
 
@@ -493,6 +610,8 @@ async function checkShell(page, check) {
     checkRailSearch,
     checkNarrowTitlebar,
     checkWindowDrag,
+    checkMaximizeIcon,
+    checkConnectionTab,
     checkSnapScale,
     checkPins,
   ]) {
@@ -896,6 +1015,238 @@ async function checkReadability(page, check) {
   );
 }
 
+const SLIDERS = {
+  position: ".player-bar .player-progress input",
+  volume: ".player-bar .volume-control input",
+};
+const ACTIVE_SUGGESTION = ".search-suggestions-list li.is-active";
+
+/**
+ * Colours as drawn around a slider, at `points` of its box grown by 6px above
+ * and below. Styles cannot say this: a track or thumb is not a readable node.
+ */
+async function sliderPixels(page, selector, points) {
+  const box = await page.evaluate(`
+    const rect = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    return { x: rect.left, y: rect.top - 6, width: rect.width, height: rect.height + 12 };`);
+  const { data } = await page.send("Page.captureScreenshot", {
+    format: "png",
+    clip: { ...box, scale: 1 },
+  });
+  return page.evaluate(`
+    const image = new Image();
+    image.src = "data:image/png;base64,${data}";
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(image, 0, 0);
+    const box = ${JSON.stringify(box)};
+    const scale = image.width / box.width;
+    return ${JSON.stringify(points)}.map(([fraction, fromMiddle]) => [
+      ...context.getImageData(
+        Math.floor(fraction * (image.width - 1)),
+        Math.floor(image.height / 2 + fromMiddle * scale),
+        1,
+        1,
+      ).data,
+    ].slice(0, 3));`);
+}
+
+function contrast(a, b) {
+  const luminance = (rgb) => {
+    const [r, g, bl] = rgb.map((value) => {
+      const channel = value / 255;
+      return channel <= 0.04045
+        ? channel / 12.92
+        : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return Math.round(((high + 0.05) / (low + 0.05)) * 100) / 100;
+}
+
+const setVolumeSlider = (page, value) =>
+  page.evaluate(`
+    document.activeElement?.blur();
+    const input = document.querySelector(${JSON.stringify(SLIDERS.volume)});
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;`);
+
+/** Puts both sliders half way, so each shows a played and an unplayed part. */
+async function halfSliders(page) {
+  await setVolumeSlider(page, "0.5");
+  await fixtureCall(page, "emitPlaybackTime", [90, 180]);
+  await sleep(400);
+}
+
+/** Types a term and moves to the first suggestion; reads its outline. */
+async function suggestionOutline(page) {
+  await page.evaluate(`location.hash = "#/search"; return true;`);
+  await waitFor(page, `document.querySelector(".search-form input")`);
+  await page.evaluate(`
+    const input = document.querySelector(".search-form input");
+    input.focus();
+    input.select();
+    return true;`);
+  await page.send("Input.insertText", { text: "pol" });
+  await waitFor(
+    page,
+    `document.querySelector('.search-suggestions-list [role="option"]')`,
+    5_000,
+  );
+  const down = {
+    key: "ArrowDown",
+    code: "ArrowDown",
+    windowsVirtualKeyCode: 40,
+  };
+  await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...down });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...down });
+  await waitFor(page, `document.querySelector("${ACTIVE_SUGGESTION}")`, 2_000);
+  const outline = await page.evaluate(`
+    const node = document.querySelector("${ACTIVE_SUGGESTION}");
+    if (!node) return null;
+    const style = getComputedStyle(node);
+    return { style: style.outlineStyle, width: parseFloat(style.outlineWidth) };`);
+  await page.evaluate(`
+    const input = document.querySelector(".search-form input");
+    input.select();
+    return true;`);
+  await page.send("Input.insertText", { text: " " });
+  await page.evaluate(
+    `document.querySelector(".clear-search")?.click(); document.activeElement?.blur(); location.hash = "#/home"; return true;`,
+  );
+  return outline;
+}
+
+/*
+ * The position and volume sliders. Failure modes: a thin click target, a taller
+ * player, a pale played part in light theme, and nothing drawn at all in a
+ * Windows contrast theme; a highlighted suggestion marked by its fill alone.
+ */
+async function checkSliders(page, check) {
+  const volume = await page.evaluate(
+    `return document.querySelector(${JSON.stringify(SLIDERS.volume)}).value;`,
+  );
+  const sizes = [];
+  for (const [width, height] of [
+    [1280, 800],
+    [700, 700],
+  ]) {
+    await withViewport(page, width, height, async () => {
+      await sleep(200);
+      sizes.push(
+        await page.evaluate(`
+          const bar = document.querySelector(".player-bar");
+          const tall = (selector) => document.querySelector(selector)?.getBoundingClientRect().height ?? 0;
+          return {
+            width: window.innerWidth,
+            position: tall(${JSON.stringify(SLIDERS.position)}),
+            volume: tall(${JSON.stringify(SLIDERS.volume)}),
+            bar: tall(".player-bar"),
+            meant: parseFloat(getComputedStyle(bar).flexBasis),
+          };`),
+      );
+    });
+  }
+  check(
+    "the position and volume sliders are 18px tall to click",
+    sizes.every((size) => size.position >= 18 && size.volume >= 18),
+    { sizes },
+  );
+  check(
+    "the taller sliders leave the player bar its height",
+    Math.abs(sizes[0].bar - sizes[0].meant) <= 0.5,
+    { sizes },
+  );
+
+  // Left of the line is played, right of it is not, and 7px above is bare.
+  const parts = [
+    [0.2, 0],
+    [0.8, 0],
+    [0.2, -7],
+  ];
+  await withViewport(page, 1280, 800, async () => {
+    await setTheme(page, "light");
+    await halfSliders(page);
+    const read = {};
+    for (const [name, selector] of Object.entries(SLIDERS)) {
+      const [played, unplayed, bare] = await sliderPixels(
+        page,
+        selector,
+        parts,
+      );
+      read[name] = {
+        onBackground: contrast(played, bare),
+        onUnplayed: contrast(played, unplayed),
+      };
+    }
+    check(
+      "in light theme the played part of a slider reaches 3:1",
+      Object.values(read).every(
+        (ratio) => ratio.onBackground >= 3 && ratio.onUnplayed >= 3,
+      ),
+      read,
+    );
+  });
+
+  const plain = await suggestionOutline(page);
+  check(
+    "the highlighted search suggestion has an outline",
+    plain?.style === "solid" && plain.width >= 2,
+    { plain },
+  );
+
+  try {
+    await page.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "forced-colors", value: "active" }],
+    });
+    await withViewport(page, 1280, 800, async () => {
+      await halfSliders(page);
+      const read = {};
+      for (const [name, selector] of Object.entries(SLIDERS)) {
+        // The thumb sits half way; 3px above the line is inside it.
+        const [played, unplayed, bare, thumb] = await sliderPixels(
+          page,
+          selector,
+          [...parts, [0.5, -3]],
+        );
+        read[name] = {
+          played: contrast(played, bare),
+          unplayed: contrast(unplayed, bare),
+          apart: String(played) !== String(unplayed),
+          thumb: contrast(thumb, bare),
+        };
+      }
+      check(
+        "in a contrast theme the sliders show their thumb and their progress",
+        Object.values(read).every(
+          (ratio) =>
+            ratio.played >= 3 &&
+            ratio.unplayed >= 3 &&
+            ratio.apart &&
+            ratio.thumb >= 3,
+        ),
+        read,
+      );
+    });
+    const forced = await suggestionOutline(page);
+    check(
+      "in a contrast theme the highlighted search suggestion has an outline",
+      forced?.style === "solid" && forced.width >= 2,
+      { forced },
+    );
+  } finally {
+    await page.send("Emulation.setEmulatedMedia", { features: [] });
+    // The level is saved, and later scenarios expect the one they started with.
+    await setVolumeSlider(page, volume);
+    await sleep(500);
+  }
+}
+
 async function checkAccessibility(page, check) {
   const theme = await page.evaluate(
     `return document.documentElement.dataset.theme ?? null;`,
@@ -911,7 +1262,12 @@ async function checkAccessibility(page, check) {
       `document.querySelector(".library-track-row").click(); return true;`,
     );
     await waitFor(page, `${TITLE} === "Track A"`);
-    for (const step of [checkColors, checkFocus, checkReadability]) {
+    for (const step of [
+      checkColors,
+      checkFocus,
+      checkReadability,
+      checkSliders,
+    ]) {
       try {
         await step(page, check);
       } catch (error) {

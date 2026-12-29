@@ -6,13 +6,14 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   decodeUpdaterSignatureEnvelope,
-  normalizeUpdaterSignature,
+  readUpdaterSignature,
   verifyUpdaterSignaturePayload,
 } from "./updater-signature-verifier.js";
-import { safeChildEnv, updaterSignerEnv } from "./safe-child-env.cjs";
+import { updaterSignerEnv } from "./safe-child-env.cjs";
+import { isDirectExecution, messageOf } from "./script-utils.js";
 
 const DOMAIN = "arlet-minimum-version-v1";
 const SIGNER_TIMEOUT_MS = 120_000;
@@ -22,9 +23,6 @@ const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
-
-const messageOf = (error) =>
-  error instanceof Error ? error.message : String(error);
 const errorCodeOf = (error) => error?.code ?? "error";
 
 function releaseVersion(value, label, { stableOnly = false } = {}) {
@@ -188,7 +186,7 @@ export function signMinimumVersionPolicy({
         "The Tauri signer wrote no minimum-version signature file.",
       );
     }
-    const signature = normalizeUpdaterSignature(signaturePath);
+    const signature = readUpdaterSignature(signaturePath);
     const envelope = {
       issuedAt: validIssuedAt(issuedAt),
       stable: releaseVersion(stable, "stable", { stableOnly: true }),
@@ -206,9 +204,6 @@ export function signMinimumVersionPolicy({
 export function verifyMinimumVersionPolicy({
   root = repoRoot,
   policy,
-  runner = spawnSync,
-  tempRoot = os.tmpdir(),
-  env = process.env,
   now = currentUnixSeconds(),
 }) {
   const checked = validateMinimumVersionPolicy(policy, { now });
@@ -217,9 +212,6 @@ export function verifyMinimumVersionPolicy({
       root,
       payload: buildMinimumVersionPayload(checked),
       signature: checked.signature,
-      runner,
-      tempRoot,
-      env: safeChildEnv(env),
     });
   } catch (error) {
     const message = messageOf(error);
@@ -248,9 +240,6 @@ export async function fetchLiveMinimumVersionPolicy({
   fetchFn = globalThis.fetch,
   url = MINIMUM_VERSION_PUBLIC_URL,
   root = repoRoot,
-  runner = spawnSync,
-  tempRoot = os.tmpdir(),
-  env = process.env,
   now = currentUnixSeconds(),
 } = {}) {
   let response;
@@ -279,7 +268,7 @@ export async function fetchLiveMinimumVersionPolicy({
     throw new Error(`${url} is not valid JSON.`);
   }
   const policy = validateMinimumVersionPolicy(parsed, { now });
-  verifyMinimumVersionPolicy({ root, policy, runner, tempRoot, env, now });
+  verifyMinimumVersionPolicy({ root, policy, now });
   return { published: true, policy };
 }
 
@@ -360,9 +349,7 @@ function writePolicy(output, policy) {
  * @param {{
  *   now?: number,
  *   fetchFn?: any,
- *   runner?: any,
- *   tempRoot?: string,
- *   env?: Record<string, string | undefined>,
+ *   root?: string,
  *   log?: (line: string) => void,
  * }} [options]
  */
@@ -371,9 +358,7 @@ export async function main(
   {
     now = currentUnixSeconds(),
     fetchFn,
-    runner,
-    tempRoot,
-    env,
+    root = repoRoot,
     log = (line) => console.log(line),
   } = {},
 ) {
@@ -387,9 +372,7 @@ export async function main(
     const live = await checkLiveMinimumVersionPolicy({
       now,
       fetchFn,
-      runner,
-      tempRoot,
-      env,
+      root,
     });
     log(
       `min-version:check: ok, the live policy is issuedAt ${live.issuedAt}, stable ${live.stable}, beta ${live.beta}, and its signature verifies.`,
@@ -429,10 +412,7 @@ export async function main(
   );
 }
 
-if (
-  process.argv[1] &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
-) {
+if (isDirectExecution(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;

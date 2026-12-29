@@ -61,6 +61,9 @@ const PLAYLIST_CARD = `.content-scroll [data-context-kind="playlist"][data-conte
 const CHECKS = {
   replayData: "Replay shows this year's top songs, albums, and artists",
   replayEmpty: "Replay with no data shows an empty state, not an error",
+  replayKept: "a failed Replay read keeps the shelves already shown",
+  labelArtists: "label release cards name the artist before the year",
+  replayArtists: "Replay album cards name the artist before the year",
   label: "a record label page shows its latest and top releases",
   albumLink:
     "an album's More section lines up with its header, and its record label opens its label page",
@@ -72,6 +75,16 @@ const CHECKS = {
   backMore:
     "Back to a curator page keeps its further playlists without reading again",
   curatorRefresh: "a refresh shows the curator page read again",
+  curatorStale:
+    "an old curator page is read again quietly and keeps the playlists Load more added",
+  replayIncludes:
+    "Replay asks Apple for the song, album, and artist behind each summary",
+  infoOneRead: "Get info reads the song and its record label in one request",
+  labelStale:
+    "a label page older than 15 minutes is shown at once and read again behind",
+  keptRefresh: "a failed refresh keeps the label or activity page on screen",
+  copyLibraryAlbum:
+    "a library album page offers Copy link from its catalog album",
   search: "Search shows record labels and activities",
   info: "Get info shows the song's composer, ISRC, and label as plain text",
   folder: "New playlist can be created inside a folder",
@@ -215,6 +228,20 @@ async function refreshHome(page) {
   return true;
 }
 
+/** Moves the page's clock ahead of the real one; 0 puts the real clock back. */
+const setClockAhead = (page, minutes) =>
+  page.evaluate(
+    `window.__ARLET_E2E_NOW__ ??= Date.now;
+     const real = window.__ARLET_E2E_NOW__;
+     Date.now = ${minutes} ? () => real.call(Date) + ${minutes * 60_000} : real;
+     return true;`,
+  );
+
+const dismissToasts = (page) =>
+  page.evaluate(
+    `for (const button of document.querySelectorAll('.action-toast button[aria-label="Dismiss"]')) button.click(); return true;`,
+  );
+
 async function checkReplayData(page, check, artifactDir) {
   await closeOverlays(page);
   await go(page, "#/home");
@@ -238,6 +265,13 @@ async function checkReplayData(page, check, artifactDir) {
     page,
     join(artifactDir, "screenshot-catalog-replay.png"),
   );
+  const albumCaption = await readPage(
+    page,
+    `return document.querySelector('[data-shelf="replay-albums"] .library-card-copy small')?.textContent ?? null;`,
+  );
+  check(CHECKS.replayArtists, albumCaption === "Mira Vale · 2019", {
+    albumCaption,
+  });
   const replayRequests = (await rawSince(page, at)).filter(
     (request) => pathOf(request) === REPLAY_PATH,
   );
@@ -265,6 +299,47 @@ async function checkReplayData(page, check, artifactDir) {
       requests: replayRequests.map(summarize),
     },
   );
+  const wanted = { song: "song", album: "album", artist: "artist" };
+  check(
+    CHECKS.replayIncludes,
+    replayRequests.length > 0 &&
+      replayRequests.every((request) =>
+        Object.entries(wanted).every(
+          ([kind, relation]) =>
+            paramsOf(request)[`include[${kind}-period-summaries]`] === relation,
+        ),
+      ),
+    { requests: replayRequests.map(summarize) },
+  );
+}
+
+/** Failure mode: one refused read drops all three Replay shelves. */
+async function checkReplayKept(page, check) {
+  await fixtureCall(page, "configure", [{ rejectPaths: [REPLAY_PATH] }]);
+  try {
+    await closeOverlays(page);
+    await go(page, "#/home");
+    const at = await mark(page);
+    const refreshed = await refreshHome(page);
+    const asked = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${at.requests}).some((item) => item.path.split("?", 1)[0] === ${q(REPLAY_PATH)})`,
+      15_000,
+    );
+    await waitFor(page, REFRESH_HOME_IDLE, 15_000);
+    await sleep(500);
+    const shelves = await readPage(
+      page,
+      `return [...document.querySelectorAll("[data-shelf^='replay-']")].map((node) => node.dataset.shelf);`,
+    );
+    check(CHECKS.replayKept, refreshed && asked && shelves.length === 3, {
+      refreshed,
+      asked,
+      shelves,
+    });
+  } finally {
+    await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+  }
 }
 
 async function checkReplayEmpty(page, check) {
@@ -352,6 +427,16 @@ async function checkLabelPage(page, check, artifactDir) {
      return node ? { text: node.textContent.trim(), elements: node.querySelectorAll("*").length } : null;`,
   );
   await saveScreenshot(page, join(artifactDir, "screenshot-catalog-label.png"));
+  const captions = await readPage(
+    page,
+    `return [...document.querySelectorAll('[data-label-shelf="latest-releases"] .library-card-copy small')].map((node) => node.textContent);`,
+  );
+  check(
+    CHECKS.labelArtists,
+    captions.length === 3 &&
+      captions.every((text) => text === "Fixture Artist · 2026"),
+    { captions },
+  );
   const labelRequests = (await rawSince(page, at)).filter((request) =>
     pathOf(request).endsWith(`/record-labels/${LABEL_1.id}`),
   );
@@ -815,6 +900,33 @@ async function checkCuratorMore(page, check) {
       { back, reread, requests, frames },
     );
 
+    // Old enough to be read again, with "Load more" playlists on it.
+    const later = "Discovery Curator, read later";
+    await go(page, "#/home");
+    await waitFor(page, `!document.querySelector(".curator-page")`, 8000);
+    await setClockAhead(page, 16);
+    await watchSkeleton(page, hash);
+    await page.evaluate(`
+      window.__ARLET_E2E_CURATOR__.name = ${q(later)};
+      history.back();
+      return true;`);
+    const updated = await waitFor(
+      page,
+      `${heading} === ${q(later)} && ${cards}.length === 4`,
+      10_000,
+    );
+    const staleFrames = await seenSkeleton(page);
+    const staleReads = await readPage(
+      page,
+      `return window.__ARLET_E2E_CURATOR__.reads;`,
+    );
+    await setClockAhead(page, 0);
+    check(
+      CHECKS.curatorStale,
+      updated && staleReads === 2 && staleFrames?.skeleton === 0,
+      { updated, staleReads, staleFrames },
+    );
+
     const renamed = "Discovery Curator, read again";
     await watchSkeleton(page, hash);
     await page.evaluate(`
@@ -947,6 +1059,7 @@ async function checkSearchGroups(page, check) {
 async function checkGetInfo(page, check, artifactDir) {
   await closeOverlays(page);
   await go(page, "#/home");
+  const at = await mark(page);
   const opened = await clickMenuItem(page, SONG_ID, "get-info");
   const shown = await waitFor(
     page,
@@ -992,6 +1105,22 @@ async function checkGetInfo(page, check, artifactDir) {
       info.links === 0 &&
       info.bold === 0,
     { opened, shown, closed, info },
+  );
+  const requests = await rawSince(page, at);
+  const songReads = requests.filter((request) =>
+    /\/songs\/[^/]+$/u.test(pathOf(request)),
+  );
+  const albumReads = requests.filter((request) =>
+    /\/albums\/[^/]+$/u.test(pathOf(request)),
+  );
+  check(
+    CHECKS.infoOneRead,
+    songReads.some(
+      (request) => paramsOf(request)["include[albums]"] === "record-labels",
+    ) &&
+      albumReads.length === 0 &&
+      valueOf("Record label") === LABEL_1.name,
+    { requests: requests.map(summarize) },
   );
 }
 
@@ -1488,6 +1617,130 @@ async function checkEditAbsent(page, check, profileRoot) {
 }
 
 /** Groups trace, the fixture requests and transitions each check caused. */
+/**
+ * Kept label and activity pages. Failure modes: an old page is never read
+ * again; reading it again paints the skeleton; a failed refresh replaces the
+ * page with an error.
+ */
+async function checkKeptPages(page, check) {
+  await reloadForCatalog(page);
+  const labelHash = `#/label/${LABEL_1.id}`;
+  const labelPath = `/v1/catalog/us/record-labels/${LABEL_1.id}`;
+  const activityCards = `document.querySelectorAll('[aria-label="Activity playlists"] .library-card')`;
+  const failedPage = `/could not be loaded/u.test(document.querySelector(".content-scroll")?.textContent ?? "")`;
+  const readOf = (at, part, ended) =>
+    `${FIXTURE}.snapshot().requests.slice(${at.requests}).some((item) => item.path.split("?", 1)[0].includes(${q(part)}) && item.${ended} !== undefined)`;
+  const pressRefresh = () =>
+    page.evaluate(
+      `document.dispatchEvent(new KeyboardEvent("keydown", { key: "r", ctrlKey: true, bubbles: true, cancelable: true })); return true;`,
+    );
+  try {
+    await go(page, labelHash);
+    const first = await waitFor(page, labelReady(LABEL_1.name), 15_000);
+    await go(page, "#/home");
+    await waitFor(page, `!document.querySelector(".record-label-page")`, 8000);
+    await setClockAhead(page, 16);
+    const at = await mark(page);
+    await watchSkeleton(page, labelHash);
+    await go(page, labelHash);
+    const read = await waitFor(
+      page,
+      readOf(at, labelPath, "completedAt"),
+      8000,
+    );
+    const still = await waitFor(page, labelReady(LABEL_1.name), 8000);
+    const frames = await seenSkeleton(page);
+    await setClockAhead(page, 0);
+    check(
+      CHECKS.labelStale,
+      first && read && still && frames?.total > 0 && frames.skeleton === 0,
+      { first, read, still, frames },
+    );
+
+    const results = [];
+    for (const item of [
+      {
+        hash: labelHash,
+        part: "/record-labels/",
+        ready: labelReady(LABEL_1.name),
+      },
+      {
+        hash: `#/activity/${ACTIVITY_ID}`,
+        part: "/activities/",
+        ready: `${activityCards}.length === ${ACTIVITY_LIMIT}`,
+      },
+    ]) {
+      await go(page, item.hash);
+      const shown = await waitFor(page, item.ready, 15_000);
+      await fixtureCall(page, "configure", [{ rejectPaths: [item.part] }]);
+      const since = await mark(page);
+      await pressRefresh();
+      const refused = await waitFor(page, readOf(since, item.part, "error"));
+      await sleep(500);
+      const kept = await readPage(
+        page,
+        `return Boolean(${item.ready}) && !(${failedPage});`,
+      );
+      await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+      results.push({ hash: item.hash, shown, refused, kept });
+    }
+    check(
+      CHECKS.keptRefresh,
+      results.every((item) => item.shown && item.refused && item.kept),
+      { results },
+    );
+  } finally {
+    await setClockAhead(page, 0);
+    await dismissToasts(page);
+    await fixtureCall(page, "reset");
+  }
+}
+
+/**
+ * Copy link on a library album. Failure modes: the catalog link that came with
+ * the album is ignored, so the menu has no Copy link.
+ */
+async function checkCopyLibraryAlbum(page, check) {
+  await reloadForCatalog(page);
+  try {
+    await page.evaluate(`
+      const api = window.MusicKit.getInstance().api;
+      const real = api.music;
+      window.__ARLET_E2E_UNPATCH__ = () => { api.music = real; };
+      api.music = async (path, query, options) => {
+        const response = await real.call(api, path, query, options);
+        if (String(path).split("?")[0] !== ${q(`/v1/me/library/albums/${ALBUM_ID}`)}) return response;
+        const data = JSON.parse(JSON.stringify(response.data));
+        const album = data.data[0];
+        delete album.attributes.url;
+        album.relationships = {
+          ...album.relationships,
+          catalog: { data: [{ id: "cat-album-1", type: "albums", attributes: { name: album.attributes.name, url: "https://music.apple.com/us/album/fixture-album/1440857799" } }] },
+        };
+        return { ...response, data };
+      };
+      return true;`);
+    await go(page, `#/album/${ALBUM_ID}`);
+    const shown = await waitFor(
+      page,
+      `Boolean(document.querySelector(${q(`${PLAYLIST_HERO} h1`)}))`,
+      15_000,
+    );
+    await sleep(1000);
+    const menu = await openMenuOn(page, `${PLAYLIST_HERO} h1`);
+    await closeMenu(page);
+    check(
+      CHECKS.copyLibraryAlbum,
+      shown && menu.opened && menu.items.includes("copy-link"),
+      { shown, menu },
+    );
+  } finally {
+    await page.evaluate(
+      `window.__ARLET_E2E_UNPATCH__?.(); delete window.__ARLET_E2E_UNPATCH__; return true;`,
+    );
+  }
+}
+
 export async function runCatalogExtras({
   page,
   check,
@@ -1499,6 +1752,9 @@ export async function runCatalogExtras({
     await fixtureCall(page, "reset");
     await tracked(page, check, traces, "replayData", CHECKS.replayData, () =>
       checkReplayData(page, check, artifactDir),
+    );
+    await tracked(page, check, traces, "replayKept", CHECKS.replayKept, () =>
+      checkReplayKept(page, check),
     );
     await tracked(page, check, traces, "replayEmpty", CHECKS.replayEmpty, () =>
       checkReplayEmpty(page, check),
@@ -1531,6 +1787,17 @@ export async function runCatalogExtras({
       checkEditAbsent(page, check, profileRoot),
     );
     // Last: these reload the app to start without kept pages.
+    await tracked(page, check, traces, "keptPages", CHECKS.labelStale, () =>
+      checkKeptPages(page, check),
+    );
+    await tracked(
+      page,
+      check,
+      traces,
+      "copyLibraryAlbum",
+      CHECKS.copyLibraryAlbum,
+      () => checkCopyLibraryAlbum(page, check),
+    );
     await tracked(page, check, traces, "retry", CHECKS.retry, () =>
       checkRetryFocus(page, check),
     );

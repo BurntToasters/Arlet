@@ -191,6 +191,12 @@ export async function runNowPlaying({ page, check }) {
   await checkNowPlayingDetails(page, check);
   await checkPlayerLayout(page, check);
   await checkToasts(page, check);
+  await checkKeyboardOpen(page, check);
+  await checkShortWindow(page, check);
+  await checkNoticePlacement(page, check);
+  await checkRowsHoldStill(page, check);
+  await checkSongActions(page, check);
+  await checkAutoplayList(page, check);
   await checkParkedStation(page, check);
 }
 
@@ -215,11 +221,11 @@ async function closeOverlay(page) {
 }
 
 /** Runs `body` with the viewport overridden, then restores the window. */
-async function atWidth(page, width, body) {
+async function atWidth(page, width, body, height = 640) {
   const before = await page.evaluate("return window.innerWidth;");
   await page.send("Emulation.setDeviceMetricsOverride", {
     width,
-    height: 640,
+    height,
     deviceScaleFactor: 1,
     mobile: false,
   });
@@ -550,6 +556,531 @@ const sleepForEntry = (page) =>
     `document.querySelector(".action-toast").getAnimations().every((item) => item.playState === "finished")`,
   );
 
+const PLAY_LABEL = `document.querySelector(".player-bar .play-button")?.getAttribute("aria-label")`;
+
+async function playSongs(page, songs) {
+  await page.evaluate(`
+    const music = window.MusicKit.getInstance();
+    await music.setQueue({ songs: ${JSON.stringify(songs)} });
+    await music.play();
+    return true;`);
+  return waitFor(
+    page,
+    `${PLAY_LABEL} === "Pause" && document.querySelector(".player-bar .player-track")?.dataset.contextId === ${JSON.stringify(songs[0])}`,
+  );
+}
+
+/* Failure modes: opening by keyboard leaves focus on the close button, so the
+ * next Space closes Now Playing and does not pause; the close button has no
+ * tooltip. */
+async function checkKeyboardOpen(page, check) {
+  await playSongs(page, ["song-a", "song-c", "song-e"]);
+  await page.evaluate("document.activeElement?.blur(); return true;");
+  // A Tab press, so the app knows that focus is moved by keyboard.
+  await pressKey(page, "Tab", "Tab", 9);
+  await page.evaluate(`${OPEN_NP}?.focus(); return true;`);
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    text: "\r",
+  });
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+  });
+  const opened = await waitFor(
+    page,
+    `${NP} && ${NP}.contains(document.activeElement)`,
+  );
+  const title = await page.evaluate(`return ${CLOSE_NP}?.title ?? null;`);
+  check(
+    "the Now Playing close button has a tooltip",
+    title === "Close Now Playing",
+    { title },
+  );
+  const before = (await transitions(page)).length;
+  for (const type of ["keyDown", "keyUp"]) {
+    await page.send("Input.dispatchKeyEvent", {
+      type,
+      key: " ",
+      code: "Space",
+      windowsVirtualKeyCode: 32,
+      ...(type === "keyDown" ? { text: " " } : {}),
+    });
+  }
+  const paused = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${before}).some((item) => item.type === "pause")`,
+  );
+  // Longer than the exit fade, so a closed overlay would be gone by now.
+  await sleep(400);
+  const stayed = await page.evaluate(`return Boolean(${NP});`);
+  check(
+    "Space right after opening Now Playing by keyboard pauses and keeps it open",
+    opened && paused && stayed,
+    { opened, paused, stayed },
+  );
+  await closeOverlay(page);
+  await page.evaluate("document.activeElement?.blur(); return true;");
+}
+
+/** Every control of the open view must lie inside the window and be hittable. */
+const WINDOW_FIT = `
+  const dialog = document.querySelector(".now-playing");
+  const nodes = [...dialog.querySelectorAll(".now-playing-header button, .now-playing-controls button, .now-playing-controls input")];
+  const problems = nodes.flatMap((node) => {
+    const box = node.getBoundingClientRect();
+    const name = node.getAttribute("aria-label") ?? node.textContent.trim();
+    if (box.top < 0 || box.bottom > innerHeight + 0.5 || box.left < 0 || box.right > innerWidth + 0.5) return ["outside " + name];
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return node.contains(hit) ? [] : ["covered " + name];
+  });
+  const cover = dialog.querySelector(".now-playing-artwork-stage").getBoundingClientRect();
+  return { problems, count: nodes.length, cover: Math.round(cover.width), height: innerHeight };`;
+
+/* Failure modes: a short window pushes the transport, seek or volume off the
+ * bottom; the cover grows past its old size; the side panel blurs what is
+ * behind it again, or the drift repaints on every frame. */
+async function checkShortWindow(page, check) {
+  await dismissToasts(page);
+  await openNowPlaying(page);
+  const sizes = {};
+  for (const [width, height] of [
+    [960, 480],
+    [1000, 540],
+    [1280, 900],
+  ]) {
+    sizes[`${width}x${height}`] = await atWidth(
+      page,
+      width,
+      () => page.evaluate(WINDOW_FIT),
+      height,
+    );
+  }
+  check(
+    "every Now Playing control stays inside the window from 960x480 up",
+    Object.values(sizes).every(
+      (size) =>
+        size.problems.length === 0 && size.count >= 8 && size.cover <= 320,
+    ),
+    sizes,
+  );
+  const paint = await page.evaluate(`
+    const side = document.querySelector(".now-playing-side");
+    const bloom = document.querySelector(".now-playing-artwork-bloom");
+    return {
+      backdrop: getComputedStyle(side).backdropFilter,
+      timing: bloom ? getComputedStyle(bloom).animationTimingFunction : null,
+    };`);
+  check(
+    "Now Playing blurs nothing behind its panel and drifts in steps",
+    paint.backdrop === "none" && /^steps\(/u.test(paint.timing ?? ""),
+    paint,
+  );
+  await closeOverlay(page);
+}
+
+const HITS = (selectors) => `
+  return Object.fromEntries(${JSON.stringify(selectors)}.map((selector) => {
+    const node = document.querySelector(selector);
+    const box = node?.getBoundingClientRect();
+    const hit = box && document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return [selector, Boolean(node?.contains(hit))];
+  }));`;
+
+/* Failure mode: a notice covers the play button of Now Playing, or Settings and
+ * Account at the foot of the icon rail. */
+async function checkNoticePlacement(page, check) {
+  await dismissToasts(page);
+  await page.evaluate(`
+    const stand = document.createElement("div");
+    stand.dataset.e2eNotice = "true";
+    stand.style.cssText = "width:460px;max-width:100%;height:96px";
+    document.querySelector(".notice-stack").append(stand);
+    return true;`);
+  try {
+    const playing = {};
+    await openNowPlaying(page);
+    for (const width of [740, 1000]) {
+      playing[width] = await atWidth(
+        page,
+        width,
+        () => page.evaluate(HITS([".now-playing-controls .play-button"])),
+        700,
+      );
+    }
+    await closeOverlay(page);
+    const rail = await atWidth(page, 740, () =>
+      page.evaluate(
+        HITS([
+          '.sidebar-footer button[aria-label="Settings"]',
+          ".sidebar-footer .account-link",
+        ]),
+      ),
+    );
+    check(
+      "a notice covers neither Now Playing's play button nor the icon rail",
+      [...Object.values(playing), rail].every((hits) =>
+        Object.values(hits).every(Boolean),
+      ),
+      { playing, rail },
+    );
+  } finally {
+    await page.evaluate(
+      `document.querySelector("[data-e2e-notice]")?.remove(); return true;`,
+    );
+    await closeOverlay(page);
+  }
+}
+
+/* Preact keeps a row's listener on its button, and every render of the row
+ * makes a new one, so the same function means the row was not rendered. */
+const ROW_LISTENER = `(() => {
+  const node = document.querySelector(".now-playing-queue button");
+  for (const value of Object.values(node ?? {})) {
+    if (!value || typeof value !== "object") continue;
+    const found = Object.entries(value).find(([key, item]) => /click/i.test(key) && typeof item === "function");
+    if (found) return found[1];
+  }
+  return null;
+})()`;
+
+const setVolumeSlider = (page, value) =>
+  page.evaluate(`
+    const input = document.querySelector('.now-playing input[aria-label="Volume"]');
+    input.value = String(${value});
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;`);
+
+/* Failure mode: each step of a volume drag renders every queue row again. */
+async function checkRowsHoldStill(page, check) {
+  await playSongs(page, ["song-a", "song-c", "song-e"]);
+  await openNowPlaying(page);
+  await waitFor(page, `document.querySelector(".now-playing-queue button")`);
+  const volume = await page.evaluate(
+    `return Number(document.querySelector('.now-playing input[aria-label="Volume"]').value);`,
+  );
+  const found = await page.evaluate(
+    `window.__ARLET_E2E_ROW__ = ${ROW_LISTENER}; return Boolean(window.__ARLET_E2E_ROW__);`,
+  );
+  for (const value of [0.2, 0.35, 0.5, 0.65]) {
+    await setVolumeSlider(page, value);
+    await sleep(60);
+  }
+  // Past the delay before the dragged level is saved.
+  await sleep(1500);
+  const heldStill = await page.evaluate(
+    `return ${ROW_LISTENER} === window.__ARLET_E2E_ROW__;`,
+  );
+  // The probe does see a render when the rows change.
+  await page.evaluate(
+    `await window.MusicKit.getInstance().skipToNextItem(); return true;`,
+  );
+  const rendered = await waitFor(
+    page,
+    `${ROW_LISTENER} !== window.__ARLET_E2E_ROW__`,
+  );
+  check(
+    "a volume drag does not render Now Playing's queue rows again",
+    found && heldStill && rendered,
+    { found, heldStill, rendered },
+  );
+  await setVolumeSlider(page, volume);
+  await page.evaluate("delete window.__ARLET_E2E_ROW__; return true;");
+  await closeOverlay(page);
+}
+
+const MENU = `document.querySelector(".context-menu")`;
+
+/** Opens the menu of an element, as a right-click on it would. */
+async function openMenu(page, expression) {
+  await page.evaluate(`
+    const node = ${expression};
+    const box = node?.getBoundingClientRect();
+    node?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.left + 8, clientY: box.top + 8 }));
+    return true;`);
+  return readMenu(page);
+}
+
+async function readMenu(page) {
+  await waitFor(page, MENU);
+  return page.evaluate(
+    `return [...document.querySelectorAll(".context-menu [data-menu-item]")].map((node) => node.dataset.menuItem);`,
+  );
+}
+
+async function chooseItem(page, id) {
+  const item = `document.querySelector('.context-menu [data-menu-item="${id}"]:not(:disabled)')`;
+  // Album and artist items can arrive after the menu opens.
+  await waitFor(page, item, 3000);
+  const chosen = await click(page, item);
+  if (chosen) await waitFor(page, `!${MENU}`);
+  return chosen;
+}
+
+async function closeMenu(page) {
+  await pressKey(page, "Escape", "Escape", 27);
+  return waitFor(page, `!${MENU}`);
+}
+
+const HERO = `document.querySelector(".now-playing-artwork-stage")`;
+const UP_NEXT_ROW = (index) =>
+  `document.querySelectorAll(".now-playing-queue > li")[${index}]`;
+const UP_NEXT_TITLES = `[...document.querySelectorAll(".now-playing-queue strong")].map((node) => node.textContent)`;
+const has = (ids, wanted) => wanted.every((id) => ids.includes(id));
+
+/* Failure modes: "Play now" on the playing song replaces the queue with that
+ * one song; songs in Now Playing have no menu or no keyboard route to it; "Play
+ * now" on an upcoming row rebuilds the queue; a page opened from the menu stays
+ * behind Now Playing. */
+async function checkSongActions(page, check) {
+  const since = async (mark) => (await transitions(page)).slice(mark);
+  const queueIds = async () =>
+    (await fixtureCall(page, "snapshot")).queue.items.map((item) => item.id);
+  // get-info-song has a catalog twin, so its menu offers Get info.
+  const songs = ["get-info-song", "song-c", "song-e"];
+  try {
+    await dismissToasts(page);
+    await playSongs(page, songs);
+    await fixtureCall(page, "emitPlaybackTime", [42]);
+    const artwork = await page.evaluate(
+      `return document.querySelector(".player-track")?.dataset.contextArtwork ?? null;`,
+    );
+    let mark = (await transitions(page)).length;
+    await openMenu(page, `document.querySelector(".player-track")`);
+    await chooseItem(page, "play-now");
+    const restarted = await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark}).some((item) => item.type === "seekToTime" && item.seconds === 0)`,
+    );
+    const barSteps = await since(mark);
+    const barQueue = await queueIds();
+    check(
+      "Play now on the playing song in the player bar restarts it and keeps the queue",
+      Boolean(artwork) &&
+        restarted &&
+        !barSteps.some((item) => item.type === "setQueue") &&
+        JSON.stringify(barQueue) === JSON.stringify(songs),
+      { artwork, restarted, barSteps, barQueue },
+    );
+
+    const commands = ["setQueue", "seekToTime", "selectIndex", "play", "stop"];
+    await fixtureCall(page, "setLive", [true]);
+    await fixtureCall(page, "emitTimedMetadata", [
+      { title: "Live Show", artist: "DJ Live" },
+    ]);
+    await waitFor(
+      page,
+      `document.querySelector('.player-bar .live-metadata-text')?.textContent.includes("Live Show")`,
+    );
+    mark = (await transitions(page)).length;
+    await openMenu(page, `document.querySelector(".player-track")`);
+    const liveChosen = await chooseItem(page, "play-now");
+    await sleep(500);
+    const liveSteps = (await since(mark)).filter((item) =>
+      commands.includes(item.type),
+    );
+    check(
+      "Play now on the playing radio station does not start it again",
+      liveChosen && liveSteps.length === 0,
+      { liveChosen, liveSteps },
+    );
+    await fixtureCall(page, "setLive", [false]);
+
+    await playSongs(page, songs);
+    await openMenu(page, `document.querySelector(".player-track")`);
+    await page.evaluate(
+      `await window.MusicKit.getInstance().skipToNextItem(); return true;`,
+    );
+    await waitFor(
+      page,
+      `document.querySelector(".player-bar .player-track")?.dataset.contextId === "song-c"`,
+    );
+    mark = (await transitions(page)).length;
+    const staleChosen = await chooseItem(page, "play-now");
+    await sleep(500);
+    const staleSteps = (await since(mark)).filter((item) =>
+      commands.includes(item.type),
+    );
+    const staleQueue = await queueIds();
+    check(
+      "Play now from a menu whose row now shows another song changes nothing",
+      staleChosen &&
+        staleSteps.length === 0 &&
+        JSON.stringify(staleQueue) === JSON.stringify(songs),
+      { staleChosen, staleSteps, staleQueue },
+    );
+    await playSongs(page, songs);
+
+    await openNowPlaying(page);
+    await click(page, `document.querySelector(".player-bar .play-button")`);
+    await waitFor(page, `${PLAY_LABEL} === "Play"`);
+    mark = (await transitions(page)).length;
+    const heroItems = await openMenu(page, HERO);
+    await chooseItem(page, "play-now");
+    const resumed = await waitFor(page, `${PLAY_LABEL} === "Pause"`);
+    const heroSteps = await since(mark);
+    check(
+      "the song in Now Playing has the song menu, and Play now resumes it",
+      has(heroItems, ["play-now", "add-to-playlist", "get-info"]) &&
+        resumed &&
+        !heroSteps.some((item) => item.type === "setQueue"),
+      { heroItems, resumed, heroSteps },
+    );
+
+    const more = `document.querySelector('.now-playing-controls button[aria-label^="More actions for "]')`;
+    await page.evaluate(`${more}?.focus(); return true;`);
+    await click(page, more);
+    const moreItems = await readMenu(page);
+    await closeMenu(page);
+    const returned = await waitFor(
+      page,
+      `document.activeElement === ${more} && Boolean(${NP})`,
+    );
+    check(
+      "More actions in Now Playing opens the song menu and takes focus back",
+      has(moreItems, ["add-to-playlist", "get-info"]) && returned,
+      { moreItems, returned },
+    );
+
+    const nextItems = await openMenu(page, UP_NEXT_ROW(0));
+    await closeMenu(page);
+    const laterItems = await openMenu(page, UP_NEXT_ROW(1));
+    await chooseItem(page, "remove-from-queue");
+    const removed = await waitFor(
+      page,
+      `JSON.stringify(${UP_NEXT_TITLES}) === '["Track C"]'`,
+    );
+    check(
+      "Now Playing's upcoming rows offer Remove from queue and Move to top",
+      has(nextItems, ["remove-from-queue", "play-now"]) &&
+        !nextItems.includes("move-to-top") &&
+        has(laterItems, ["remove-from-queue", "move-to-top"]) &&
+        removed,
+      { nextItems, laterItems, removed },
+    );
+
+    mark = (await transitions(page)).length;
+    await openMenu(page, UP_NEXT_ROW(0));
+    await chooseItem(page, "play-now");
+    const moved = await waitFor(
+      page,
+      `document.querySelector(".player-bar .player-track")?.dataset.contextId === "song-c"`,
+    );
+    const rowSteps = await since(mark);
+    check(
+      "Play now on an upcoming row in Now Playing selects it in the queue",
+      moved &&
+        rowSteps.some((item) => item.type === "selectIndex") &&
+        !rowSteps.some((item) => item.type === "setQueue"),
+      { moved, rowSteps },
+    );
+
+    await closeOverlay(page);
+    await fixtureCall(page, "setCurrentTrack", ["nav-multi"]);
+    await waitFor(
+      page,
+      `document.querySelector(".player-bar .player-track")?.dataset.contextId === "nav-multi"`,
+    );
+    await openNowPlaying(page);
+    await openMenu(page, HERO);
+    const went = await chooseItem(page, "go-to-album");
+    const left = await waitFor(
+      page,
+      `!${NP} && location.hash.includes("nav-album")`,
+    );
+    check(
+      "Go to album from a Now Playing menu closes Now Playing",
+      went && left,
+      {
+        went,
+        left,
+      },
+    );
+  } finally {
+    await page.evaluate(`
+      document.querySelector(".context-menu") && document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      location.hash = "#/home";
+      return true;`);
+    await closeOverlay(page);
+    await dismissToasts(page);
+  }
+}
+
+/* Failure modes: Autoplay songs sit unlabelled among the user's own songs, offer
+ * queue edits, or leave Shuffle and Repeat off without saying why. */
+async function checkAutoplayList(page, check) {
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [{ autoplayStation: "ok" }]);
+  const before = await page.evaluate(`
+    const music = window.MusicKit.getInstance();
+    const before = music.autoplayEnabled === true;
+    music.autoplayEnabled = true;
+    return before;`);
+  try {
+    await playSongs(page, ["song-a", "song-c"]);
+    await openNowPlaying(page);
+    const shown = await waitFor(
+      page,
+      `document.querySelector(".now-playing-autoplay-list li")`,
+    );
+    const lists = await page.evaluate(`
+      const titles = (selector) => [...document.querySelectorAll(selector)].map((node) => node.textContent);
+      return {
+        heading: document.querySelector(".now-playing-autoplay-heading")?.textContent ?? null,
+        user: titles(".now-playing-queue:not(.now-playing-autoplay-list) strong"),
+        autoplay: titles(".now-playing-autoplay-list strong"),
+      };`);
+    const items = await openMenu(
+      page,
+      `document.querySelector(".now-playing-autoplay-list li")`,
+    );
+    await closeMenu(page);
+    check(
+      "Now Playing lists Autoplay songs under their own heading without queue edits",
+      shown &&
+        lists.heading === "Autoplay" &&
+        JSON.stringify(lists.user) === '["Track C"]' &&
+        lists.autoplay.length > 0 &&
+        lists.autoplay.every((title) => title.startsWith("Autoplay Song")) &&
+        items.includes("play-now") &&
+        !items.includes("remove-from-queue") &&
+        !items.includes("move-to-top"),
+      { shown, ...lists, items },
+    );
+
+    await page.evaluate(
+      `await window.MusicKit.getInstance().changeToMediaAtIndex(2); return true;`,
+    );
+    const locked = await waitFor(
+      page,
+      `document.querySelector('.now-playing button[aria-label="Toggle shuffle"]')?.disabled === true`,
+    );
+    const titles = await page.evaluate(`
+      return [".now-playing", ".player-bar"].flatMap((root) =>
+        ['button[aria-label="Toggle shuffle"]', 'button[aria-label^="Repeat "]']
+          .map((selector) => document.querySelector(root + " " + selector)?.title ?? null));`);
+    check(
+      "Shuffle and Repeat say why they are off during an Autoplay song",
+      locked &&
+        titles.every((title) => title === "Not available for Autoplay songs"),
+      { locked, titles },
+    );
+  } finally {
+    await closeOverlay(page);
+    await page.evaluate(
+      `window.MusicKit.getInstance().autoplayEnabled = ${before}; return true;`,
+    );
+    await fixtureCall(page, "configure", [{ autoplayStation: "refused" }]);
+    await leaveNoParkedQueue(page);
+  }
+}
+
 /**
  * The app keeps a station lookup for the session, and e2e-radio-artist expects
  * to see its own. A reload drops it.
@@ -571,21 +1102,20 @@ async function forgetStationLookups(page) {
 /* Failure mode: Now Playing lets a parked station be scrubbed. */
 async function checkParkedStation(page, check) {
   try {
+    const mark = (await transitions(page)).length;
     await fixtureCall(page, "selectContext", ["nav-multi"]);
     const item = `document.querySelector('.context-menu [data-menu-item="start-station"]:not(:disabled)')`;
     await waitFor(page, item);
     await click(page, item);
-    await waitFor(
+    // The station queues its own songs; pressing on sooner would pause
+    // nothing.
+    const started = await waitFor(
       page,
-      `window.__ARLET_E2E_MUSIC__.snapshot().transitions.some((entry) => entry.type === "setQueue" && entry.options?.url)`,
-    );
-    // The fixture queues no songs for a station URL; a playing song stands in.
-    await fixtureCall(page, "setCurrentTrack", ["song-e"]);
-    await waitFor(
-      page,
-      `document.querySelector(".player-bar .player-track-copy strong")?.textContent === "Track E"`,
+      `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark}).some((entry) => entry.type === "play" && entry.id === "station-song-1") && ${PLAY_LABEL} === "Pause"`,
+      10_000,
     );
     await fixtureCall(page, "emitPlaybackTime", [42]);
+    const pauseMark = (await transitions(page)).length;
     await page.evaluate(`
       const native = window.setTimeout;
       window.__ARLET_E2E_NP_SET_TIMEOUT__ = native;
@@ -595,7 +1125,7 @@ async function checkParkedStation(page, check) {
       return true;`);
     const parked = await waitFor(
       page,
-      `window.__ARLET_E2E_MUSIC__.snapshot().transitions.some((entry) => entry.type === "stop")`,
+      `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${pauseMark}).some((entry) => entry.type === "stop")`,
       10_000,
     );
     await openNowPlaying(page);
@@ -605,8 +1135,9 @@ async function checkParkedStation(page, check) {
     );
     check(
       "a parked station cannot be scrubbed in Now Playing",
-      parked && locked,
+      started && parked && locked,
       {
+        started,
         parked,
         locked,
       },

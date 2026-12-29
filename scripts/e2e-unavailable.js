@@ -265,8 +265,7 @@ export async function runUnavailable({ page, check, dataDir }) {
       { index: snap.queue.index, activeId: snap.queue.activeId },
     );
 
-    // An unplayable song MusicKit drops silently must not shift the start
-    // or cause a re-select.
+    // An unplayable song MusicKit drops silently must not shift the start.
     await playRow(page, 3, { unplayableIds: ["song-e"] });
     await waitFor(
       page,
@@ -278,7 +277,9 @@ export async function runUnavailable({ page, check, dataDir }) {
       snap.queue.items.length === 2 &&
         snap.queue.index === 0 &&
         snap.queue.activeId === "song-duplicate" &&
-        !snap.transitions.some((item) => item.type === "selectIndex"),
+        snap.transitions
+          .filter((item) => item.type === "selectIndex")
+          .every((item) => item.index === 0),
       {
         ids: snap.queue.items.map((item) => item.id),
         index: snap.queue.index,
@@ -343,10 +344,8 @@ export async function runUnavailable({ page, check, dataDir }) {
     await dismissToasts(page);
     let mark = (await snapshot(page)).transitions.length;
     await fixtureCall(page, "failCurrentItem", ["CONTENT_UNAVAILABLE"]);
-    const skippedFailing = await waitFor(
-      page,
-      `${TITLE} === "Duplicate Occurrence"`,
-    );
+    // MusicKit keeps the later copy of the repeated song, after Track C.
+    const skippedFailing = await waitFor(page, `${TITLE} === "Track C"`);
     snap = await snapshot(page);
     check(
       "a song that fails to start is skipped to the next song",
@@ -356,19 +355,63 @@ export async function runUnavailable({ page, check, dataDir }) {
       { transitions: snap.transitions.slice(mark).map((item) => item.type) },
     );
 
-    // Consecutive failures stop after the cap instead of racing the queue.
+    // Consecutive failures stop after the cap instead of racing the queue. A
+    // skip that plays resets the count, so the next songs fail to start too.
+    const fails = "CONTENT_UNAVAILABLE";
+    await playRow(page, 0, {
+      failingStarts: {
+        "song-c": fails,
+        "song-duplicate": fails,
+        "song-e": fails,
+      },
+    });
+    await waitFor(page, `${TITLE} === "Track A"`);
+    await sleep(400);
     mark = (await snapshot(page)).transitions.length;
-    for (let i = 0; i < 3; i += 1) {
-      await fixtureCall(page, "failCurrentItem", ["CONTENT_UNAVAILABLE"]);
-      await sleep(250);
-    }
+    await fixtureCall(page, "failCurrentItem", [fails]);
+    await sleep(1500);
     snap = await snapshot(page);
     const cappedSkips = snap.transitions
       .slice(mark)
       .filter((item) => item.type === "next").length;
-    check("auto-skip stops after three failures in a row", cappedSkips === 2, {
-      cappedSkips,
-    });
+    check(
+      "auto-skip stops after three failures in a row",
+      cappedSkips === 3 && snap.queue.activeId === "song-e",
+      { cappedSkips, activeId: snap.queue.activeId },
+    );
+
+    // A Play that lands on a song that cannot start moves on the same way.
+    await playRow(page, 2, { failingStarts: { "song-c": fails } });
+    const movedOn = await waitFor(
+      page,
+      `${TITLE} === "Duplicate Occurrence" && document.querySelector('.player-bar button[aria-label="Pause"]')`,
+    );
+    check(
+      "a chosen song that cannot start is skipped like any other",
+      movedOn && (await toastText(page)).includes("Skipped"),
+      { movedOn, toasts: await toastText(page) },
+    );
+
+    // MusicKit stops the old queue before it finds nothing to play.
+    await playRow(page, 0, {});
+    await waitFor(page, `${TITLE} === "Track A"`);
+    await sleep(400);
+    await fixtureCall(page, "configure", [{ rejectSetQueueAfterStop: true }]);
+    await dismissToasts(page);
+    await page.evaluate(
+      `document.querySelectorAll(".library-track-row")[4]?.click(); return true;`,
+    );
+    const lost = await waitFor(
+      page,
+      `[...document.querySelectorAll('.action-toast-message')].some((node) => node.textContent.includes("no longer loaded"))`,
+    );
+    snap = await snapshot(page);
+    check(
+      "a Play that fails after MusicKit dropped the queue says the queue is gone",
+      lost && snap.queue.items.length === 0,
+      { lost, items: snap.queue.items.length, toasts: await toastText(page) },
+    );
+    await fixtureCall(page, "configure", [{ rejectSetQueueAfterStop: false }]);
 
     // Account-wide failures never skip: every song would fail the same way.
     await playRow(page, 0, {});

@@ -37,6 +37,8 @@ declare namespace MusicKit {
     bitrate?: number;
     /** True when the user gets 30 s previews instead of full playback. */
     previewOnly?: boolean;
+    /** What the current player allows; a live station cannot pause. */
+    capabilities?: { canPause?: boolean };
     hasMusicSubscription?: () => Promise<boolean>;
     /** Apple URL where the user can subscribe to Apple Music. */
     subscribeURL?: string;

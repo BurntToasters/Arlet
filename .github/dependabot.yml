@@ -1,7 +1,10 @@
 version: 2
 updates:
+  # npm and Cargo updates arrive through `npm run u`. A limit of 0 stops the version
+  # pull requests; security pull requests are still opened.
   - package-ecosystem: npm
     directory: "/"
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     # Matches the 3-day minimum release age the npm and cargo update scripts apply.
@@ -14,12 +17,13 @@ updates:
         patterns:
           - "@tauri-apps/*"
     ignore:
-      # typescript-eslint does not support TypeScript 7 yet, so the grouped update fails to install.
+      # typescript-eslint's peer range stops below TypeScript 6.1, so a newer major fails to install.
       - dependency-name: typescript
         update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: "/src-tauri"
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     # Matches the 3-day minimum release age the npm and cargo update scripts apply.
@@ -33,7 +37,11 @@ updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
     # Matches the 3-day minimum release age the npm and cargo update scripts apply.
     cooldown:
       default-days: 3
+    groups:
+      actions:
+        patterns:
+          - "*"

@@ -784,9 +784,117 @@ async function connectionMenu({ page, check }) {
 }
 
 /** Search, playlist dialogs, and the support report, through the real UI. */
+const PLAY_STATE = "window.MusicKit.getInstance().playbackState";
+const BAR_PLAY = `document.querySelector(".player-bar .play-button")`;
+
+async function openAlbumRows(page) {
+  await page.evaluate(`location.hash = "#/album/album-1"; return true;`);
+  return waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album" && document.querySelectorAll(".library-track-row").length >= 3`,
+  );
+}
+
+/**
+ * Failure modes: MusicKit ignores the second play() of a double-click, so
+ * nothing sounds; a loading song reads as stopped, so Space starts it.
+ */
+async function startingSongs({ page, check }) {
+  await fixtureCall(page, "reset");
+  const rows = await openAlbumRows(page);
+  await page.evaluate(`
+    document.querySelector(".library-track-row")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    document.querySelector(".library-track-row")?.click();
+    return true;
+  `);
+  await sleep(1500);
+  const state = await page.evaluate(`return ${PLAY_STATE};`);
+  const label = await page.evaluate(
+    `return ${BAR_PLAY}?.getAttribute("aria-label") ?? null;`,
+  );
+  check(
+    "a double-click on a song leaves it playing",
+    rows && state === 2 && label === "Pause",
+    {
+      state,
+      label,
+      transitions: (await fixtureCall(page, "snapshot")).transitions.map(
+        (item) => item.type,
+      ),
+    },
+  );
+
+  await fixtureCall(page, "configure", [{ prepareDelayMs: 1500 }]);
+  await page.evaluate(`
+    document.querySelectorAll(".library-track-row")[2]?.click();
+    return true;
+  `);
+  await sleep(500);
+  const spinning = await page.evaluate(
+    `return Boolean(${BAR_PLAY}?.querySelector(".spin"));`,
+  );
+  await page.evaluate(`
+    document.activeElement?.blur();
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }),
+    );
+    return true;
+  `);
+  await sleep(2000);
+  const paused = await page.evaluate(`return {
+    state: ${PLAY_STATE},
+    label: ${BAR_PLAY}?.getAttribute("aria-label") ?? null,
+  };`);
+  check(
+    "a loading song shows loading, and Space keeps it from sounding",
+    spinning && paused.state !== 2 && paused.label === "Play",
+    { spinning, paused },
+  );
+  await fixtureCall(page, "reset");
+}
+
+/** Failure mode: a refresh that fails over a complete list says nothing. */
+async function failedRefresh({ page, check }) {
+  await fixtureCall(page, "reset");
+  await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+  const listed = await waitFor(
+    page,
+    `document.querySelector(".library-track-row, .song-row-shell")`,
+  );
+  await sleep(500);
+  await page.evaluate(`
+    for (const button of document.querySelectorAll(".action-toast button")) button.click();
+    return true;`);
+  await fixtureCall(page, "configure", [
+    { rejectPaths: ["/v1/me/library/songs"] },
+  ]);
+  await page.evaluate(`
+    document.activeElement?.blur();
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "F5", bubbles: true, cancelable: true }),
+    );
+    return true;`);
+  // A toast, or the page's own error text: either says what happened.
+  const said = await waitFor(
+    page,
+    `document.querySelector(".action-toast:not(.action-toast-success)") || document.body.innerText.includes("Fixture request rejected")`,
+    8000,
+  );
+  await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+  check(
+    "a failed refresh of a loaded library list is reported",
+    listed && said,
+    { listed, said },
+  );
+  await fixtureCall(page, "reset");
+}
+
 export async function runFlows({ page, check }) {
   for (const scenario of [
     searchAndPlay,
+    startingSongs,
+    failedRefresh,
     addToPlaylist,
     createPlaylist,
     supportReport,

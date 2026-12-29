@@ -10,6 +10,7 @@ import {
 import type { JSX } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
+  speakSongAfter,
   useAppController,
   useAppRouter,
   useAppSelector,
@@ -31,7 +32,7 @@ import {
 } from "../app/mini-player.ts";
 import { getState, setUiState } from "../state.ts";
 import { Artwork } from "./Artwork.tsx";
-import { IconButton } from "./IconButton.tsx";
+import { IconButton, shortcutHint } from "./IconButton.tsx";
 import { SleepTimerButton } from "./SleepTimerButton.tsx";
 import { VolumeControl } from "./VolumeControl.tsx";
 import { reportActionError } from "./action-errors.ts";
@@ -39,6 +40,7 @@ import { useSerializedContextRefs } from "./context-refs.ts";
 import { reopenPreviewNotice } from "./PreviewNotice.tsx";
 import { PlaybackProgress, TransportControls } from "./TransportControls.tsx";
 import { displayArtistLinks } from "./artist-links.ts";
+import { trackContextAttributes } from "./track-context.ts";
 
 export function playerErrorLabel(
   code: AppErrorCode,
@@ -88,6 +90,9 @@ export function liveSubtitle(
   return text || stationName;
 }
 
+/** Why Shuffle and Repeat are off. */
+export const AUTOPLAY_LOCKED_TITLE = "Not available for Autoplay songs";
+
 /** Why playback stopped. "Subscription needed" also reopens its notice. */
 export function PlayerError({
   error,
@@ -126,10 +131,16 @@ export function PlayerBar(): JSX.Element {
   const queueOpen = useAppSelector((store) => store.ui.queueOpen);
   // Now Playing covers the bar, so it does the announcing while it is open.
   const covered = useAppSelector((store) => store.ui.nowPlayingOpen);
+  const barRef = useRef<HTMLElement>(null);
   const miniToggleRef = useRef<HTMLButtonElement>(null);
   // A layout effect, so a dialog opening with the shell still takes focus last.
+  // Play takes it, so Space after the mini player still means playback.
   useLayoutEffect(() => {
-    if (takeMiniPlayerReturnFocus()) miniToggleRef.current?.focus();
+    if (!takeMiniPlayerReturnFocus()) return;
+    const play = barRef.current?.querySelector<HTMLButtonElement>(
+      ".play-button:not(:disabled)",
+    );
+    (play ?? miniToggleRef.current)?.focus();
   }, []);
   const controller = useAppController();
   const router = useAppRouter();
@@ -139,6 +150,8 @@ export function PlayerBar(): JSX.Element {
   const loading = playback.status === "loading";
   const canControl =
     state.initialization.status === "ready" && Boolean(current);
+  // Apple Music locks Shuffle and Repeat while an autoplay song plays.
+  const autoplaying = playback.queue[playback.queueIndex]?.autoplay === true;
   const favoriteTarget = current ? trackRatingTarget(current) : undefined;
   const favoriteKey = favoriteTarget ? ratingKeyOf(favoriteTarget) : undefined;
   // Only the playing track's rating, so other ratings do not re-render the bar.
@@ -234,20 +247,12 @@ export function PlayerBar(): JSX.Element {
   };
 
   return (
-    <footer className="player-bar" aria-label="Now Playing">
+    <footer className="player-bar" aria-label="Now Playing" ref={barRef}>
       <div
         className="player-track"
-        data-context-kind={current ? "track" : undefined}
-        data-context-id={current?.id}
-        data-context-title={current?.title}
-        data-context-artist={current?.artistName}
-        data-context-album={current?.albumTitle}
-        data-context-resource-type={current?.resourceType}
-        data-context-catalog-id={current?.catalogId}
-        data-context-explicit={
-          current?.explicit === undefined ? undefined : String(current.explicit)
-        }
-        data-context-catalog-url={current?.catalogUrl}
+        {...(current ? trackContextAttributes(current) : {})}
+        data-context-current={current ? "" : undefined}
+        // Looked up for songs that arrive without them.
         data-context-album-ref={refs.album}
         data-context-artist-refs={refs.artists}
       >
@@ -348,11 +353,12 @@ export function PlayerBar(): JSX.Element {
           canControl={canControl}
           playing={playing}
           loading={loading}
-          onPrevious={() => run(controller.previous)}
+          onPrevious={() => run(() => speakSongAfter(controller.previous))}
           onTogglePlayback={() => run(controller.togglePlayback)}
-          onNext={() => run(controller.next)}
+          onNext={() => run(() => speakSongAfter(controller.next))}
         />
         <PlaybackProgress
+          trackId={current?.id}
           hasTrack={Boolean(current)}
           seekable={!playback.pendingRestore?.station}
           onSeek={(seconds) => run(() => controller.seek(seconds))}
@@ -364,7 +370,8 @@ export function PlayerBar(): JSX.Element {
           <IconButton
             icon={Shuffle}
             label="Toggle shuffle"
-            disabled={playback.queue[playback.queueIndex]?.autoplay === true}
+            title={autoplaying ? AUTOPLAY_LOCKED_TITLE : undefined}
+            disabled={autoplaying}
             pressed={playback.shuffleMode === "songs"}
             className={playback.shuffleMode === "songs" ? "is-active" : ""}
             onClick={() =>
@@ -380,7 +387,8 @@ export function PlayerBar(): JSX.Element {
           <IconButton
             icon={playback.repeatMode === "one" ? Repeat1 : Repeat}
             label={`Repeat ${playback.repeatMode ?? "off"}`}
-            disabled={playback.queue[playback.queueIndex]?.autoplay === true}
+            title={autoplaying ? AUTOPLAY_LOCKED_TITLE : undefined}
+            disabled={autoplaying}
             className={playback.repeatMode !== "off" ? "is-active" : ""}
             onClick={() =>
               void Promise.resolve(controller.cycleRepeatMode()).catch(
@@ -397,7 +405,7 @@ export function PlayerBar(): JSX.Element {
           type="button"
           data-mini-player-toggle
           aria-label="Mini player"
-          title="Mini player (Ctrl+Shift+M)"
+          {...shortcutHint("Mini player", "Ctrl+Shift+M")}
           onClick={() => void toggleMiniPlayer().catch(reportActionError)}
         >
           <PictureInPicture2 aria-hidden="true" size={18} strokeWidth={1.8} />

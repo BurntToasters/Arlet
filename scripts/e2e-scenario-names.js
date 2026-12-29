@@ -21,6 +21,7 @@ const SCENARIO_NAMES = Object.freeze([
   "shortcuts",
   "multi-select",
   "mini-player",
+  "window",
   "performance",
   "polish",
   "discovery",

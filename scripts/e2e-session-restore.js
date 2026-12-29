@@ -12,6 +12,7 @@ import path from "node:path";
 import {
   leaveNoParkedQueue,
   openQueueDrawer,
+  reloadPage,
   sleep,
   waitFor as pollFor,
 } from "./e2e-helpers.js";
@@ -122,20 +123,15 @@ async function waitForJson(file, ready, timeoutMs = 8_000) {
   return value;
 }
 
-async function reloadApp(page) {
-  await page.send("Page.reload", { ignoreCache: true });
-  const ready = await waitFor(
+const reloadApp = (page) =>
+  reloadPage(
     page,
     `window.__ARLET_E2E_MUSIC__ &&
       document.querySelector('.app-shell .player-bar') &&
       window.MusicKit?.getInstance?.()?.isAuthorized === true &&
       typeof window.MusicKit?.getInstance?.()?.api?.music === "function" &&
       document.querySelector('.titlebar-status')?.textContent.includes('Connected')`,
-    30_000,
   );
-  await sleep(1000);
-  return ready;
-}
 
 function readJson(file) {
   try {
@@ -592,6 +588,8 @@ export async function runSessionRestore({ page, check, dataDir }) {
     page,
     'document.querySelectorAll(".queue-list > li").length === 3',
   );
+  // Time for a provider call that must not happen.
+  await sleep(1000);
   const restoredView = await page.evaluate(`
     const trace = window.__ARLET_E2E_MUSIC__.snapshot();
     return {

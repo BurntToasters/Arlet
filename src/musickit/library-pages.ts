@@ -24,11 +24,13 @@ export interface LibraryPageOptions {
 }
 
 /**
- * Largest page Apple accepts for library and catalog song, album, artist,
- * playlist and track lists. Recent-history endpoints cap lower, so they
- * keep Apple's default.
+ * Largest page Apple accepts for library lists and an artist's albums.
+ * Recent-history endpoints cap lower, so they keep Apple's default.
  */
 export const LIBRARY_PAGE_LIMIT = 100;
+
+/** Catalog playlists and albums list their tracks in larger pages. */
+export const CATALOG_TRACK_PAGE_LIMIT = 300;
 
 /** Most ids Apple takes in one library multi-get or ratings request. */
 export const MAX_BATCH_IDS = 100;

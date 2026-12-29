@@ -8,6 +8,8 @@
  *  - Focus not moved in on open, Tab escapes the dialog, or focus not restored.
  *  - Space leaks through the open dialog to playback.
  *  - Playback dead after close (dialog state stuck), or the scenario ends dirty.
+ *  - Letters or Ctrl+/ dead on other layouts, hidden or stale key hints, and
+ *    a failed F5 that says nothing or says it twice.
  * Keys go through CDP Input events so real keydown listeners and focus rules run.
  */
 
@@ -36,8 +38,16 @@ const KEY = {
   f5: { key: "F5", code: "F5", keyCode: 116 },
   f11: { key: "F11", code: "F11", keyCode: 122 },
   left: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  right: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
   up: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
   down: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  // A Russian layout on the K and M keys.
+  cyrillicK: { key: "л", code: "KeyK", keyCode: 75 },
+  cyrillicM: { key: "ь", code: "KeyM", keyCode: 77, text: "ь" },
+  // AZERTY types a comma on the key US layouts call M.
+  azertyComma: { key: ",", code: "KeyM", keyCode: 188, text: "," },
+  // German and others type the slash with Shift+7.
+  shiftedSlash: { key: "/", code: "Digit7", keyCode: 55, text: "/" },
 };
 
 // Key and label pairs, the same set SHORTCUT_HELP holds (shortcuts.ts).
@@ -403,6 +413,299 @@ async function checkNowPlayingLayers(page, check) {
   }
 }
 
+// Failure mode: the close button, or a link to a page (also the one already
+// open), closes Now Playing and leaves the window full screen.
+async function checkNowPlayingExits(page, check) {
+  const close = `document.querySelector('.now-playing button[aria-label="Close Now Playing"]')`;
+  const artist = `document.querySelector('.now-playing-artists button[aria-label^="Go to artist"]')`;
+  await fixtureCall(page, "setCurrentTrack", ["nav-multi"]);
+  const results = {};
+  try {
+    for (const [name, control] of [
+      ["close button", close],
+      ["artist link", artist],
+      ["link to the open page", artist],
+    ]) {
+      await openNowPlaying(page);
+      await press(page, KEY.f11);
+      const full = await waitFor(page, IS_FULLSCREEN);
+      const shown = await waitFor(page, control);
+      await page.evaluate(`${control}?.click(); return true;`);
+      const closed = await waitFor(page, `!${NOW_PLAYING}`);
+      const windowed = await waitFor(page, `!(${IS_FULLSCREEN})`);
+      results[name] = { full, shown, closed, windowed };
+    }
+    check(
+      "Now Playing's close button and links leave full screen",
+      Object.values(results).every((result) =>
+        Object.values(result).every(Boolean),
+      ),
+      results,
+    );
+  } finally {
+    if (await page.evaluate(`return ${IS_FULLSCREEN};`)) {
+      await press(page, KEY.f11);
+    }
+    await fixtureCall(page, "setCurrentTrack", ["song-a"]);
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+  }
+}
+
+const SPOKEN = `document.querySelector('[data-spoken-status][role="status"]')?.textContent`;
+
+// Failure modes: the user's Next, mute, volume or seek is not spoken, or a song
+// change nobody asked for is.
+async function checkSpokenStatus(page, check) {
+  await page.evaluate(`
+    location.hash = "#/home";
+    const music = window.MusicKit.getInstance();
+    await music.setQueue({ songs: ["song-a", "song-c", "song-e"] });
+    await music.play();
+    return true;`);
+  const title = `document.querySelector(".player-bar .player-track-copy strong")?.textContent`;
+  await waitFor(page, `${title} === "Track A"`);
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  const says = async (pattern) => {
+    await waitFor(page, `${pattern}.test(${SPOKEN} ?? "")`);
+    return page.evaluate(`return ${SPOKEN} ?? null;`);
+  };
+
+  await press(page, KEY.right, CTRL);
+  const next = await says("/^Track C, Fixture Artist$/");
+  // Past the time the app watches for the song its command brings.
+  await sleep(2000);
+  await fixtureCall(page, "finishCurrentTrack");
+  await waitFor(page, `${title} === "Track E"`);
+  await sleep(600);
+  const afterAdvance = await page.evaluate(`return ${SPOKEN} ?? null;`);
+  check(
+    "a screen reader hears the song after Next, not after an automatic change",
+    next === "Track C, Fixture Artist" && afterAdvance === next,
+    { next, afterAdvance },
+  );
+
+  await press(page, KEY.m);
+  const muted = await says("/^Muted$/");
+  await press(page, KEY.m);
+  const unmuted = await says("/^Volume \\d+%$/");
+  await press(page, KEY.down, CTRL);
+  const lowered = await says("/^Volume \\d+%$/");
+  await press(page, KEY.up, CTRL);
+  const raised = await says("/^Volume \\d+%$/");
+  await fixtureCall(page, "emitPlaybackTime", [30]);
+  await sleep(200);
+  await press(page, KEY.right, SHIFT);
+  const sought = await says("/^0:40$/");
+  check(
+    "a screen reader hears mute, volume and seek",
+    muted === "Muted" &&
+      /^Volume \d+%$/u.test(unmuted ?? "") &&
+      lowered !== unmuted &&
+      raised === unmuted &&
+      sought === "0:40",
+    { muted, unmuted, lowered, raised, sought },
+  );
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  await fixtureCall(page, "setCurrentTrack", ["song-a"]);
+}
+
+/** The tooltip and announced keys of the player bar's buttons. */
+const PLAYER_HINTS = `(() => {
+  const read = (selector) => {
+    const node = document.querySelector(".player-bar " + selector);
+    return node
+      ? [node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("aria-keyshortcuts")]
+      : null;
+  };
+  return {
+    play: read(".play-button"),
+    previous: read('button[aria-label="Previous song"]'),
+    next: read('button[aria-label="Next song"]'),
+    mute: read(".volume-mute-button"),
+    mini: read('button[aria-label="Mini player"]'),
+  };
+})()`;
+
+async function checkShortcutHints(page, check) {
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await waitFor(page, `document.querySelector(".player-bar .play-button")`);
+  const hints = await page.evaluate(`return ${PLAYER_HINTS};`);
+  const shows = (hint, keys, aria) =>
+    Boolean(hint) && hint[1] === `${hint[0]} (${keys})` && hint[2] === aria;
+  check(
+    "player buttons show their shortcut in the tooltip and to screen readers",
+    shows(hints.play, "Space", "Space") &&
+      shows(hints.previous, "Ctrl+←", "Control+ArrowLeft") &&
+      shows(hints.next, "Ctrl+→", "Control+ArrowRight") &&
+      shows(hints.mute, "M", "M") &&
+      shows(hints.mini, "Ctrl+Shift+M", "Control+Shift+M"),
+    hints,
+  );
+}
+
+async function checkOtherLayouts(page, check) {
+  const volumeSince = async (mark) =>
+    (await snapshot(page)).slice(mark).filter((item) => item.type === "volume")
+      .length;
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await waitFor(page, `document.querySelector(".play-button")`);
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+
+  let mark = (await snapshot(page)).length;
+  await press(page, KEY.azertyComma);
+  const comma = await volumeSince(mark);
+  check(
+    "a Latin layout keeps its own letters: AZERTY's comma does not mute",
+    comma === 0,
+    { comma },
+  );
+  mark = (await snapshot(page)).length;
+  await press(page, KEY.cyrillicM);
+  await press(page, KEY.cyrillicM);
+  const muted = await volumeSince(mark);
+  check("M mutes and unmutes on a Russian layout", muted === 2, { muted });
+
+  await press(page, KEY.cyrillicM, CTRL | SHIFT);
+  const mini = await waitFor(page, `document.querySelector(".mini-player")`);
+  if (mini) {
+    await press(page, KEY.cyrillicM, CTRL | SHIFT);
+    await waitFor(page, `document.querySelector(".app-shell .player-bar")`);
+  }
+  check("Ctrl+Shift+M works on a Russian layout", mini, { mini });
+
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  await press(page, KEY.cyrillicK, CTRL);
+  const searching = await waitFor(page, SEARCH_FOCUSED);
+  check("Ctrl+K opens Search on a Russian layout", searching, { searching });
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+
+  await press(page, KEY.shiftedSlash, CTRL | SHIFT);
+  const opened = await waitFor(page, OVERLAY_OPEN, 1500);
+  check("Ctrl+/ opens the overlay where the slash needs Shift", opened, {
+    opened,
+  });
+  if (opened) {
+    await press(page, KEY.escape);
+    await waitFor(page, `!${OVERLAY_OPEN}`);
+  }
+}
+
+const OFFLINE_TEXT = "You're offline. Reconnect to load the latest";
+const OFFLINE_START_KEY = "arlet-e2e-offline-start";
+const errorToasts = (text) =>
+  `[...document.querySelectorAll(".action-toast:not(.action-toast-success)")].filter((node) => node.textContent.includes(${JSON.stringify(text)})).length`;
+const dismissToasts = (page) =>
+  page.evaluate(
+    `document.querySelectorAll(".action-toast button").forEach((node) => node.click()); return true;`,
+  );
+
+// Failure modes: F5 fails without a word, or repeats the page's own note.
+async function checkRefreshFailures(page, check) {
+  await page.evaluate(`location.hash = "#/browse"; return true;`);
+  const charts = await waitFor(
+    page,
+    `document.querySelector(".content-scroll .library-track-row")`,
+    12_000,
+  );
+  await waitFor(page, requestsSettled, 12_000);
+  await dismissToasts(page);
+  try {
+    // More than once: a read that hits a 5xx is tried again.
+    await fixtureCall(page, "configure", [
+      {
+        failPaths: [{ path: "/v1/catalog/us/charts", status: 503, times: 10 }],
+      },
+    ]);
+    await page.evaluate(`document.activeElement?.blur(); return true;`);
+    await press(page, KEY.f5);
+    const noted = await waitFor(
+      page,
+      `document.querySelector(".content-scroll .library-stale-note")`,
+      8_000,
+    );
+    await sleep(700);
+    const toasts = await page.evaluate(
+      `return document.querySelectorAll(".action-toast:not(.action-toast-success)").length;`,
+    );
+    check(
+      "a failed refresh the page already reports adds no toast",
+      charts && noted && toasts === 0,
+      { charts, noted, toasts },
+    );
+  } finally {
+    await fixtureCall(page, "configure", [{ failPaths: [] }]);
+    await press(page, KEY.f5);
+    await waitFor(page, requestsSettled, 12_000);
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    await waitFor(page, `document.querySelector(".play-button")`);
+  }
+  await checkOfflineRefresh(page, check);
+}
+
+/*
+ * The app is offline only after MusicKit fails to start with a saved library,
+ * so this starts it that way; `navigator.onLine` alone does not.
+ */
+async function checkOfflineRefresh(page, check) {
+  // A library read, so the saved copy that offline mode needs exists.
+  await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+  const listed = await waitFor(
+    page,
+    `document.querySelector(".library-track-row")`,
+    12_000,
+  );
+  await waitFor(page, requestsSettled, 12_000);
+  let injection;
+  try {
+    injection = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `if (window.MusicKit && sessionStorage.getItem("${OFFLINE_START_KEY}")) window.MusicKit.configure = () => { throw new Error("Offline start (E2E)."); };`,
+    });
+    await page.evaluate(
+      `sessionStorage.setItem("${OFFLINE_START_KEY}", "1"); return true;`,
+    );
+    await page.send("Page.reload", { ignoreCache: true });
+    await sleep(1000);
+    const offline = await waitFor(
+      page,
+      `document.querySelector(".offline-banner")`,
+      30_000,
+    );
+    await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+    const saved = await waitFor(
+      page,
+      `document.querySelector(".offline-banner") && document.querySelector(".library-track-row")`,
+      12_000,
+    );
+    await dismissToasts(page);
+    await page.evaluate(`document.activeElement?.blur(); return true;`);
+    await press(page, KEY.f5);
+    await sleep(700);
+    const toasts = await page.evaluate(`return ${errorToasts(OFFLINE_TEXT)};`);
+    check(
+      "F5 on an offline Songs list says why, in one message",
+      listed && offline && saved && toasts === 1,
+      { listed, offline, saved, toasts },
+    );
+  } finally {
+    await page.evaluate(
+      `sessionStorage.removeItem("${OFFLINE_START_KEY}"); sessionStorage.removeItem("arlet-musickit-recovery-attempt"); location.hash = "#/home"; return true;`,
+    );
+    if (injection) {
+      await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+        identifier: injection.identifier,
+      });
+    }
+    await page.send("Page.reload", { ignoreCache: true });
+    await sleep(1000);
+    await waitFor(
+      page,
+      `window.__ARLET_E2E_MUSIC__ && document.querySelector(".titlebar-status")?.textContent.includes("Connected")`,
+      30_000,
+    );
+    await leaveNoParkedQueue(page);
+  }
+}
+
 // Failure modes: M or ? still act when turned off, or other keys stop working.
 async function checkSingleKeysOff(page, check) {
   const volumeSince = async (mark) =>
@@ -434,6 +737,26 @@ async function checkSingleKeysOff(page, check) {
     await press(page, KEY.escape);
     await waitFor(page, `!${OVERLAY_OPEN}`);
     await page.evaluate(`document.activeElement?.blur(); return true;`);
+    await press(page, KEY.shiftedSlash, CTRL | SHIFT);
+    const shifted = await waitFor(page, OVERLAY_OPEN, 1500);
+    check(
+      "with single-key shortcuts off, Ctrl+Shift+7 still opens the overlay",
+      shifted,
+      { shifted },
+    );
+    if (shifted) {
+      await press(page, KEY.escape);
+      await waitFor(page, `!${OVERLAY_OPEN}`);
+      await page.evaluate(`document.activeElement?.blur(); return true;`);
+    }
+    const hints = await page.evaluate(`return ${PLAYER_HINTS};`);
+    check(
+      "with single-key shortcuts off, the speaker button names no key",
+      Boolean(hints.mute) &&
+        hints.mute[1] === hints.mute[0] &&
+        hints.mute[2] === null,
+      hints,
+    );
     mark = (await snapshot(page)).length;
     await press(page, KEY.down, CTRL);
     await press(page, KEY.up, CTRL);
@@ -682,7 +1005,12 @@ export async function runShortcuts({ page, check }) {
   await checkBrowserKeys(page, check);
   await checkSearchKeepsResults(page, check);
   await checkNowPlayingLayers(page, check);
+  await checkNowPlayingExits(page, check);
+  await checkSpokenStatus(page, check);
   await checkSingleKeysOff(page, check);
+  await checkShortcutHints(page, check);
+  await checkOtherLayouts(page, check);
+  await checkRefreshFailures(page, check);
 
   // 10. Leave with the overlay closed and focus on the page body.
   const cleanState = await page.evaluate(`

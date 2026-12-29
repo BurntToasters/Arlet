@@ -1,6 +1,5 @@
 import {
   loadRadioStations,
-  searchCatalogSongs,
   searchMusicResources,
 } from "../musickit/catalog.ts";
 import {
@@ -11,7 +10,6 @@ import {
   loadStationGenreStations,
   loadStationGenres,
   type BrowseCharts,
-  type BrowseGenre,
   type BrowseShelfKind,
   type BrowseShelfResult,
 } from "../musickit/browse.ts";
@@ -36,6 +34,7 @@ import {
   setSearchState,
   type BrowseShelfPaging,
   type BrowseState,
+  type RadioSectionState,
   type SearchPagingState,
   type SearchResourceGroups,
 } from "../state.ts";
@@ -45,12 +44,9 @@ import {
 } from "./controller-support.ts";
 import { STALE_AFTER_MS } from "./library-loader-helpers.ts";
 
-export interface DiscoveryDependencies {
-  searchCatalogSongs?: typeof searchCatalogSongs;
-  searchMusicResources?: typeof searchMusicResources;
-  loadBrowseCharts?: typeof loadBrowseCharts;
-  loadRadioStations?: typeof loadRadioStations;
-}
+/** Longest Radio holds its stations back for the genre chips above them. */
+const RADIO_GENRE_WAIT_MS = 500;
+const RADIO_SHELVES = ["personal", "live", "recent"] as const;
 
 type SearchSource = "catalog" | "library";
 
@@ -211,19 +207,21 @@ function isStale(loadedAt: number | undefined): boolean {
 /** Browse charts, radio shelves, and catalog/library search. */
 export function createDiscovery(
   context: ControllerContext,
-  dependencies: DiscoveryDependencies,
+  _dependencies?: object,
 ) {
   const { requireMusic, now, log } = context;
-  const searchCatalogOverride = dependencies.searchCatalogSongs;
-  const searchResources =
-    dependencies.searchMusicResources ?? searchMusicResources;
-  const browseCharts = dependencies.loadBrowseCharts ?? loadBrowseCharts;
-  const radioStations = dependencies.loadRadioStations ?? loadRadioStations;
   let browseRequestId = 0;
   let radioRequestId = 0;
   let radioGenreRequestId = 0;
   let searchRequestId = 0;
   let suggestRequestId = 0;
+  // Stop the reads a newer term has replaced.
+  let searchAbort: AbortController | undefined;
+  let suggestAbort: AbortController | undefined;
+  // A list that failed is asked for again on the next visit. An empty one that
+  // Apple sent is not.
+  let browseGenresFailed = false;
+  let radioGenresFailed = false;
   let lastSearchTracks: Track[] = [];
   let lastSearchSource: SearchSource = "catalog";
   // The term whose results each source holds: a failed search keeps them only
@@ -231,14 +229,17 @@ export function createDiscovery(
   let resultTerms = { catalog: "", library: "" };
 
   /** Genre names are optional: without them the picker keeps "All genres". */
-  const loadBrowseGenreList = async (
+  const storeBrowseGenres = async (
     instance: MusicKit.MusicKitInstance,
-  ): Promise<BrowseGenre[] | undefined> => {
+    requestId: number,
+  ): Promise<void> => {
+    browseGenresFailed = false;
     try {
-      return await loadBrowseGenres(instance);
+      const genres = await loadBrowseGenres(instance);
+      if (requestId === browseRequestId) setBrowseState({ genres });
     } catch (error) {
       log(`Browse genres failed: ${safeErrorMessage(error)}`);
-      return undefined;
+      if (requestId === browseRequestId) browseGenresFailed = true;
     }
   };
 
@@ -256,6 +257,9 @@ export function createDiscovery(
       current.status === "success" &&
       !isStale(current.lastUpdatedAt)
     ) {
+      if (browseGenresFailed) {
+        await storeBrowseGenres(requireMusic(), browseRequestId);
+      }
       return;
     }
     const requestId = ++browseRequestId;
@@ -282,19 +286,13 @@ export function createDiscovery(
     });
     try {
       const instance = requireMusic();
-      // Stored as they arrive: charts that fail (one genre Apple cannot
-      // answer) must still leave the list to pick another from.
-      const genreLoad = current.genres.length
-        ? Promise.resolve()
-        : loadBrowseGenreList(instance).then((genres) => {
-            if (genres && requestId === browseRequestId) {
-              setBrowseState({ genres });
-            }
-          });
-      const [charts] = await Promise.all([
-        browseCharts(instance, { genreId, limit: BROWSE_PAGE_LIMIT }),
-        genreLoad,
-      ]);
+      // Stored as they arrive and not waited for: charts that fail (one genre
+      // Apple cannot answer) must still leave the list to pick another from.
+      if (!current.genres.length) void storeBrowseGenres(instance, requestId);
+      const charts = await loadBrowseCharts(instance, {
+        genreId,
+        limit: BROWSE_PAGE_LIMIT,
+      });
       // A response for an older genre, refresh, or account is dropped.
       if (requestId !== browseRequestId) return;
       setBrowseState({
@@ -321,12 +319,66 @@ export function createDiscovery(
     }
   };
 
+  /** A failure keeps the chips hidden and does not count against a shelf. */
+  const storeRadioGenres = async (requestId: number): Promise<void> => {
+    radioGenresFailed = false;
+    try {
+      const genres = await loadStationGenres(requireMusic());
+      if (requestId === radioRequestId) setRadioState({ genres });
+    } catch (error) {
+      log(`Radio genres failed: ${safeErrorMessage(error)}`);
+      if (requestId === radioRequestId) radioGenresFailed = true;
+    }
+  };
+
+  const setRadioShelf = (
+    kind: (typeof RADIO_SHELVES)[number],
+    shelf: RadioSectionState,
+  ): void => {
+    setRadioState({ [kind]: shelf });
+    const radio = getState().radio;
+    const errors = RADIO_SHELVES.flatMap((name) => radio[name].error ?? []);
+    setRadioState({ error: errors.join("; ") || undefined });
+  };
+
+  /** Reads again only what failed on a Radio that is otherwise current. */
+  const fillRadioGaps = async (): Promise<void> => {
+    const requestId = radioRequestId;
+    const radio = getState().radio;
+    const reads = RADIO_SHELVES.filter(
+      (kind) => radio[kind].status === "error",
+    ).map(async (kind) => {
+      const { items } = radio[kind];
+      setRadioShelf(kind, { status: "loading", items });
+      try {
+        const stations = await loadRadioStations(requireMusic(), kind);
+        if (requestId !== radioRequestId) return;
+        setRadioShelf(kind, { status: "success", items: stations });
+      } catch (error) {
+        if (requestId !== radioRequestId) return;
+        setRadioShelf(kind, {
+          status: "error",
+          items,
+          error: safeErrorMessage(error),
+        });
+      }
+    });
+    if (radioGenresFailed) reads.push(storeRadioGenres(requestId));
+    if (radio.genreId && radio.genreStations.status === "error") {
+      reads.push(loadRadioGenre(radio.genreId, true));
+    }
+    await Promise.all(reads);
+  };
+
   const loadRadio = async (
     options: { refresh?: boolean } = {},
   ): Promise<void> => {
     const current = getState().radio;
     const loaded = current.status === "success";
-    if (!options.refresh && loaded && !isStale(current.lastUpdatedAt)) return;
+    if (!options.refresh && loaded && !isStale(current.lastUpdatedAt)) {
+      await fillRadioGaps();
+      return;
+    }
     // Reopening an old Radio refreshes it under the shelves already shown.
     const quiet = !options.refresh && loaded;
     const requestId = ++radioRequestId;
@@ -341,25 +393,24 @@ export function createDiscovery(
       recent: { ...current.recent, status: "loading", error: undefined },
       error: undefined,
     });
-    const kinds = ["personal", "live", "recent"] as const;
-    // Station genres are a separate, optional list: a failure keeps the shelf
-    // hidden and does not count against the three station shelves.
+    // Station genres are a separate, optional list, stored as they arrive.
     const genreLoad = current.genres.length
-      ? Promise.resolve(undefined)
-      : Promise.resolve()
-          .then(() => loadStationGenres(requireMusic()))
-          .catch((error: unknown) => {
-            log(`Radio genres failed: ${safeErrorMessage(error)}`);
-            return undefined;
-          });
-    const [results, genres] = await Promise.all([
-      Promise.allSettled(
-        kinds.map((kind) =>
-          Promise.resolve().then(() => radioStations(requireMusic(), kind)),
-        ),
+      ? undefined
+      : storeRadioGenres(requestId);
+    const results = await Promise.allSettled(
+      RADIO_SHELVES.map((kind) =>
+        Promise.resolve().then(() => loadRadioStations(requireMusic(), kind)),
       ),
-      genreLoad,
-    ]);
+    );
+    // A short wait keeps late chips from pushing the stations down.
+    if (genreLoad) {
+      await Promise.race([
+        genreLoad,
+        new Promise<void>((resolve) =>
+          setTimeout(resolve, RADIO_GENRE_WAIT_MS),
+        ),
+      ]);
+    }
     if (requestId !== radioRequestId) return;
     let successCount = 0;
     const next = {
@@ -368,7 +419,7 @@ export function createDiscovery(
       recent: { ...current.recent },
     };
     results.forEach((result, index) => {
-      const kind = kinds[index];
+      const kind = RADIO_SHELVES[index];
       if (!kind) return;
       if (result.status === "fulfilled") {
         successCount += 1;
@@ -389,7 +440,6 @@ export function createDiscovery(
       .map((result) => safeErrorMessage(result.reason));
     setRadioState({
       ...next,
-      genres: genres ?? current.genres,
       // With no saved stations, a failed quiet reload keeps the page rather
       // than replacing it with the error page.
       status: successCount > 0 || (quiet && !hadData) ? "success" : "error",
@@ -509,6 +559,9 @@ export function createDiscovery(
   const search = async (term: string): Promise<Track[]> => {
     const trimmed = term.trim();
     const requestId = ++searchRequestId;
+    searchAbort?.abort();
+    searchAbort = new AbortController();
+    const { signal } = searchAbort;
     setSearchState({
       query: trimmed,
       status: trimmed ? "loading" : "idle",
@@ -538,32 +591,14 @@ export function createDiscovery(
     }
     try {
       const instance = requireMusic();
-      const catalogSearch: Promise<CatalogSearchResult> = searchCatalogOverride
-        ? searchCatalogOverride(instance, trimmed, {
-            limit: SEARCH_OVERVIEW_LIMIT,
-          }).then((songs) => ({
-            songs,
-            albums: [],
-            artists: [],
-            playlists: [],
-            stations: [],
-            curators: [],
-            recordLabels: [],
-            activities: [],
-            counts: {
-              songs: songs.length,
-              albums: 0,
-              artists: 0,
-              playlists: 0,
-              stations: 0,
-              curators: 0,
-            },
-          }))
-        : searchCatalog(instance, trimmed, { limit: SEARCH_OVERVIEW_LIMIT });
       const results = await Promise.allSettled([
-        catalogSearch,
-        searchResources(instance, trimmed, "library", {
+        searchCatalog(instance, trimmed, {
           limit: SEARCH_OVERVIEW_LIMIT,
+          signal,
+        }),
+        searchMusicResources(instance, trimmed, {
+          limit: SEARCH_OVERVIEW_LIMIT,
+          signal,
         }),
       ]);
       if (requestId !== searchRequestId) return [];
@@ -664,6 +699,9 @@ export function createDiscovery(
   const suggestSearch = async (term: string): Promise<void> => {
     const trimmed = term.trim();
     const requestId = ++suggestRequestId;
+    suggestAbort?.abort();
+    suggestAbort = new AbortController();
+    const { signal } = suggestAbort;
     const current = getState().search;
     if (trimmed.length < 2 || current.activeSource !== "catalog") {
       setSearchState({
@@ -681,7 +719,9 @@ export function createDiscovery(
       },
     });
     try {
-      const items = await loadSearchSuggestions(requireMusic(), trimmed);
+      const items = await loadSearchSuggestions(requireMusic(), trimmed, {
+        signal,
+      });
       if (requestId !== suggestRequestId) return;
       setSearchState({
         suggestions: { term: trimmed, status: "success", items },
@@ -782,6 +822,10 @@ export function createDiscovery(
       radioGenreRequestId += 1;
       searchRequestId += 1;
       suggestRequestId += 1;
+      searchAbort?.abort();
+      suggestAbort?.abort();
+      browseGenresFailed = false;
+      radioGenresFailed = false;
       lastSearchTracks = [];
       resultTerms = { catalog: "", library: "" };
       resetDiscoveryState();

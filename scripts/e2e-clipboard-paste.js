@@ -7,9 +7,10 @@
  *  - A synthetic click reads the clipboard; only a trusted user gesture may.
  *  - The generic clipboard-manager read permission survived the hardening, so
  *    any script in the window can read silently again.
- *  - The built bundle still imports the plugin read or the custom read command
- *    is missing from the capability.
+ *  - The bundle still imports the plugin read, or the capability lacks ours.
  *  - Paste leaves the input, menu, focus, or the tester's clipboard dirty.
+ *  - A clipboard that cannot be borrowed leaves Arlet's half unproven, or the
+ *    stand-in lets a real read through.
  */
 
 // In a dialog's field the menu must show above the dialog, focus an item that
@@ -312,6 +313,43 @@ async function seedAndPaste(page, check) {
   const seedVerified = readSummary(seededRead);
   if (!seedMatches) return { seeded, seedVerified };
 
+  return { seeded, seedVerified, ...(await drivePaste(page, check)) };
+}
+
+/**
+ * Answers the paste command in the page with the fixture text, so the clipboard
+ * is neither read nor written. A probe command shows the answer is in place
+ * before the paste command is ever sent.
+ */
+function standInForClipboard(page) {
+  return page.evaluate(`
+    const saved = window.fetch;
+    window.__ARLET_E2E_PASTE_FETCH__ = saved;
+    window.fetch = (input, init) => {
+      const url = new URL(String(input?.url ?? input), location.href);
+      const command = decodeURIComponent(url.pathname.slice(1));
+      if (url.hostname !== "ipc.localhost" || !["paste_clipboard_text", "e2e_probe"].includes(command)) {
+        return saved.call(window, input, init);
+      }
+      return Promise.resolve(new Response(${JSON.stringify(JSON.stringify(KNOWN_TEXT))}, {
+        headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+      }));
+    };
+    try {
+      return (await window.__TAURI_INTERNALS__.invoke("e2e_probe")) === ${JSON.stringify(KNOWN_TEXT)};
+    } catch {
+      return false;
+    }`);
+}
+
+const endStandIn = (page) =>
+  page.evaluate(`
+    if (window.__ARLET_E2E_PASTE_FETCH__) window.fetch = window.__ARLET_E2E_PASTE_FETCH__;
+    delete window.__ARLET_E2E_PASTE_FETCH__;
+    return true;`);
+
+/** The Paste clicks and keys, with a read that will return the fixture text. */
+async function drivePaste(page, check) {
   const focused = await step("focus input", focusInput(page));
   const inputPoint = await step("input point", centerOf(page, INPUT));
   if (!focused || !inputPoint) {
@@ -319,7 +357,7 @@ async function seedAndPaste(page, check) {
       focused,
       inputPoint,
     });
-    return { seeded, seedVerified };
+    return {};
   }
 
   // 1. A synthetic click closes the menu but must not read or insert anything.
@@ -402,8 +440,6 @@ async function seedAndPaste(page, check) {
     return true;
   `);
   return {
-    seeded,
-    seedVerified,
     untrusted,
     paste: { pasteMenu, pasted, inputMatches, focusAfterPaste },
     keyboard,
@@ -474,6 +510,26 @@ async function pasteChecks(page, check, artifactDir, recorded) {
       skipped: clipboard.reason,
       kind: clipboard.kind,
     });
+    // Arlet's half needs no clipboard: the same clicks with a stand-in read.
+    try {
+      const standingIn = await standInForClipboard(page);
+      check(
+        "the paste command can be answered without the clipboard",
+        standingIn,
+        {
+          standingIn,
+        },
+      );
+      if (!standingIn) return;
+      const outcome = await drivePaste(page, check);
+      recorded.push(outcome);
+      fs.writeFileSync(
+        path.join(artifactDir, "clipboard-paste.json"),
+        `${JSON.stringify({ standIn: true, pluginRead, readImports, previousRead, ...outcome }, null, 2)}\n`,
+      );
+    } finally {
+      await endStandIn(page);
+    }
     return;
   }
 

@@ -2,6 +2,7 @@ import {
   LIBRARY_PAGE_LIMIT,
   type AppleMusicLibraryClient,
 } from "../musickit/library.ts";
+import { CATALOG_TRACK_PAGE_LIMIT } from "../musickit/library-pages.ts";
 import { LIBRARY_CACHE_SCOPE, type CachedPage } from "../library/cache.ts";
 import type { MusicSource } from "../domain/music.ts";
 import { httpStatusOf } from "../musickit/errors.ts";
@@ -24,6 +25,8 @@ import {
 } from "./controller-support.ts";
 import {
   OFFLINE_MESSAGE,
+  PUBLISH_BATCH_PAGES,
+  PUBLISH_EVERY_PAGE_LIMIT,
   cachedDetailPatch,
   chunkedCachePages,
   detailChildren,
@@ -42,10 +45,26 @@ import {
  */
 const MAX_DETAIL_ITEMS = 100_000;
 
-/** Show every page up to this many items, then throttle publishes. */
-const DETAIL_PUBLISH_EVERY_PAGE_LIMIT = 1_000;
-/** Pages between intermediate publishes beyond the short-list limit. */
-const DETAIL_PUBLISH_PAGES = 10;
+/** Album header fields read after the album itself. */
+const EXTRA_FIELDS = ["shelves", "recordLabelId", "recordLabelName"] as const;
+
+const savedExtras = (
+  header: LibraryEntity | undefined,
+): Partial<LibraryEntity> =>
+  Object.fromEntries(
+    EXTRA_FIELDS.flatMap((field) =>
+      header?.[field] === undefined ? [] : [[field, header[field]]],
+    ),
+  );
+
+/** The first page stays small so it shows sooner. */
+const trackPageLimit = (
+  source: MusicSource,
+  cursor: string | undefined,
+): number =>
+  cursor && source === "catalog"
+    ? CATALOG_TRACK_PAGE_LIMIT
+    : LIBRARY_PAGE_LIMIT;
 
 /**
  * Apple's sign that a list changed, so an unchanged one is not paged again:
@@ -64,6 +83,8 @@ interface DetailResult {
   next?: string;
   /** The header loaded and its list did not. */
   error?: string;
+  /** Header fields that arrive after the songs. */
+  extras?: Promise<Partial<LibraryEntity> | undefined>;
 }
 
 export interface DetailLoaderDeps extends LibraryLoaderDeps {
@@ -146,50 +167,35 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
   ): Promise<{ items: LibraryEntity[]; next?: string }> => {
     const page = await client.getAlbumTracks(id, source, {
       cursor,
-      limit: LIBRARY_PAGE_LIMIT,
+      limit: trackPageLimit(source, cursor),
     });
     return { items: asLibraryEntities(page), next: asNext(page) };
   };
 
   /**
-   * `first` is the artist's views page when the artist request carried it;
-   * the rest is requested through the same `next` path.
+   * The artist's first album page; the rest load like any long list. `first`
+   * is the views page when the artist request carried it.
    */
   const loadArtistAlbums = async (
     id: string,
     source: MusicSource,
     artistName: unknown,
     first?: { items: unknown[]; next?: string },
-  ): Promise<{ items: LibraryEntity[]; error?: string }> => {
+  ): Promise<{ items: LibraryEntity[]; next?: string; error?: string }> => {
     let refused: string | undefined;
     const client = getLibraryClient();
     // Test and preview clients may not implement the relationship.
     if (client && typeof client.getArtistAlbums === "function") {
       // The artist's own albums relationship lists every album, not just
       // those on the first loaded page of the whole library.
-      const albums: LibraryEntity[] = [];
-      let cursor: string | undefined;
       try {
-        const seen = new Set<string>();
-        let loaded = first;
-        do {
-          // Apple pages an artist's albums (25 at a time in the catalog).
-          const page =
-            loaded ?? (await client.getArtistAlbums(id, cursor, source));
-          loaded = undefined;
-          albums.push(...asLibraryEntities(page));
-          cursor = followableCursor(asNext(page));
-          if (cursor && seen.has(cursor)) break;
-          if (cursor) seen.add(cursor);
-        } while (cursor && albums.length < MAX_DETAIL_ITEMS);
-        return { items: albums };
+        const page =
+          first ?? (await client.getArtistAlbums(id, undefined, source));
+        return { items: asLibraryEntities(page), next: asNext(page) };
       } catch (error) {
-        const failed = cursor?.split("?", 1)[0] ?? `${source} artist albums`;
         log(
-          `Artist albums request failed (${failed}): ${safeErrorMessage(error)}`,
+          `Artist albums request failed (${source}): ${safeErrorMessage(error)}`,
         );
-        // A later page failed: keep the albums already loaded.
-        if (albums.length > 0) return { items: albums };
         // Apple answers 404 where there is no such list.
         if (httpStatusOf(error) !== 404) refused = safeErrorMessage(error);
         // Fall back to the loaded library so a failed relationship request
@@ -226,9 +232,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
    */
   const loadRemainingDetailPages = async (
     kind: DetailKind,
-    id: string,
-    source: MusicSource,
-    first: { item?: LibraryEntity; items: LibraryEntity[]; next: string },
+    first: { items: LibraryEntity[]; next: string },
     fetchPage: (
       cursor: string,
     ) => Promise<{ items: LibraryEntity[]; next?: string }>,
@@ -238,8 +242,6 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
   ): Promise<
     { items: LibraryEntity[]; next?: string; failed?: string } | undefined
   > => {
-    const generation = cache.currentGeneration();
-    const cacheSection = detailCacheSection(kind, id, source);
     const cursors = new Set<string>();
     const items = [...first.items];
     let cursor: string | undefined = followableCursor(first.next);
@@ -253,7 +255,8 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
       // Nobody is waiting for the rest; the next visit starts again.
       if (hasLeft()) return undefined;
       if (cursors.has(cursor)) {
-        failure = `Apple Music repeated a ${kind} page.`;
+        const article = kind === "playlist" ? "a" : "an";
+        failure = `Apple Music repeated ${article} ${kind} page.`;
         log(`Detail paging stopped: ${failure}`);
         break;
       }
@@ -263,7 +266,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         page = await fetchPage(cursor);
       } catch (error) {
         failure = safeErrorMessage(error);
-        log(`Loading more ${kind} songs failed: ${failure}`);
+        log(`Loading more of the ${kind} failed: ${failure}`);
         break;
       }
       if (!isCurrent()) return undefined;
@@ -271,8 +274,8 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
       cursor = followableCursor(page.next);
       pagesSincePublish += 1;
       if (
-        items.length <= DETAIL_PUBLISH_EVERY_PAGE_LIMIT ||
-        pagesSincePublish >= DETAIL_PUBLISH_PAGES
+        items.length <= PUBLISH_EVERY_PAGE_LIMIT ||
+        pagesSincePublish >= PUBLISH_BATCH_PAGES
       ) {
         publish();
       }
@@ -284,22 +287,6 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
       if (pagesSincePublish > 0) publish();
       return { items, next: cursor, failed: failure };
     }
-    try {
-      await ensureLibraryCache(generation);
-      if (!isCurrent()) return undefined;
-      const updatedAt = now();
-      const entries = first.item ? [first.item, ...items] : items;
-      await enqueueCacheMutation(isCurrent, () =>
-        libraryCache.replaceSection(
-          LIBRARY_CACHE_SCOPE,
-          cacheSection,
-          chunkedCachePages(entries, cursor, updatedAt),
-        ),
-      );
-    } catch (error) {
-      log(`${detailLabels(kind).write}: ${safeErrorMessage(error)}`);
-    }
-    if (!isCurrent()) return undefined;
     return { items, next: cursor };
   };
 
@@ -493,54 +480,29 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         next: followableCursor(detail.next),
         updatedAt: now(),
       };
-      const morePages = Boolean(fetchMore && page.next);
-      if (morePages && !explicit && stalePage) {
-        const saved = unchangedRest(stalePage, detail, requestKey);
-        if (saved) {
-          const items = [...detail.items, ...saved];
+      // Until the extras arrive, the saved ones hold their place.
+      const fresh = detail.item;
+      if (detail.extras && fresh) {
+        detail.item = { ...savedExtras(stalePage?.items[0]), ...fresh };
+      }
+      let showingFresh = false;
+      const extrasMerged = detail.extras?.then((extras) => {
+        if (!extras || !fresh || !isCurrent()) return;
+        detail.item = { ...fresh, ...extras };
+        if (showingFresh) {
           setLibraryDetailState(
             kind,
-            {
-              status: "success",
-              source: "network",
-              item: detail.item,
-              resource: detail.item,
-              items,
-              ...detailChildren(kind, items),
-              next: undefined,
-              lastUpdatedAt: page.updatedAt,
-              stale: false,
-              error: undefined,
-            },
+            { item: detail.item, resource: detail.item },
             id,
             source,
           );
-          return;
         }
-      }
-      // A cached full list stays on screen while every page reloads, so a
-      // revisit never collapses to the first page and jumps the scroll.
-      const quiet = morePages && Boolean(stalePage?.items.length);
-      if (!morePages) {
-        await ensureLibraryCache(generation);
-        if (!isCurrent()) return;
-        try {
-          await enqueueCacheMutation(isCurrent, () =>
-            libraryCache.replaceSection(
-              LIBRARY_CACHE_SCOPE,
-              cacheSection,
-              chunkedCachePages(page.items, page.next, page.updatedAt),
-            ),
-          );
-        } catch (error) {
-          log(`${labels.write}: ${safeErrorMessage(error)}`);
-        }
-      }
-      if (!isCurrent()) return;
+      });
       const publish = (
         items: LibraryEntity[],
         next: string | undefined,
-      ): void =>
+      ): void => {
+        showingFresh = true;
         setLibraryDetailState(
           kind,
           {
@@ -558,13 +520,25 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
           id,
           source,
         );
+      };
+      const morePages = Boolean(fetchMore && page.next);
+      if (morePages && !explicit && stalePage) {
+        const saved = unchangedRest(stalePage, detail, requestKey);
+        if (saved) {
+          publish([...detail.items, ...saved], undefined);
+          await extrasMerged;
+          return;
+        }
+      }
+      // A cached full list stays on screen while every page reloads, so a
+      // revisit never collapses to the first page and jumps the scroll.
+      const quiet = morePages && Boolean(stalePage?.items.length);
       if (!quiet) publish(detail.items, page.next);
+      let whole = { items: detail.items, next: page.next };
       if (fetchMore && page.next) {
         const all = await loadRemainingDetailPages(
           kind,
-          id,
-          source,
-          { item: detail.item, items: detail.items, next: page.next },
+          { items: detail.items, next: page.next },
           (cursor) => fetchMore(client, cursor),
           isCurrent,
           hasLeft,
@@ -585,6 +559,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         if (all.failed) {
           // The pages already on screen stay; the error note explains why the
           // full refresh stopped and the cache keeps its last complete list.
+          if (stalePage?.items.length) showingFresh = false;
           setLibraryDetailState(
             kind,
             stalePage?.items.length
@@ -597,6 +572,26 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
         }
         publish(all.items, all.next);
         if (!all.next) detailRequests.markComplete(requestKey);
+        whole = { items: all.items, next: all.next };
+      }
+      // Saved once, after it is shown, with everything the header gained.
+      await extrasMerged;
+      if (!isCurrent()) return;
+      try {
+        await ensureLibraryCache(generation);
+        if (!isCurrent()) return;
+        const entries = detail.item
+          ? [detail.item, ...whole.items]
+          : whole.items;
+        await enqueueCacheMutation(isCurrent, () =>
+          libraryCache.replaceSection(
+            LIBRARY_CACHE_SCOPE,
+            cacheSection,
+            chunkedCachePages(entries, whole.next, page.updatedAt),
+          ),
+        );
+      } catch (error) {
+        log(`${labels.write}: ${safeErrorMessage(error)}`);
       }
     } catch (error) {
       if (!isCurrent()) return;
@@ -651,8 +646,14 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
     id: string,
     source: MusicSource = "library",
     options: DetailLoadOptions = {},
-  ): Promise<void> =>
-    loadDetailResource(
+  ): Promise<void> => {
+    if (kind === "artist" && source === "library") {
+      // The page also lists the saved albums Apple's catalog leaves out.
+      void showCachedSection("albums").catch((error: unknown) => {
+        log(`Saved albums unavailable: ${safeErrorMessage(error)}`);
+      });
+    }
+    return loadDetailResource(
       kind,
       id,
       source,
@@ -681,6 +682,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
                 )(id, source);
         if (!isCurrent()) return undefined;
         const detail: DetailResult = detailFromResponse(raw);
+        detail.extras = album?.extras as DetailResult["extras"];
         if (!detail.item && detail.items.length > 0) {
           detail.item = detail.items[0];
           detail.items = detail.items.slice(1);
@@ -702,6 +704,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
               artist?.albums,
             );
             detail.items = albums.items;
+            detail.next = albums.next;
             detail.error = albums.error;
           } catch (error) {
             detail.error = safeErrorMessage(error);
@@ -713,8 +716,12 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
       },
       kind === "album"
         ? (client, cursor) => loadAlbumTracks(client, id, source, cursor)
-        : undefined,
+        : async (client, cursor) => {
+            const page = await client.getArtistAlbums(id, cursor, source);
+            return { items: asLibraryEntities(page), next: asNext(page) };
+          },
     );
+  };
 
   const loadPlaylist = (
     id: string,
@@ -770,7 +777,7 @@ export function createDetailLoader(deps: DetailLoaderDeps) {
       async (client, cursor) => {
         const raw = await libraryMethod(client, "getPlaylistTracks")(
           id,
-          { cursor, limit: LIBRARY_PAGE_LIMIT },
+          { cursor, limit: trackPageLimit(source, cursor) },
           source,
         );
         return { items: asLibraryEntities(raw), next: asNext(raw) };

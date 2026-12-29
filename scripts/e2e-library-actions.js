@@ -6,7 +6,9 @@ import {
   leaveNoParkedQueue,
 } from "./e2e-helpers.js";
 
-const LIBRARY_SONG = "song-a";
+// A queued song reads type "song", so only its i. ID says it is in the library.
+const LIBRARY_SONG = "i.now-playing";
+const LIBRARY_SONG_CATALOG_ID = "1700000010";
 const CATALOG_SONG = "catalog-song";
 const LIBRARY_SONG_PATH = `/v1/me/ratings/library-songs/${LIBRARY_SONG}`;
 const CATALOG_SONG_PATH = `/v1/me/ratings/songs/${CATALOG_SONG}`;
@@ -404,8 +406,8 @@ async function checkFavoritesService(page, check) {
 
     await page.evaluate(`
       const fixture = window.__ARLET_E2E_MUSIC__;
-      fixture.configure({ favorites: {}, omitInFavorites: true, ratings: { "library-songs:album-d": 1 } });
-      fixture.setCurrentTrack("album-d");
+      fixture.configure({ favorites: {}, omitInFavorites: true, ratings: { "library-songs:i.rating-only": 1 } });
+      fixture.setCurrentTrack("i.rating-only");
       return true;`);
     const ratingOnly = await waitFor(page, favoriteIs("Undo favorite", "true"));
     check("without the inFavorites attribute the rating decides", ratingOnly, {
@@ -490,9 +492,9 @@ export async function runLibraryActions({ page, check }) {
       cleared &&
       JSON.stringify(songWrites) ===
         JSON.stringify([
-          // The player has the catalog ID; the fixture's menu target does not.
-          `POST ids[songs]=${LIBRARY_SONG}`,
-          `DELETE ids[library-songs]=${LIBRARY_SONG}`,
+          // The player and the menu row both have the catalog ID.
+          `POST ids[songs]=${LIBRARY_SONG_CATALOG_ID}`,
+          `DELETE ids[songs]=${LIBRARY_SONG_CATALOG_ID}`,
           `PUT ${LIBRARY_SONG_PATH}`,
           `DELETE ${LIBRARY_SONG_PATH}`,
         ]) &&
@@ -522,6 +524,15 @@ export async function runLibraryActions({ page, check }) {
     { menuFavorite: catalogMenuFavorite, addVisible: catalogAddVisible },
   );
 
+  // Recently Added was just read, so only the add can make it stale.
+  await page.evaluate(`location.hash = "#/library/recent"; return true;`);
+  const recentShown = await waitFor(
+    page,
+    `document.querySelector(".content-scroll [data-context-id]")`,
+  );
+  await sleep(1500);
+  await page.evaluate(`location.hash = "#/settings"; return true;`);
+
   await openMenu(page, CATALOG_SONG);
   await clickMenu(page, "add-to-library");
   const addRequested = await waitFor(
@@ -538,6 +549,19 @@ export async function runLibraryActions({ page, check }) {
       adds.length === 1 &&
       adds[0].query?.["ids[songs]"] === CATALOG_SONG,
     { adds: adds.map((r) => ({ query: r.query, method: r.method })) },
+  );
+
+  const recentMark = afterAdd.requests.length;
+  await page.evaluate(`location.hash = "#/library/recent"; return true;`);
+  const reread = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().requests.slice(${recentMark}).some((r) => r.path.startsWith("/v1/me/library/recently-added"))`,
+    6_000,
+  );
+  check(
+    "Recently Added is read again on its next visit after Add to library",
+    recentShown && reread,
+    { recentShown, reread },
   );
 
   // A rejected change must roll back to the server value and report a toast.
@@ -600,8 +624,8 @@ export async function runLibraryActions({ page, check }) {
     return true;
   `);
 
-  // MusicKit reports library playlist songs with a library type but a
-  // catalog ID. Lookups must follow the ID, not the type.
+  // A library song can be queued by its catalog ID. Lookups must follow the
+  // ID, not where the song was picked.
   const MIXED_ID = "1456789835";
   await page.evaluate(`
     const fixture = window.__ARLET_E2E_MUSIC__;

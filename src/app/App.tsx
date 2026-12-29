@@ -8,16 +8,23 @@ import {
   hasOpenDialog,
   isEditableTarget,
   isShortcutOverlayKey,
+  isTextEntryTarget,
   shortcutFor,
+  shortcutLetter,
   type ShortcutAction,
 } from "./shortcuts.ts";
 import { reportActionError } from "../components/action-errors.ts";
+import { toggleMute, volumeValueText } from "../components/VolumeControl.tsx";
+import { formatTime } from "../components/TransportControls.tsx";
 import {
   closeNowPlayingLeavingFullscreen,
   toggleWindowFullscreen,
 } from "../components/window-fullscreen.ts";
 import {
   AppProvider,
+  SPOKEN_EVENT,
+  speakSongAfter,
+  speakStatus,
   useAppController,
   useAppRouter,
   useAppSlices,
@@ -90,6 +97,80 @@ function createFailureStreak(controller: Pick<AppController, "log">): {
   };
 }
 
+/** True when the page on screen already says why its refresh failed. */
+function pageShows(message: string): boolean {
+  const text = document.querySelector(".content-scroll")?.textContent ?? "";
+  // Home and Radio join one reason per failed request with "; ".
+  return message.split("; ").some((part) => part && text.includes(part));
+}
+
+/** Logs a failed refresh, and says why where the page itself does not. */
+function reportRefreshFailure(
+  controller: Pick<AppController, "log">,
+): (error: unknown) => void {
+  return (error) => {
+    logFailure(controller, "Refresh failed")(error);
+    // A task later, so the page has rendered the failure.
+    window.setTimeout(() => {
+      if (!pageShows(safeErrorMessage(error))) reportActionError(error);
+    }, 0);
+  };
+}
+
+// A held seek key takes about five steps a second.
+const HELD_SEEK_GAP_MS = 200;
+
+/** Keys that move focus, so what follows is keyboard use. */
+function movesFocus(event: KeyboardEvent): boolean {
+  if (event.key === "Tab") return true;
+  if (!event.key.startsWith("Arrow")) return false;
+  // Arrows with a modifier are shortcuts, which leave the focus alone.
+  return !(event.ctrlKey || event.altKey || event.shiftKey || event.metaKey);
+}
+
+/** A focused slider already says its own value. */
+function sliderSpeaks(label: "Volume" | "Playback position"): boolean {
+  return (
+    document.activeElement?.matches(`input[aria-label="${label}"]`) === true
+  );
+}
+
+function speakVolume(): void {
+  if (sliderSpeaks("Volume")) return;
+  const { volume, muted } = getState().playback;
+  speakStatus(
+    muted || volume <= 0 ? "Muted" : `Volume ${volumeValueText(volume)}`,
+  );
+}
+
+function speakPosition(): void {
+  if (sliderSpeaks("Playback position")) return;
+  const { positionSeconds, durationSeconds, pendingRestore } =
+    getState().playback;
+  // A parked station has no position to move.
+  if (durationSeconds <= 0 || pendingRestore?.station) return;
+  speakStatus(formatTime(positionSeconds));
+}
+
+/** Speaks the user's own playback commands, which the screen only shows. */
+function SpokenStatus(): JSX.Element {
+  const [said, setSaid] = useState({ message: "", count: 0 });
+  useEffect(() => {
+    const onSpoken = (event: Event): void => {
+      const message = (event as CustomEvent<string>).detail;
+      setSaid((last) => ({ message, count: last.count + 1 }));
+    };
+    window.addEventListener(SPOKEN_EVENT, onSpoken);
+    return () => window.removeEventListener(SPOKEN_EVENT, onSpoken);
+  }, []);
+  // A new node each time, so the same words are said again.
+  return (
+    <div className="sr-only spoken-status" role="status" data-spoken-status>
+      <span key={said.count}>{said.message}</span>
+    </div>
+  );
+}
+
 /** Runs a transport shortcut; false means it did not apply to this state. */
 function runShortcut(
   controller: AppController,
@@ -105,21 +186,24 @@ function runShortcut(
       return true;
     case "next":
       if (!transportReady) return false;
-      void controller.next().catch(reportActionError);
+      void speakSongAfter(controller.next).catch(reportActionError);
       return true;
     case "previous":
       if (!transportReady) return false;
-      void controller.previous().catch(reportActionError);
+      void speakSongAfter(controller.previous).catch(reportActionError);
       return true;
     case "seekBy":
       if (!transportReady) return false;
       controller.seekBy(action.seconds);
+      speakPosition();
       return true;
     case "adjustVolume":
       controller.adjustVolume(action.delta);
+      speakVolume();
       return true;
     case "toggleMute":
-      controller.toggleMute();
+      toggleMute(controller);
+      speakVolume();
       return true;
     case "closeNowPlaying":
       if (!ui.nowPlayingOpen) return false;
@@ -170,8 +254,19 @@ function AppLayout({
     if (getState().ui.nowPlayingOpen) void closeNowPlayingLeavingFullscreen();
   }, [pageKey]);
 
+  // Whether the focus was last placed by a pointer: a clicked button must not
+  // keep Space from playback.
+  const clickFocus = useRef(false);
+
   // Layout effect, so keys work as soon as the shell is on screen.
   useLayoutEffect(() => {
+    let lastSeekAt = 0;
+    const onPointerDown = (): void => {
+      clickFocus.current = true;
+    };
+    const onFocusKey = (event: KeyboardEvent): void => {
+      if (movesFocus(event)) clickFocus.current = false;
+    };
     const onKeyDown = (event: KeyboardEvent): void => {
       const miniActive = getState().ui.miniPlayer === true;
       // Taken from the WebView first, also where Arlet then does nothing.
@@ -179,10 +274,15 @@ function AppLayout({
       if (browser) {
         const used = event.defaultPrevented;
         event.preventDefault();
-        if (browser === "refresh" && !used && !hasOpenDialog()) {
+        if (
+          browser === "refresh" &&
+          !used &&
+          !event.repeat &&
+          !hasOpenDialog()
+        ) {
           void controller
             .refreshCurrentData()
-            .catch(logFailure(controller, "Refresh failed"));
+            .catch(reportRefreshFailure(controller));
         }
         return;
       }
@@ -194,17 +294,17 @@ function AppLayout({
         event.shiftKey &&
         !event.altKey &&
         !event.metaKey &&
-        event.key.toLowerCase() === "m"
+        shortcutLetter(event) === "m"
       ) {
         // Entering is blocked while typing or in a dialog; leaving never is.
         if (
           !miniActive &&
-          (isEditableTarget(event.target) || hasOpenDialog())
+          (isTextEntryTarget(event.target) || hasOpenDialog())
         ) {
           return;
         }
         event.preventDefault();
-        void toggleMiniPlayer().catch(reportActionError);
+        if (!event.repeat) void toggleMiniPlayer().catch(reportActionError);
         return;
       }
       if (
@@ -217,11 +317,27 @@ function AppLayout({
       ) {
         if (isEditableTarget(event.target) || hasOpenDialog()) return;
         event.preventDefault();
-        void exitMiniPlayer().catch(reportActionError);
+        if (!event.repeat) void exitMiniPlayer().catch(reportActionError);
         return;
       }
-      const action = shortcutFor(event, singleKeys);
+      const action = shortcutFor(event, singleKeys, clickFocus.current);
+      if (action) {
+        // A held key repeats only seeking, slowed down, and volume.
+        const held =
+          event.repeat &&
+          action.type !== "adjustVolume" &&
+          (action.type !== "seekBy" ||
+            event.timeStamp - lastSeekAt < HELD_SEEK_GAP_MS);
+        if (held) {
+          event.preventDefault();
+          return;
+        }
+        if (action.type === "seekBy") lastSeekAt = event.timeStamp;
+      }
       if (action && runShortcut(controller, action)) {
+        event.preventDefault();
+      } else if (action?.type === "togglePlayback" && clickFocus.current) {
+        // With nothing to toggle yet, the clicked button must not run again.
         event.preventDefault();
       } else if (isShortcutOverlayKey(event, singleKeys)) {
         // Typing `?` in a field or stacking on another dialog must not open it.
@@ -230,34 +346,42 @@ function AppLayout({
           return;
         }
         event.preventDefault();
-        setShortcutsOpen(true);
+        if (!event.repeat) setShortcutsOpen(true);
       } else if (
         event.ctrlKey &&
         event.shiftKey &&
-        event.key.toLowerCase() === "d"
+        shortcutLetter(event) === "d"
       ) {
         if (!import.meta.env.DEV) return;
         event.preventDefault();
+        if (event.repeat) return;
         setUiState({ diagnosticsOpen: !getState().ui.diagnosticsOpen });
       } else if (
         event.ctrlKey &&
-        event.key.toLowerCase() === "k" &&
+        shortcutLetter(event) === "k" &&
         !miniActive
       ) {
         if (hasOpenDialog()) return;
         event.preventDefault();
-        openSearch();
+        if (!event.repeat) openSearch();
       } else if (event.altKey && event.key === "ArrowLeft") {
         // Prevented even behind a dialog, or the WebView goes back itself.
         event.preventDefault();
-        if (!hasOpenDialog()) router.back();
+        if (!event.repeat && !hasOpenDialog()) router.back();
       } else if (event.altKey && event.key === "ArrowRight") {
         event.preventDefault();
-        if (!hasOpenDialog()) router.forward();
+        if (!event.repeat && !hasOpenDialog()) router.forward();
       }
     };
+    // Capture, so a handler that stops the event cannot hide the input type.
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onFocusKey, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onFocusKey, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [controller, router]);
 
   // Quitting waits for the queue position to be saved (see tray.rs).
@@ -283,8 +407,8 @@ function AppLayout({
       const run: Record<WindowsMediaControl, () => unknown> = {
         play: () => controller.play(),
         pause: () => controller.pause(),
-        next: () => controller.next(),
-        previous: () => controller.previous(),
+        next: () => speakSongAfter(controller.next),
+        previous: () => speakSongAfter(controller.previous),
       };
       void Promise.resolve()
         .then(run[control])
@@ -444,6 +568,7 @@ export function App({
       {/* Outside the layout, so a toast survives the mini player switch. */}
       <ActionToasts />
       <UpdateModals />
+      <SpokenStatus />
     </AppProvider>
   );
 }

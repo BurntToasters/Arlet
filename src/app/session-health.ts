@@ -17,6 +17,14 @@ const REJECTED_REASONS = new Set(["UNAUTHORIZED_ERROR", "ACCESS_DENIED"]);
 export const TOKEN_REFRESH_INTERVAL_MS = 5 * 60_000;
 /** Survives the reload a new token triggers, so the limit holds across it. */
 const TOKEN_REFRESH_KEY = "arlet-developer-token-refresh";
+/** How long before expiry a newer access token is looked for and announced. */
+export const TOKEN_EXPIRY_WARNING_DAYS = 14;
+
+/**
+ * "reloading": a new token is being applied. "pending": not known yet.
+ * "unchanged": the newest token is the one already in use.
+ */
+export type DeveloperTokenRefresh = "reloading" | "pending" | "unchanged";
 
 export interface DeveloperTokenRetryDependencies {
   /** The token MusicKit was configured with. */
@@ -59,18 +67,19 @@ function writeRefresh(refresh: TokenRefresh): void {
 
 /**
  * Apple answers 401 when it is the developer token it refuses, so a newer one
- * is tried before the sign-in is blamed. Resolves true while that is still
- * open, and false once a freshly fetched token is the one already refused.
+ * is tried before the sign-in is blamed.
  */
 export function createDeveloperTokenRetry(
   dependencies: DeveloperTokenRetryDependencies,
-): () => Promise<boolean> {
+): () => Promise<DeveloperTokenRefresh> {
   let applying = false;
   let last = readRefresh();
   return async () => {
-    if (applying) return true;
+    if (applying) return "reloading";
     const at = dependencies.now();
-    if (last && at - last.at < TOKEN_REFRESH_INTERVAL_MS) return !last.fetched;
+    if (last && at - last.at < TOKEN_REFRESH_INTERVAL_MS) {
+      return last.fetched ? "unchanged" : "pending";
+    }
     last = { at, fetched: false };
     writeRefresh(last);
     let token: string;
@@ -78,15 +87,15 @@ export function createDeveloperTokenRetry(
       token = await dependencies.fetch();
     } catch {
       dependencies.log("Apple Music access could not be refreshed.");
-      return true;
+      return "pending";
     }
     last = { at, fetched: true };
     writeRefresh(last);
-    if (!token || token === dependencies.current()) return false;
+    if (!token || token === dependencies.current()) return "unchanged";
     applying = true;
     dependencies.log("Apple Music access was renewed. Reloading to use it.");
     dependencies.apply();
-    return true;
+    return "reloading";
   };
 }
 
@@ -107,8 +116,12 @@ export interface SessionHealthDependencies {
   probe(): Promise<unknown>;
   /** The probe was refused with 401 or 403. */
   onExpired(reason: string): void;
-  /** True while a 401 may still be the developer token's fault. */
-  retryDeveloperToken(): Promise<boolean>;
+  /** Looks for a newer developer token, and applies one. */
+  retryDeveloperToken(): Promise<DeveloperTokenRefresh>;
+  /** One catalog request, which needs only the developer token. */
+  probeDeveloperToken(): Promise<unknown>;
+  /** Apple refuses Arlet's own token, and there is no newer one. */
+  onAccessRefused(): void;
   /** An expired developer token makes probe refusals meaningless. */
   developerTokenExpired(): boolean;
   /** False when expiry is already known or sign-in is in flux. */
@@ -125,6 +138,8 @@ export interface SessionHealth {
   /** Flags an error that may mean an expired sign-in, then verifies once. */
   suspect(error: unknown, path?: string): void;
   verify(): Promise<void>;
+  /** A sign-in failed: the developer token may be the reason. */
+  checkDeveloperToken(): Promise<void>;
   /**
    * Runs the check a sign-in in progress deferred. Errors from requests sent
    * while it finished would otherwise never be looked at again.
@@ -156,6 +171,16 @@ export function createSessionHealth(
     }
   };
 
+  /** True once Apple refuses a catalog request too: not the user's sign-in. */
+  const developerTokenRefused = async (): Promise<boolean> => {
+    try {
+      await dependencies.probeDeveloperToken();
+      return false;
+    } catch (error) {
+      return httpStatusOf(error) === 401;
+    }
+  };
+
   const verify = (): Promise<void> => {
     const epoch = dependencies.epoch();
     syncEpoch(epoch);
@@ -166,33 +191,46 @@ export function createSessionHealth(
       return Promise.resolve();
     }
     deferredEpoch = undefined;
-    if (!dependencies.musicKitAuthorized()) {
-      // MusicKit already dropped the token, so no probe can succeed.
-      if (dependencies.epoch() === epoch && dependencies.active()) {
-        dependencies.onExpired("MusicKit no longer holds a user token");
-      }
-      return Promise.resolve();
+    // MusicKit drops its token on any 401, then no probe can succeed.
+    const held = dependencies.musicKitAuthorized();
+    if (held) {
+      const at = dependencies.now();
+      if (at - lastProbeAt < PROBE_COOLDOWN_MS) return Promise.resolve();
+      lastProbeAt = at;
     }
-    const at = dependencies.now();
-    if (at - lastProbeAt < PROBE_COOLDOWN_MS) return Promise.resolve();
-    lastProbeAt = at;
     const flight = { epoch, promise: Promise.resolve() };
     inFlight = flight;
-    flight.promise = (async () => {
+    /** The requests below take a while; the account may have changed. */
+    const stale = (): boolean =>
+      dependencies.epoch() !== epoch || !dependencies.active();
+    /** True when the developer token explains the refusal. */
+    const developerTokenAtFault = async (
+      refresh: DeveloperTokenRefresh,
+    ): Promise<boolean> => {
+      if (refresh === "reloading") return true;
+      if (stale() || !(await developerTokenRefused())) return false;
+      if (!stale()) dependencies.onAccessRefused();
+      return true;
+    };
+    const lostToken = async (): Promise<void> => {
+      const refresh = await dependencies.retryDeveloperToken();
+      if (stale() || (await developerTokenAtFault(refresh)) || stale()) return;
+      dependencies.onExpired("MusicKit no longer holds a user token");
+    };
+    const probeSignIn = async (): Promise<void> => {
       try {
         await dependencies.probe();
-        if (dependencies.epoch() === epoch && dependencies.active()) {
-          dependencies.log("Sign-in check passed.");
-        }
+        if (!stale()) dependencies.log("Sign-in check passed.");
       } catch (error) {
-        if (dependencies.epoch() !== epoch || !dependencies.active()) return;
+        if (stale()) return;
         const status = httpStatusOf(error);
         const reason = musicKitReasonOf(error);
-        if (status === 401 && (await dependencies.retryDeveloperToken())) {
-          return;
+        if (status === 401) {
+          const refresh = await dependencies.retryDeveloperToken();
+          if (refresh === "pending") return;
+          if (await developerTokenAtFault(refresh)) return;
         }
-        // The token fetch above takes a while; the account may have changed.
-        if (dependencies.epoch() !== epoch || !dependencies.active()) return;
+        if (stale()) return;
         if (
           status === 401 ||
           status === 403 ||
@@ -204,6 +242,11 @@ export function createSessionHealth(
         } else {
           dependencies.log("Sign-in check inconclusive; keeping the session.");
         }
+      }
+    };
+    flight.promise = (async () => {
+      try {
+        await (held ? probeSignIn() : lostToken());
       } finally {
         // An older request must not clear a newer epoch's deduplication slot.
         if (inFlight === flight) inFlight = undefined;
@@ -223,6 +266,13 @@ export function createSessionHealth(
       if (suspicious) void verify();
     },
     verify,
+    async checkDeveloperToken(): Promise<void> {
+      if (dependencies.developerTokenExpired()) return;
+      const epoch = dependencies.epoch();
+      const refresh = await dependencies.retryDeveloperToken();
+      if (refresh !== "unchanged" || !(await developerTokenRefused())) return;
+      if (dependencies.epoch() === epoch) dependencies.onAccessRefused();
+    },
     afterTransition(): Promise<void> {
       const epoch = dependencies.epoch();
       syncEpoch(epoch);

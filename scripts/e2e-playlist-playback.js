@@ -605,6 +605,105 @@ async function checkRefusedStartKeepsPlaylist(page, check) {
   }
 }
 
+const PLAYER_BUTTON = (label) =>
+  `document.querySelector('.player-bar button[aria-label="${label}"]')`;
+
+const toastWith = (page, text) =>
+  waitFor(
+    page,
+    `${TOASTS}.some((node) => node.includes(${JSON.stringify(text)}))`,
+  );
+
+/**
+ * Failure modes: MusicKit resolves a resume or a Next that failed, so nothing
+ * is said; or a failure without text shows MusicKit's reason code.
+ */
+async function checkHiddenStartFailures(page, check) {
+  await page.evaluate(`
+    ${FIXTURE}.reset();
+    location.hash = "#/album/album-1";
+    return true;
+  `);
+  await dismissToasts(page);
+  await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album" && document.querySelector(".library-track-row")`,
+  );
+  try {
+    await page.evaluate(`
+      document.querySelector(".library-track-row")?.click();
+      return true;
+    `);
+    await waitFor(page, `${PLAYER_BUTTON("Pause")}`);
+    await sleep(400);
+    await page.evaluate(`${PLAYER_BUTTON("Pause")}?.click(); return true;`);
+    await waitFor(page, `${PLAYER_BUTTON("Play")}`);
+    await sleep(400);
+    await page.evaluate(`
+      ${FIXTURE}.configure({ rejectPlay: "DEVICE_LIMIT" });
+      ${PLAYER_BUTTON("Play")}?.click();
+      return true;
+    `);
+    const said = await toastWith(page, "another device");
+    await page.evaluate(
+      `${FIXTURE}.configure({ rejectPlay: false }); return true;`,
+    );
+    await sleep(400);
+    await page.evaluate(`${PLAYER_BUTTON("Play")}?.click(); return true;`);
+    const resumed = await waitFor(page, `${PLAYER_BUTTON("Pause")}`);
+    check(
+      "a resume MusicKit hides the failure of says why, and Play works again",
+      said && resumed,
+      { said, resumed, toasts: await page.evaluate(`return ${TOASTS};`) },
+    );
+
+    await dismissToasts(page);
+    await sleep(400);
+    await page.evaluate(`
+      ${FIXTURE}.configure({ rejectSkip: "NETWORK_ERROR" });
+      ${PLAYER_BUTTON("Next song")}?.click();
+      return true;
+    `);
+    const skipSaid = await toastWith(page, "Fixture skip rejected");
+    check("a Next that MusicKit cannot start says why", skipSaid, {
+      toasts: await page.evaluate(`return ${TOASTS};`),
+    });
+
+    await dismissToasts(page);
+    await sleep(400);
+    await page.evaluate(`
+      ${FIXTURE}.configure({
+        rejectSkip: false,
+        rejectPlay: "SERVER_ERROR",
+        rejectWithoutText: true,
+      });
+      document.querySelectorAll(".library-track-row")[1]?.click();
+      return true;
+    `);
+    const sentence = await toastWith(page, "couldn't start playback");
+    const shown = await page.evaluate(`return [
+      ...${TOASTS},
+      document.querySelector(".player-error")?.getAttribute("title") ?? "",
+      document.querySelector(".player-error")?.textContent ?? "",
+    ];`);
+    check(
+      "a failed Play shows a sentence, never MusicKit's reason code",
+      sentence && !shown.some((text) => /[A-Z]+_[A-Z]+/.test(text)),
+      { shown },
+    );
+  } finally {
+    await page.evaluate(`
+      ${FIXTURE}.configure({
+        rejectPlay: false,
+        rejectSkip: false,
+        rejectWithoutText: false,
+      });
+      return true;
+    `);
+    await dismissToasts(page);
+  }
+}
+
 /** Plays one song, then adds all of playlist-big from its menu. */
 async function addBigPlaylist(page, item) {
   await page.evaluate(`
@@ -744,19 +843,29 @@ export async function runPlaylistPlayback({ page, check }) {
     "song-e",
     "song-f",
   ];
+  // MusicKit keeps one copy of a repeated ID, at its last occurrence.
+  const keptPlaylistIds = [
+    "song-a",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+  ];
   // Arlet's request: the whole paginated playlist in playlist order, started at
-  // the clicked row (startWith 3), with shuffle on. MusicKit's order is checked
-  // separately below: with shuffle on it reshuffles on setQueue.
+  // the clicked song in the list MusicKit keeps, with shuffle on. MusicKit's
+  // order is checked separately below: with shuffle on it reshuffles on
+  // setQueue.
   const playlistRequest = setQueuesIn(playlistSnapshot)[0];
   const playlistPlay = lastPlay(playlistSnapshot);
   check(
     "middle playlist occurrence keeps the full paginated queue and selects that duplicate",
     playlistStarted &&
       clicked.count >= 4 &&
-      sameIds(playlistRequest?.ids, expectedPlaylistIds) &&
-      playlistRequest?.options?.startWith === 3 &&
+      sameIds(playlistRequest?.ids, keptPlaylistIds) &&
+      playlistRequest?.ids?.[playlistRequest?.options?.startWith] ===
+        "song-duplicate" &&
       playlistRequest?.shuffle === true &&
-      sameSet(ids(playlistSnapshot), expectedPlaylistIds) &&
+      sameSet(ids(playlistSnapshot), keptPlaylistIds) &&
       playlistSnapshot.queue?.activeId === "song-duplicate" &&
       playlistPlay?.id === "song-duplicate" &&
       playlistPlay?.index === currentIndex(playlistSnapshot),
@@ -774,7 +883,7 @@ export async function runPlaylistPlayback({ page, check }) {
   await openQueueDrawer(page);
   const drawerReady = await waitFor(
     page,
-    `document.querySelectorAll(".queue-drawer .queue-list li").length === 6`,
+    `document.querySelectorAll(".queue-drawer .queue-list li").length === ${keptPlaylistIds.length}`,
   );
   const drawerSnapshot = await snapshotOf(page);
   const drawer = await page.evaluate(`
@@ -791,7 +900,7 @@ export async function runPlaylistPlayback({ page, check }) {
   check(
     "Playing Next shows all playlist occurrences in MusicKit's shuffled order with the selected occurrence active",
     drawerReady &&
-      drawer.count === 6 &&
+      drawer.count === keptPlaylistIds.length &&
       drawer.activeIndex === currentIndex(drawerSnapshot) &&
       sameIds(drawer.rowIds, ids(drawerSnapshot)) &&
       sameIds(
@@ -799,7 +908,7 @@ export async function runPlaylistPlayback({ page, check }) {
         drawerSnapshot.queue.items.map((item) => item.title),
       ) &&
       drawer.titles.filter((title) => title === "Duplicate Occurrence")
-        .length === 2,
+        .length === 1,
     drawer,
   );
 
@@ -903,12 +1012,12 @@ export async function runPlaylistPlayback({ page, check }) {
   check(
     "shuffle off follows playlist order while preserving the clicked occurrence",
     shuffleDisabled &&
-      sameIds(ids(afterOff), expectedPlaylistIds) &&
-      currentIndex(afterOff) === 3 &&
+      sameIds(ids(afterOff), keptPlaylistIds) &&
+      currentIndex(afterOff) === 2 &&
       afterOff.queue.activeId === "song-duplicate" &&
       offNext.queue.activeId === "song-e" &&
-      currentIndex(offNext) === 4 &&
-      currentIndex(offPrevious) === 3,
+      currentIndex(offNext) === 3 &&
+      currentIndex(offPrevious) === 2,
     {
       before: offStart.queue,
       afterOff: afterOff.queue,
@@ -1376,7 +1485,7 @@ export async function runPlaylistPlayback({ page, check }) {
   );
 
   // A mid-playlist click starts MusicKit's queue at the clicked occurrence:
-  // no songs before it, no re-select, one lookup's worth of songs.
+  // no songs before it, one selection there, one lookup's worth of songs.
   await page.evaluate(`
     window.__ARLET_E2E_MUSIC__.reset();
     location.hash = "#/playlist/${PLAYLIST_ID}";
@@ -1427,8 +1536,12 @@ export async function runPlaylistPlayback({ page, check }) {
     directStarted && refetched === 0,
     { refetched },
   );
+  const directSelections = direct.transitions
+    .slice(directMark)
+    .filter((item) => item.type === "selectIndex")
+    .map((item) => item.index);
   check(
-    "a mid-playlist click starts MusicKit's queue at that song with no re-select",
+    "a mid-playlist click starts MusicKit's queue at that song with one selection",
     directStarted &&
       JSON.stringify(directSet?.ids) ===
         JSON.stringify(["song-duplicate", "song-e", "song-f"]) &&
@@ -1438,9 +1551,7 @@ export async function runPlaylistPlayback({ page, check }) {
       directSet.shape?.includes("items") &&
       directSet.options?.items?.[0]?.attributes?.playParams?.id ===
         "song-duplicate" &&
-      !direct.transitions
-        .slice(directMark)
-        .some((item) => item.type === "selectIndex"),
+      JSON.stringify(directSelections) === "[0]",
     { transitions: direct.transitions },
   );
 
@@ -1732,6 +1843,7 @@ export async function runPlaylistPlayback({ page, check }) {
   await checkRefusedStartKeepsPlaylist(page, check);
   await checkLargeCollectionInsert(page, check);
   await checkDroppedAnchor(page, check);
+  await checkHiddenStartFailures(page, check);
 
   // An open drawer would cover controls the next scenario clicks.
   await page.evaluate(`

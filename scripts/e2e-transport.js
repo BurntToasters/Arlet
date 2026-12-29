@@ -9,6 +9,8 @@ const ALBUM_ID = "album-1";
 const ALBUM_TRACK_IDS = ["album-a", "album-b", "album-c", "album-d"];
 const CTRL = 2;
 const SHIFT = 8;
+// Two play or pause calls closer than this are one to MusicKit.
+const TOGGLE_GAP_MS = 350;
 
 const KEY = {
   space: { key: " ", code: "Space", keyCode: 32, text: " " },
@@ -18,6 +20,7 @@ const KEY = {
   arrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
   arrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
   arrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  tab: { key: "Tab", code: "Tab", keyCode: 9 },
 };
 
 const waitFor = (page, expression, timeoutMs = 10_000) =>
@@ -209,13 +212,16 @@ async function runSystemMedia(page, check) {
     ),
   );
   const held = await windowsSession((item) => item.status === "Paused");
+  // Live pause() does nothing in a stall, so it must be sent once sound returns.
+  await state(2)();
+  const silenced = await waitFor(
+    page,
+    `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${beforeSystemPause.transitions.length}).some((item) => item.type === "pause")`,
+  );
   check(
     "a system Pause during a stall pauses, and Windows offers Play",
-    readsAsPaused(heldMedia, held) &&
-      since(beforeSystemPause, await snapshot(page)).some(
-        (item) => item.type === "pause",
-      ),
-    { media: heldMedia, session: held },
+    readsAsPaused(heldMedia, held) && silenced,
+    { media: heldMedia, session: held, silenced },
   );
 
   const seekingMedia = await mediaAfter(page, state(6));
@@ -288,6 +294,379 @@ async function runSystemMedia(page, check) {
   );
 }
 
+/**
+ * Holds a key as Windows does: one keydown, then `repeats` more marked as
+ * autorepeat, `gapMs` apart. Returns how long the repeats took.
+ */
+async function hold(page, key, modifiers, repeats, gapMs) {
+  const base = {
+    key: key.key,
+    code: key.code,
+    windowsVirtualKeyCode: key.keyCode,
+    modifiers,
+  };
+  const text = modifiers & CTRL ? undefined : key.text;
+  const down = {
+    type: "keyDown",
+    ...base,
+    ...(text ? { text, unmodifiedText: text } : {}),
+  };
+  const started = Date.now();
+  await page.send("Input.dispatchKeyEvent", down);
+  for (let index = 0; index < repeats; index += 1) {
+    await sleep(gapMs);
+    await page.send("Input.dispatchKeyEvent", { ...down, autoRepeat: true });
+  }
+  const elapsed = Date.now() - started;
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  await sleep(TOGGLE_GAP_MS);
+  return elapsed;
+}
+
+const centreOf = (page, selector) =>
+  page.evaluate(`
+    const node = document.querySelector(${JSON.stringify(selector)});
+    if (!node || node.disabled) return null;
+    node.scrollIntoView({ block: "nearest" });
+    const rect = node.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, left: rect.left, width: rect.width };`);
+
+const mouse = (page, type, x, y) =>
+  page.send("Input.dispatchMouseEvent", {
+    type,
+    x,
+    y,
+    button: "left",
+    buttons: type === "mouseReleased" ? 0 : 1,
+    clickCount: 1,
+  });
+
+/** A real click, which moves focus as a user's would. */
+async function click(page, selector, fraction = 0.5) {
+  const box = await centreOf(page, selector);
+  if (!box) return false;
+  const x = box.left + box.width * fraction;
+  await mouse(page, "mousePressed", x, box.y);
+  await mouse(page, "mouseReleased", x, box.y);
+  await sleep(150);
+  return true;
+}
+
+/** Focuses `from`, then moves on with a real Tab. */
+async function tabFrom(page, from) {
+  await page.evaluate(
+    `document.querySelector(${JSON.stringify(from)})?.focus(); return true;`,
+  );
+  await press(page, KEY.tab);
+}
+
+const ofType = (items, ...types) =>
+  items.filter((item) => types.includes(item.type)).length;
+
+const PLAY_BUTTON = ".player-bar .play-button";
+const PREVIOUS_BUTTON = '.player-bar button[aria-label="Previous song"]';
+const NEXT_BUTTON = '.player-bar button[aria-label="Next song"]';
+const SHUFFLE_BUTTON = '.player-bar button[aria-label="Toggle shuffle"]';
+const SHUFFLE_PRESSED = `document.querySelector('${SHUFFLE_BUTTON}')?.getAttribute("aria-pressed")`;
+const VOLUME_SLIDER = '.player-bar input[aria-label="Volume"]';
+const MUTE_BUTTON = ".player-bar .volume-mute-button";
+const MUTE_LABEL = `document.querySelector('${MUTE_BUTTON}')?.getAttribute("aria-label")`;
+
+async function playAlbum(page) {
+  await page.evaluate(`location.hash = "#/album/${ALBUM_ID}"; return true;`);
+  await waitFor(
+    page,
+    `document.querySelectorAll(".library-track-row").length >= 3 && document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album"`,
+  );
+  await clickButton(page, "Play");
+  const playing = await waitFor(
+    page,
+    `${TITLE} === "Album Track A" && ${PLAY_LABEL} === "Pause"`,
+  );
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  await sleep(TOGGLE_GAP_MS);
+  return playing;
+}
+
+/*
+ * Space after a click. Failure modes: the clicked song starts over, Next skips
+ * again or Shuffle switches back instead of pausing; or a button reached with
+ * the keyboard no longer takes Space.
+ */
+async function checkSpaceAfterClicks(page, check) {
+  await playAlbum(page);
+  const space = async () => {
+    const before = await snapshot(page);
+    await press(page, KEY.space);
+    await sleep(TOGGLE_GAP_MS);
+    return since(before, await snapshot(page));
+  };
+
+  // The second row, whatever wraps the rows.
+  await page.evaluate(
+    `document.querySelectorAll(".library-track-row")[1].id = "arlet-e2e-row"; return true;`,
+  );
+  await click(page, "#arlet-e2e-row");
+  await waitFor(
+    page,
+    `${TITLE} === "Album Track B" && ${PLAY_LABEL} === "Pause"`,
+  );
+  await sleep(TOGGLE_GAP_MS);
+  const onRow = await space();
+  check(
+    "after a click on a song row, Space pauses instead of starting the song again",
+    ofType(onRow, "pause") === 1 && ofType(onRow, "setQueue", "play") === 0,
+    { transitions: onRow },
+  );
+  await space();
+
+  await click(page, NEXT_BUTTON);
+  await waitFor(page, `${TITLE} === "Album Track C"`);
+  await sleep(TOGGLE_GAP_MS);
+  const onNext = await space();
+  check(
+    "after a click on Next, Space pauses instead of skipping again",
+    ofType(onNext, "pause") === 1 && ofType(onNext, "next") === 0,
+    { transitions: onNext },
+  );
+  await space();
+
+  await click(page, SHUFFLE_BUTTON);
+  await waitFor(page, `${SHUFFLE_PRESSED} === "true"`);
+  await sleep(600);
+  const onShuffle = await space();
+  const kept = await page.evaluate(`return ${SHUFFLE_PRESSED};`);
+  check(
+    "after a click on Shuffle, Space pauses instead of switching shuffle back",
+    ofType(onShuffle, "pause") === 1 && kept === "true",
+    { transitions: onShuffle, shuffle: kept },
+  );
+  await space();
+  await page.evaluate(
+    `if (${SHUFFLE_PRESSED} === "true") document.querySelector('${SHUFFLE_BUTTON}').click(); return true;`,
+  );
+  await waitFor(page, `${SHUFFLE_PRESSED} === "false"`);
+
+  await playAlbum(page);
+  await tabFrom(page, PLAY_BUTTON);
+  const onTabbed = await space();
+  check(
+    "a button reached with Tab still takes Space itself",
+    ofType(onTabbed, "next") === 1 && ofType(onTabbed, "pause") === 0,
+    { transitions: onTabbed },
+  );
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+}
+
+/*
+ * Volume slider and speaker button. Failure modes: M and Ctrl+Shift+M die on
+ * the focused slider; after a drag to 0 the speaker only mutes silence.
+ */
+async function checkSpeaker(page, check) {
+  await click(page, VOLUME_SLIDER, 0.6);
+  let before = await snapshot(page);
+  await press(page, KEY.m);
+  const muted = await waitFor(page, `${MUTE_PRESSED} === "true"`, 2_000);
+  await press(page, KEY.m);
+  const unmuted = await waitFor(page, `${MUTE_PRESSED} === "false"`, 2_000);
+  check(
+    "after a click on the volume slider, M mutes and unmutes",
+    muted && unmuted,
+    { transitions: since(before, await snapshot(page)) },
+  );
+
+  await click(page, VOLUME_SLIDER, 0.6);
+  await press(page, KEY.m, CTRL | SHIFT);
+  const mini = await waitFor(
+    page,
+    `document.querySelector(".mini-player")`,
+    4_000,
+  );
+  if (mini) {
+    await press(page, KEY.m, CTRL | SHIFT);
+    await waitFor(page, `document.querySelector(".player-bar")`);
+  }
+  check("Ctrl+Shift+M works from the focused volume slider", mini, { mini });
+
+  await click(page, VOLUME_SLIDER, 0.6);
+  // Longer than the save debounce, so this level has settled.
+  await sleep(700);
+  const level = Number(await page.evaluate(`return ${VOLUME_VALUE};`));
+  const box = await centreOf(page, VOLUME_SLIDER);
+  await mouse(page, "mousePressed", box.left + box.width * 0.6, box.y);
+  await mouse(page, "mouseMoved", box.left - 20, box.y);
+  await mouse(page, "mouseReleased", box.left - 20, box.y);
+  const silent = await waitFor(page, `${VOLUME_VALUE} === "0"`, 2_000);
+  const label = await page.evaluate(`return ${MUTE_LABEL};`);
+  check(
+    "the speaker button reads Unmute once the slider is dragged to 0",
+    silent && label === "Unmute",
+    { silent, label },
+  );
+  await sleep(700);
+  await click(page, MUTE_BUTTON);
+  await sleep(300);
+  const restored = await snapshot(page);
+  const shown = Number(await page.evaluate(`return ${VOLUME_VALUE};`));
+  check(
+    "the speaker button restores the last settled volume after a drag to 0",
+    silent &&
+      level > 0 &&
+      Math.abs(shown - level) < 1e-6 &&
+      Math.abs(restored.volume - level) < 1e-6,
+    { level, shown, volume: restored.volume },
+  );
+  await page.evaluate(`
+    const input = document.querySelector('${VOLUME_SLIDER}');
+    input.value = "1";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.activeElement?.blur();
+    return true;`);
+  await waitFor(page, `${VOLUME_VALUE} === "1"`);
+}
+
+/*
+ * Held keys. Failure modes: a toggle or skip runs once per autorepeat; a held
+ * seek key races to the end of the song; held volume keys stop repeating.
+ */
+async function checkHeldKeys(page, check) {
+  await playAlbum(page);
+  let before = await snapshot(page);
+  // Repeats spaced past the gap, so each toggle would reach MusicKit.
+  await hold(page, KEY.space, 0, 4, TOGGLE_GAP_MS);
+  let items = since(before, await snapshot(page));
+  check(
+    "a held Space toggles playback once",
+    ofType(items, "play", "pause") === 1,
+    { transitions: items },
+  );
+  if ((await page.evaluate(`return ${PLAY_LABEL};`)) === "Play") {
+    await press(page, KEY.space);
+    await sleep(TOGGLE_GAP_MS);
+  }
+
+  before = await snapshot(page);
+  await hold(page, KEY.m, 0, 3, 100);
+  items = since(before, await snapshot(page));
+  check("a held M mutes once", ofType(items, "volume") === 1, {
+    transitions: items,
+  });
+  if ((await page.evaluate(`return ${MUTE_PRESSED};`)) === "true") {
+    await press(page, KEY.m);
+  }
+
+  await playAlbum(page);
+  before = await snapshot(page);
+  await hold(page, KEY.arrowRight, CTRL, 3, 250);
+  items = since(before, await snapshot(page));
+  check("a held Ctrl+Right skips one song", ofType(items, "next") === 1, {
+    transitions: items,
+  });
+
+  await playAlbum(page);
+  await fixtureCall(page, "emitPlaybackTime", [5, 180]);
+  before = await snapshot(page);
+  const elapsed = await hold(page, KEY.arrowRight, SHIFT, 24, 33);
+  const seeks = ofType(since(before, await snapshot(page)), "seekToTime");
+  // One on the press, then at most one each 200ms.
+  check(
+    "a held Shift+Right seeks about five times a second",
+    seeks >= 3 && seeks <= Math.floor(elapsed / 200) + 2,
+    { seeks, elapsed },
+  );
+
+  before = await snapshot(page);
+  await hold(page, KEY.arrowDown, CTRL, 3, 100);
+  items = since(before, await snapshot(page));
+  check(
+    "a held Ctrl+Down keeps lowering the volume",
+    ofType(items, "volume") === 4,
+    { transitions: items },
+  );
+  for (let step = 0; step < 4; step += 1) {
+    await press(page, KEY.arrowUp, CTRL);
+  }
+  await waitFor(page, `${VOLUME_VALUE} === "1"`);
+
+  await hold(page, KEY.m, CTRL | SHIFT, 3, 250);
+  await sleep(1_000);
+  const mini = await page.evaluate(
+    `return Boolean(document.querySelector(".mini-player"));`,
+  );
+  check("a held Ctrl+Shift+M switches to the mini player once", mini, { mini });
+  if (mini) {
+    await press(page, KEY.m, CTRL | SHIFT);
+    await waitFor(page, `document.querySelector(".player-bar")`);
+  }
+}
+
+/*
+ * A busy Play button. Failure mode: it is disabled while a song loads, so the
+ * keyboard focus drops to the page.
+ */
+async function checkBusyPlayFocus(page, check) {
+  const state = (value) => fixtureCall(page, "emitPlaybackState", [value]);
+  const read = (selector) =>
+    page.evaluate(`
+      const node = document.querySelector('${selector}');
+      return {
+        focused: Boolean(node) && document.activeElement === node,
+        disabled: node?.disabled ?? null,
+        busy: node?.getAttribute("aria-disabled") ?? null,
+      };`);
+  const run = async (selector) => {
+    await state(1);
+    await waitFor(page, `document.querySelector('${selector} .spin')`);
+    const loading = await read(selector);
+    const before = await snapshot(page);
+    await page.evaluate(
+      `document.querySelector('${selector}').click(); return true;`,
+    );
+    await sleep(200);
+    const pressed = since(before, await snapshot(page));
+    await state(2);
+    await waitFor(page, `!document.querySelector('${selector} .spin')`);
+    const after = await read(selector);
+    return {
+      passed:
+        loading.focused &&
+        loading.busy === "true" &&
+        loading.disabled === false &&
+        ofType(pressed, "play", "pause") === 0 &&
+        after.focused,
+      detail: { loading, pressed, after },
+    };
+  };
+
+  await playAlbum(page);
+  await tabFrom(page, PREVIOUS_BUTTON);
+  const bar = await run(PLAY_BUTTON);
+  check(
+    "Play keeps keyboard focus and does nothing while a song loads",
+    bar.passed,
+    bar.detail,
+  );
+
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  await press(page, KEY.m, CTRL | SHIFT);
+  if (await waitFor(page, `document.querySelector(".mini-player-play")`)) {
+    await page.evaluate(
+      `document.querySelector(".mini-player-play").focus(); return true;`,
+    );
+    const mini = await run(".mini-player-play");
+    check(
+      "the mini player's Play keeps focus while a song loads",
+      mini.passed,
+      mini.detail,
+    );
+    await press(page, KEY.m, CTRL | SHIFT);
+    await waitFor(page, `document.querySelector(".player-bar")`);
+  } else {
+    check("the mini player's Play keeps focus while a song loads", false, {});
+  }
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+}
+
 /** Exercises shortcut routing, transport, mute, and shuffle play end to end. */
 export async function runTransport({ page, check }) {
   await page.evaluate(`
@@ -351,6 +730,7 @@ export async function runTransport({ page, check }) {
         .length === 1,
     { transitions: since(beforePause, afterPause) },
   );
+  await sleep(TOGGLE_GAP_MS);
   await press(page, KEY.space);
   const resumed = await waitFor(page, `${PLAY_LABEL} === "Pause"`);
   const afterResume = await snapshot(page);
@@ -505,6 +885,19 @@ export async function runTransport({ page, check }) {
     page,
     `document.querySelector('button[aria-label="Toggle shuffle"]')?.getAttribute("aria-pressed") === "false"`,
   );
+
+  for (const step of [
+    checkSpaceAfterClicks,
+    checkSpeaker,
+    checkHeldKeys,
+    checkBusyPlayFocus,
+  ]) {
+    try {
+      await step(page, check);
+    } catch (error) {
+      check(`${step.name} completes`, false, String(error?.message ?? error));
+    }
+  }
 
   await runSystemMedia(page, check);
 }

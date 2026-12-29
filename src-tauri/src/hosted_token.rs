@@ -7,18 +7,17 @@
 //! policy), cached byte for byte, and the cache is verified again on every
 //! read, so an edited cache file is never served. Debug builds do no network.
 
-// Failure modes (module-wide), each covered by a test below: an oversized,
-// non-JSON, or non-object body; a wrong `version`, missing, wrong-typed, or
-// unknown fields; a signature by another key, over the bare JWT, or replayed
-// from an updater artifact; a token edited after signing; a malformed
-// signature; a signed token that is expired, origin-scoped, or not ES256; an
-// older file replacing a newer cache, or a renewed shorter-lived token losing
-// to it; a running process never refreshing near expiry, or dropping a valid
-// token when a refresh fails; codeless command errors; a tampered, truncated,
-// or stray-temp cache; a stalled, redirected, non-200, oversized, or
-// unreachable server, with and without a cache; a non-HTTPS URL outside E2E
-// builds; E2E variables read by an ordinary build; a malformed public key; a
-// forced refresh looping or keeping an older token; an error echoing a token.
+// Failure modes (module-wide), covered below or by native E2E: an oversized,
+// non-JSON, or non-object body; wrong, missing, or unknown fields; a foreign,
+// bare-JWT, replayed, or malformed signature; an edited, expired, origin-scoped,
+// or non-ES256 token; an older file replacing a newer cache, or a renewed
+// shorter-lived one losing to it; no refresh near expiry, or a failed one
+// dropping a valid token; codeless errors; a tampered, truncated, or stray-temp
+// cache; a stalled, redirected, non-200, oversized, or unreachable server; a
+// non-HTTPS URL or E2E variables in ordinary builds; a malformed public key; a
+// forced refresh looping, keeping an older token, or passing the held one off
+// as new; a stalled host delaying a launch with a usable cache; an error
+// echoing a token.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -66,6 +65,10 @@ const FORCED_FETCH_INTERVAL_SECS: u64 = 60;
 /// to expiry, so a reload in a long-running process picks up a renewed file.
 /// Matches the 14-day expiry notice in the frontend.
 const REFRESH_BEFORE_EXPIRY_SECS: u64 = 14 * 86_400;
+
+/// How long a launch with a usable cached token and policy waits for the
+/// downloads before it starts with what it has.
+const CACHED_START_WAIT: Duration = Duration::from_millis(1500);
 
 /// Process-wide state. The async mutex is held across a download, so a command
 /// call waits for an in-flight one.
@@ -581,9 +584,13 @@ impl HostedTokenState {
     /// retry window since the last failure has passed. `refresh` also downloads
     /// ahead of expiry, at most once per forced interval. Then serves the best
     /// of the new download, the earlier fetched token, and the verified cache.
+    /// With `refresh`, a call that downloaded no valid file is Unavailable: the
+    /// held token is the one Apple refused.
     async fn serve(&self, settings: &Settings, refresh: bool) -> Result<VerifiedToken, ServeError> {
-        let now = (settings.clock)();
         let mut attempts = self.attempts.lock().await;
+        // Read under the lock, or a failure stamped while this call waited
+        // looks like a clock that moved back and is downloaded again.
+        let now = (settings.clock)();
         let previous = match attempts.fetched.clone() {
             Some(token) => Verdict::Valid(token),
             None => Verdict::Rejected,
@@ -619,9 +626,27 @@ impl HostedTokenState {
         } else {
             Verdict::Rejected
         };
+        let downloaded = matches!(latest, Verdict::Valid(_));
         let cached = read_cache(&settings.cache_path, &settings.public_key, now);
-        choose(now, &[latest, previous, cached])
+        let chosen = choose(now, &[latest, previous, cached])?;
+        if refresh && !downloaded {
+            return Err(ServeError::Unavailable);
+        }
+        Ok(chosen)
     }
+}
+
+/// The cached token, when a launch need not wait for a newer one: it is not
+/// near expiry, and the cached policy still allows this build.
+fn quick_start_token(app: &AppHandle, settings: &Settings) -> Option<VerifiedToken> {
+    let now = (settings.clock)();
+    let Verdict::Valid(token) = read_cache(&settings.cache_path, &settings.public_key, now) else {
+        return None;
+    };
+    if needs_refresh(&token, now) || crate::min_version::cached_status(app)?.required {
+        return None;
+    }
+    Some(token)
 }
 
 fn unix_now() -> u64 {
@@ -632,7 +657,9 @@ fn unix_now() -> u64 {
 }
 
 /// Checks the signed minimum floor before serving the hosted token, including
-/// one already fetched or present in cache. An unavailable token is logged
+/// one already fetched or present in cache. With a usable cache, both
+/// downloads get `CACHED_START_WAIT` and then finish in the background; the
+/// page's policy check still sees a new floor. An unavailable token is logged
 /// only in Debug Mode, by category only, and never with token material.
 pub async fn token(
     app: &AppHandle,
@@ -641,13 +668,41 @@ pub async fn token(
 ) -> Result<String, TokenError> {
     // Both requests run at once, so a stalled network costs one timeout.
     let policy_app = app.clone();
-    let policy =
+    let mut policy =
         tauri::async_runtime::spawn(async move { crate::min_version::status(&policy_app).await });
-    let outcome = match settings_for_app(app) {
-        Ok(settings) => state.serve(&settings, refresh).await,
-        Err(_) => Err(ServeError::Unavailable),
+    let settings = settings_for_app(app).ok();
+    let saved = settings
+        .as_ref()
+        .filter(|_| !refresh)
+        .and_then(|settings| quick_start_token(app, settings));
+    let (outcome, minimum) = match (settings, saved) {
+        (Some(settings), Some(saved)) => {
+            let download_app = app.clone();
+            // Spawned, so a download that misses the wait still fills the cache.
+            let mut download = tauri::async_runtime::spawn(async move {
+                let state = download_app.state::<HostedTokenState>();
+                state.serve(&settings, false).await
+            });
+            let deadline = tokio::time::Instant::now() + CACHED_START_WAIT;
+            let outcome = match tokio::time::timeout_at(deadline, &mut download).await {
+                Ok(joined) => joined.unwrap_or(Err(ServeError::Unavailable)),
+                Err(_) => Ok(saved),
+            };
+            let minimum = match tokio::time::timeout_at(deadline, &mut policy).await {
+                Ok(joined) => joined.ok(),
+                Err(_) => crate::min_version::cached_status(app),
+            };
+            (outcome, minimum)
+        }
+        (settings, _) => {
+            let outcome = match settings {
+                Some(settings) => state.serve(&settings, refresh).await,
+                None => Err(ServeError::Unavailable),
+            };
+            (outcome, policy.await.ok())
+        }
     };
-    let Ok(minimum) = policy.await else {
+    let Some(minimum) = minimum else {
         return Err(TokenError::from(ServeError::Unavailable));
     };
     if minimum.required {
@@ -1427,6 +1482,41 @@ mod tests {
         let second = tauri::async_runtime::block_on(bare.serve(&settings, false));
         assert_eq!(second.unwrap_err(), ServeError::Unavailable);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    static OVERLAP_NOW: AtomicU64 = AtomicU64::new(NOW);
+
+    fn overlap_now() -> u64 {
+        OVERLAP_NOW.load(Ordering::SeqCst)
+    }
+
+    // Failure modes: a call that waits on an in-flight download reads the clock
+    // before it gets the lock, so the failure stamped meanwhile looks like a
+    // clock that moved back and it downloads again; the waiting call then fails
+    // although the cache is valid.
+    #[test]
+    fn overlapping_calls_share_one_failed_download() {
+        let dir = TempDir::new("overlap");
+        fs::write(dir.cache(), VALID).unwrap();
+        let (url, requests) = counting_stall_server();
+        let mut settings = settings_for(&url, &dir.cache(), Duration::from_millis(600));
+        settings.clock = overlap_now;
+        let state = HostedTokenState::default();
+        thread::scope(|scope| {
+            let call =
+                || tauri::async_runtime::block_on(state.serve(&settings, false)).map(|t| t.token);
+            let first = scope.spawn(call);
+            while requests.load(Ordering::SeqCst) == 0 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let second = scope.spawn(call);
+            thread::sleep(Duration::from_millis(150));
+            // The first download fails later than the second call started.
+            OVERLAP_NOW.store(NOW + 5, Ordering::SeqCst);
+            assert_eq!(first.join().unwrap().unwrap(), field(VALID, "token"));
+            assert_eq!(second.join().unwrap().unwrap(), field(VALID, "token"));
+        });
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     // Failure modes: an unreachable host with no cache is Unavailable, and the

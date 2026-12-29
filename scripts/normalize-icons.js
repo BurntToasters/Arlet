@@ -15,8 +15,9 @@
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDirectExecution } from "./script-utils.js";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(scriptDir);
@@ -81,13 +82,7 @@ export function normalizeIcons({
   }
   return { macosIcns: true };
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   try {
     const result = normalizeIcons();
     console.log(

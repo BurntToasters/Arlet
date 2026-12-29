@@ -6,12 +6,12 @@
 // exact commit/toolchain/lockfiles. Build session: release/.build-session.json
 // proves `dist:clean-release-artifacts` ran after that gate without changes.
 
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { safeChildEnv } from "./safe-child-env.cjs";
+import { isDirectExecution, sha256File } from "./script-utils.js";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const defaultRoot = path.resolve(scriptDirectory, "..");
@@ -78,14 +78,6 @@ function isIgnorableReleaseDirtyPath(filePath) {
     normalized === qualityPath
   );
 }
-
-function sha256File(filePath) {
-  return crypto
-    .createHash("sha256")
-    .update(fs.readFileSync(filePath))
-    .digest("hex");
-}
-
 function currentReleaseIdentity(root = defaultRoot) {
   const packageJson = JSON.parse(
     fs.readFileSync(path.join(root, "package.json"), "utf8"),
@@ -350,13 +342,7 @@ function verifyReleaseSession(root = defaultRoot, options) {
   assertReleaseTreeClean(root);
   return validated;
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   try {
     const session = verifyReleaseSession();
     const { deferredStages = [] } = verifyQualityGate();

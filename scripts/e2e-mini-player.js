@@ -197,12 +197,136 @@ async function leaveMiniIfActive(page) {
   }
 }
 
+/* Failure mode: the progress line is sized by width, so it lays the window out
+ * on nearly every frame while a song plays. */
+async function checkMiniProgress(page, check) {
+  // A quarter of the fixture's three-minute song.
+  await fixtureCall(page, "emitPlaybackTime", [45]);
+  const read = `(() => {
+    const track = document.querySelector(".mini-player-progress");
+    const bar = track.querySelector("span");
+    return {
+      drawn: bar.getBoundingClientRect().width / track.getBoundingClientRect().width,
+      laidOut: bar.offsetWidth - track.clientWidth,
+      transition: getComputedStyle(bar).transitionProperty,
+    };
+  })()`;
+  await waitFor(page, `Math.abs(${read}.drawn - 0.25) < 0.03`);
+  const found = await page.evaluate(`return ${read};`);
+  check(
+    "the mini player progress moves by transform, not by width",
+    Math.abs(found.drawn - 0.25) < 0.03 &&
+      Math.abs(found.laidOut) <= 1 &&
+      found.transition === "transform",
+    found,
+  );
+}
+
+/** The worst cover for each theme, over a stand-in for the native backdrop. */
+const MINI_COVERS = [
+  { theme: "dark", cover: "white", backdrop: 60 },
+  { theme: "light", cover: "black", backdrop: 230 },
+];
+
+/** Each text line's colour and the pixels drawn behind it. */
+async function miniTextPixels(page, { theme, cover, backdrop }) {
+  const box = await page.evaluate(`
+    document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)});
+    const mini = document.querySelector(".mini-player");
+    mini.style.background = "rgb(${backdrop}, ${backdrop}, ${backdrop})";
+    const image = mini.querySelector(".mini-player-backdrop");
+    image.src = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="${cover}"/></svg>');
+    await image.decode();
+    const copy = mini.querySelector(".mini-player-copy");
+    copy.style.visibility = "hidden";
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const rect = copy.getBoundingClientRect();
+    return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };`);
+  const { data } = await page.send("Page.captureScreenshot", {
+    format: "png",
+    clip: { ...box, scale: 1 },
+  });
+  return page.evaluate(`
+    const image = new Image();
+    image.src = "data:image/png;base64,${data}";
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(image, 0, 0);
+    const probe = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    const pixel = (from, x, y) => [...from.getImageData(x, y, 1, 1).data].slice(0, 3);
+    const copy = document.querySelector(".mini-player-copy");
+    const origin = copy.getBoundingClientRect();
+    const scale = image.width / origin.width;
+    return [...copy.querySelectorAll(":scope > strong, :scope > span")].map((line) => {
+      const rect = line.getBoundingClientRect();
+      const y = Math.floor((rect.top + rect.height / 2 - origin.top) * scale);
+      probe.fillStyle = getComputedStyle(line).color;
+      probe.fillRect(0, 0, 1, 1);
+      return {
+        text: pixel(probe, 0, 0),
+        behind: [0.02, 0.25, 0.5, 0.75, 0.98].map((at) => pixel(context, Math.floor(at * (image.width - 1)), y)),
+      };
+    });`);
+}
+
+function contrast(a, b) {
+  const luminance = (rgb) => {
+    const [red, green, blue] = rgb.map((value) => {
+      const channel = value / 255;
+      return channel <= 0.04045
+        ? channel / 12.92
+        : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  };
+  const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return Math.round(((high + 0.05) / (low + 0.05)) * 100) / 100;
+}
+
+/* Failure mode: the artwork bloom washes out the song and artist text. */
+async function checkMiniContrast(page, check) {
+  const before = await page.evaluate(`
+    return {
+      theme: document.documentElement.getAttribute("data-theme"),
+      src: document.querySelector(".mini-player-backdrop")?.getAttribute("src") ?? null,
+    };`);
+  const worst = {};
+  try {
+    for (const at of MINI_COVERS) {
+      const lines = before.src ? await miniTextPixels(page, at) : [];
+      worst[`${at.cover} cover, ${at.theme}`] = lines.map((line) =>
+        Math.min(...line.behind.map((pixel) => contrast(line.text, pixel))),
+      );
+    }
+  } finally {
+    await page.evaluate(`
+      const theme = ${JSON.stringify(before.theme)};
+      if (theme === null) document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", theme);
+      const mini = document.querySelector(".mini-player");
+      mini?.style.removeProperty("background");
+      mini?.querySelector(".mini-player-copy")?.style.removeProperty("visibility");
+      mini?.querySelector(".mini-player-backdrop")?.setAttribute("src", ${JSON.stringify(before.src ?? "")});
+      return true;`);
+  }
+  check(
+    "mini player text stays at 4.5:1 over a white or black cover",
+    Object.values(worst).every(
+      (ratios) => ratios.length === 2 && ratios.every((ratio) => ratio >= 4.5),
+    ),
+    worst,
+  );
+}
+
 /**
  * The E2E app's window frame and every monitor's work area, in physical
  * pixels, after moving the frame to `move` when given. Only the visible
  * "Arlet" window owned by `pid` is read or moved.
  */
-function nativeWindow(pid, move) {
+export function nativeWindow(pid, move) {
   if (!Number.isInteger(pid) || pid <= 0) return { found: false };
   if (move && !(Number.isInteger(move.x) && Number.isInteger(move.y))) {
     return { found: false };
@@ -284,7 +408,7 @@ $frame = New-Object ArletE2eMiniWindow+RECT
 }
 
 /** True when `rect` lies inside `area`, allowing for the invisible frame. */
-const insideArea = (rect, area, slack = 16) =>
+export const insideArea = (rect, area, slack = 16) =>
   rect.x >= area.x - slack &&
   rect.y >= area.y - slack &&
   rect.x + rect.width <= area.x + area.width + slack &&
@@ -362,11 +486,12 @@ export async function runMiniPlayer({ page, check, appPid }) {
       ),
     );
     await dismissToasts(page);
+    // Play, not Exit: Space after entering then means play or pause.
     check(
-      "entering the mini player focuses its expand button",
+      "entering the mini player focuses its play button",
       await waitFor(
         page,
-        `document.activeElement?.matches("[data-mini-expand]")`,
+        `document.activeElement?.matches(".mini-player-play")`,
       ),
     );
     const own = await page.evaluate(`
@@ -384,7 +509,7 @@ export async function runMiniPlayer({ page, check, appPid }) {
       /^\d+:\d{2}(:\d{2})? of \d+:\d{2}(:\d{2})?$/u.test(own.spoken ?? ""),
       own,
     );
-    const dragsBefore = await ipcCount(page, "plugin:window|start_dragging");
+    const dragsBefore = await ipcCount(page, "start_window_drag");
     await page.evaluate(`
       const copy = document.querySelector(".mini-player-copy");
       const press = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
@@ -392,8 +517,7 @@ export async function runMiniPlayer({ page, check, appPid }) {
       copy.dispatchEvent(new MouseEvent("mouseup", { ...press, buttons: 0 }));
       return true;`);
     await sleep(200);
-    const drags =
-      (await ipcCount(page, "plugin:window|start_dragging")) - dragsBefore;
+    const drags = (await ipcCount(page, "start_window_drag")) - dragsBefore;
     check("a click on the mini player starts no window drag", drags === 0, {
       drags,
     });
@@ -469,6 +593,9 @@ export async function runMiniPlayer({ page, check, appPid }) {
     } finally {
       await page.send("Emulation.clearDeviceMetricsOverride", {});
     }
+
+    await checkMiniProgress(page, check);
+    await checkMiniContrast(page, check);
 
     // Transport through the compact controls.
     const beforePause = await snapshot(page);
@@ -564,10 +691,10 @@ export async function runMiniPlayer({ page, check, appPid }) {
       { start, restored },
     );
     check(
-      "leaving the mini player focuses the mini player button",
+      "leaving the mini player focuses the play button",
       await waitFor(
         page,
-        `document.activeElement?.matches("[data-mini-player-toggle]")`,
+        `document.activeElement?.matches(".player-bar .play-button")`,
       ),
     );
     await page.evaluate(`document.activeElement?.blur(); return true;`);

@@ -22,11 +22,11 @@ function CuratedBy({
       className="curator-link"
       type="button"
       onClick={() =>
-        router.navigate({
-          kind: "curator",
-          id: curator.id,
-          curatorKind: curator.kind,
-        })
+        router.navigate(
+          curator.kind === "activity"
+            ? { kind: "activity", id: curator.id }
+            : { kind: "curator", id: curator.id, curatorKind: curator.kind },
+        )
       }
     >
       {label}

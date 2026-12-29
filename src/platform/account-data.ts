@@ -8,7 +8,12 @@ const FENCE_VERSION = 1;
 
 let memoryBlocked = new Set<AccountDataCategory>();
 let storageFailedClosed = false;
-let fenceRevision = 0;
+/** Per category, so clearing one does not discard a read of another. */
+const fenceRevisions: Record<AccountDataCategory, number> = {
+  library: 0,
+  pins: 0,
+  queue: 0,
+};
 /** The fence before the oldest outstanding lease, restored when all cancel. */
 let baseline: Fence | undefined;
 /** Outstanding popup leases that may still cancel back to the baseline. */
@@ -111,9 +116,13 @@ function writeFence(
     storageFailedClosed = true;
     throw new Error("Account data fence could not be persisted.");
   }
+  for (const category of ACCOUNT_DATA_CATEGORIES) {
+    if (blocked.has(category) !== memoryBlocked.has(category)) {
+      fenceRevisions[category] += 1;
+    }
+  }
   memoryBlocked = new Set(blocked);
   storageFailedClosed = false;
-  fenceRevision += 1;
 }
 
 function unionCategories(
@@ -317,7 +326,7 @@ export function storedBlockedAccountData(): AccountDataCategory[] {
 export function accountDataReadVersion(
   category: AccountDataCategory,
 ): number | undefined {
-  return isAccountDataBlocked(category) ? undefined : fenceRevision;
+  return isAccountDataBlocked(category) ? undefined : fenceRevisions[category];
 }
 
 /** Confirms a read started and finished under the same durable fence state. */
@@ -325,7 +334,9 @@ export function isAccountDataReadCurrent(
   category: AccountDataCategory,
   version: number,
 ): boolean {
-  return version === fenceRevision && !isAccountDataBlocked(category);
+  return (
+    version === fenceRevisions[category] && !isAccountDataBlocked(category)
+  );
 }
 
 /** Rejects a persistence operation while its account data is fenced. */

@@ -25,7 +25,12 @@ import {
   canEditOf,
   editInAppleMusicAttribute,
 } from "../components/context-target.ts";
-import { OfflineState, useOffline } from "./CatalogPage.tsx";
+import {
+  OfflineState,
+  SignInActions,
+  StartingState,
+  useAccess,
+} from "./CatalogPage.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { readCollection, readDetail, toTrack } from "./LibraryView.tsx";
 import type { AlbumShelves, Track } from "../domain/music.ts";
@@ -35,7 +40,11 @@ import {
 } from "../musickit/normalize.ts";
 import { OfflineBanner } from "../components/OfflineBanner.tsx";
 import { detailContext, resourceSource } from "./detail-context.ts";
-import { AlbumPageShelves } from "./AlbumShelves.tsx";
+import {
+  AlbumCardGrid,
+  AlbumPageShelves,
+  shelfResources,
+} from "./AlbumShelves.tsx";
 import {
   ARTIST_TOP_SONGS_SHOWN,
   ArtistBio,
@@ -66,7 +75,10 @@ import {
   usePlaylistCurator,
 } from "./library-detail-summary.tsx";
 import { TrackList } from "./library-detail-track-list.tsx";
-import { useArtistTopSongs } from "./library-detail-artist.ts";
+import {
+  libraryOnlyAlbums,
+  useArtistTopSongs,
+} from "./library-detail-artist.ts";
 
 export function LibraryDetailView({
   kind,
@@ -91,6 +103,7 @@ export function LibraryDetailView({
     state,
     kind === "album" ? "albums" : kind === "artist" ? "artists" : "playlists",
   ).items;
+  const savedAlbums = readCollection(state, "albums").items;
   const fallback = useMemo(
     () => findResource(collectionItems, id),
     [collectionItems, id],
@@ -131,7 +144,7 @@ export function LibraryDetailView({
   const busy = detail.status === "loading" || detail.status === "refreshing";
   const arriving = busy || detail.status === "idle";
   const known = Boolean(resource) || resources.length > 0;
-  const outOfReach = useOffline();
+  const access = useAccess();
   // Another item can reuse this component, so what follows is kept per item.
   const itemKey = `${kind}:${source ?? ""}:${id}`;
   // The error stays on screen while its retry runs, so its button keeps focus.
@@ -236,6 +249,28 @@ export function LibraryDetailView({
   const artistShelves =
     kind === "artist" ? artistShelvesOf(resource) : undefined;
   const viewTopSongs = artistShelves?.topSongs;
+  // A library artist's page lists the catalog's albums, which can leave out
+  // saved ones. They are compared once Apple's list is all here.
+  const compareSaved =
+    kind === "artist" &&
+    (source ?? "library") === "library" &&
+    Boolean(resource?.catalogId) &&
+    (detail.status === "success" || resources.length > 0) &&
+    !(detail.next && !detail.error);
+  const libraryOnly = useMemo(
+    () =>
+      compareSaved && resource
+        ? shelfResources(
+            libraryOnlyAlbums(
+              savedAlbums,
+              resource.title,
+              artistAlbums,
+              artistShelves,
+            ),
+          )
+        : [],
+    [compareSaved, savedAlbums, resource, artistAlbums, artistShelves],
+  );
   // Only a settled detail counts: before the first read lands the status is
   // still idle, and the fallback would fire ahead of the artist request.
   const topSongsFallback =
@@ -284,7 +319,10 @@ export function LibraryDetailView({
     kind !== "artist" && pending?.kind === kind && pending.id === id;
 
   if (!authorized && !offline) {
-    if (outOfReach) return <OfflineState />;
+    if (access === "offline") return <OfflineState />;
+    if (access === "starting") {
+      return <StartingState heading={copy.fallback} rows />;
+    }
     return (
       <EmptyState
         headingLevel={1}
@@ -292,17 +330,11 @@ export function LibraryDetailView({
         title="Sign in to open this library item"
         description="Connect your Apple Music account to view its details and play it."
         action={
-          <button
-            className="primary-button"
-            type="button"
-            disabled={
-              state.initialization.status !== "ready" ||
-              state.auth.pending === true
-            }
-            onClick={() => act(controller.authorize)}
-          >
-            {state.auth.pending === true ? "Signing in…" : "Sign in"}
-          </button>
+          <SignInActions
+            pending={state.auth.pending === true}
+            disabled={state.initialization.status !== "ready"}
+            onSignIn={() => act(controller.authorize)}
+          />
         }
       />
     );
@@ -399,6 +431,7 @@ export function LibraryDetailView({
   // Nothing but the header: no albums, top songs or other shelves came back.
   const artistEmpty =
     isArtist &&
+    libraryOnly.length === 0 &&
     artistAlbums.length === 0 &&
     topSongs.length === 0 &&
     !topSongsPending &&
@@ -584,14 +617,26 @@ export function LibraryDetailView({
       ) : null}
       {!nothingListed ? (
         isArtist ? (
-          <ArtistShelves
-            shelves={artistShelves}
-            albums={artistAlbums}
-            topSongs={topSongs}
-            topSongsPending={topSongsPending}
-            authorized={authorized}
-            playbackSource={playbackSource}
-          />
+          <>
+            {libraryOnly.length ? (
+              <section
+                id="artist-library"
+                className="artist-shelf"
+                aria-labelledby="artist-library-heading"
+              >
+                <h2 id="artist-library-heading">In your library</h2>
+                <AlbumCardGrid albums={libraryOnly} fallbackSource="library" />
+              </section>
+            ) : null}
+            <ArtistShelves
+              shelves={artistShelves}
+              albums={artistAlbums}
+              topSongs={topSongs}
+              topSongsPending={topSongsPending}
+              authorized={authorized}
+              playbackSource={playbackSource}
+            />
+          </>
         ) : (
           <TrackList
             resources={resources}

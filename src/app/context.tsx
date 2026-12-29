@@ -176,6 +176,61 @@ export function usePlaybackPosition(): PlaybackPosition {
   return { positionSeconds, durationSeconds };
 }
 
+export const SPOKEN_EVENT = "arlet:spoken-status";
+
+/** Says `message` to screen readers through the shell's status region. */
+export function speakStatus(message: string): void {
+  window.dispatchEvent(
+    new CustomEvent<string>(SPOKEN_EVENT, { detail: message }),
+  );
+}
+
+const SONG_SETTLE_MS = 250;
+/** How long after the last command a new song still counts as its result. */
+const SONG_WATCH_MS = 1500;
+let stopSongWatch: (() => void) | undefined;
+let songCommands = 0;
+let songWatchEnd: number | undefined;
+
+function songKey(): string {
+  const { current, queueIndex } = getState().playback;
+  return `${queueIndex}:${current?.id ?? ""}`;
+}
+
+/**
+ * Runs a Next or Previous of the user's and speaks the song it leads to. Songs
+ * that change by themselves are never spoken.
+ */
+export function speakSongAfter(command: () => Promise<void>): Promise<void> {
+  window.clearTimeout(songWatchEnd);
+  if (!stopSongWatch) {
+    let seen = songKey();
+    let settle: number | undefined;
+    stopSongWatch = subscribe(() => {
+      const key = songKey();
+      if (key === seen) return;
+      seen = key;
+      window.clearTimeout(settle);
+      settle = window.setTimeout(() => {
+        const { current } = getState().playback;
+        if (current) speakStatus(`${current.title}, ${current.artistName}`);
+      }, SONG_SETTLE_MS);
+    });
+  }
+  songCommands += 1;
+  const result = command();
+  const done = (): void => {
+    songCommands -= 1;
+    if (songCommands > 0) return;
+    songWatchEnd = window.setTimeout(() => {
+      stopSongWatch?.();
+      stopSongWatch = undefined;
+    }, SONG_WATCH_MS);
+  };
+  void result.then(done, done);
+  return result;
+}
+
 export function useOptionalAppController(): AppController | null {
   return useContext(AppControllerContext);
 }

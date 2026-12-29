@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
 
 export type InvokeFunction = <T>(
@@ -22,7 +23,9 @@ export async function toggleMaximize(
   window = currentWindow(),
 ): Promise<boolean | undefined> {
   if (!window) return undefined;
-  await window.toggleMaximize();
+  // Maximizing under full screen leaves a window that cannot be resized.
+  if (await window.isFullscreen()) await window.setFullscreen(false);
+  else await window.toggleMaximize();
   return window.isMaximized();
 }
 
@@ -30,8 +33,11 @@ export async function closeWindow(window = currentWindow()): Promise<void> {
   await window?.close();
 }
 
-export async function startWindowDrag(window = currentWindow()): Promise<void> {
-  await window?.startDragging();
+/** The native side ignores it in full screen or once the button is up. */
+export async function startWindowDrag(
+  invokeFn: InvokeFunction = invoke as InvokeFunction,
+): Promise<void> {
+  await invokeFn("start_window_drag");
 }
 
 const DRAG_THRESHOLD_PX = 4;
@@ -192,4 +198,42 @@ export function bindSnapLayout(
       void setSnapOverlayBounds({ x: 0, y: 0, width: 0, height: 0 }, invokeFn);
     },
   };
+}
+
+/** Mirrors `SHOWN_EVENT` in src-tauri/src/window_proc.rs. */
+const SHOWN_EVENT = "arlet-window-shown";
+/** On the root while the window is minimized or hidden; pauses animations. */
+const HIDDEN_ATTRIBUTE = "data-window-hidden";
+
+const shownListeners = new Set<(shown: boolean) => void>();
+
+/** Calls `listener` when the window goes out of sight or comes back. */
+export function subscribeWindowShown(
+  listener: (shown: boolean) => void,
+): () => void {
+  shownListeners.add(listener);
+  return () => shownListeners.delete(listener);
+}
+
+function applyShown(shown: boolean): void {
+  document.documentElement.toggleAttribute(HIDDEN_ATTRIBUTE, !shown);
+  for (const listener of shownListeners) listener(shown);
+}
+
+async function watchWindowShown(): Promise<void> {
+  let heard = false;
+  await listen<boolean>(SHOWN_EVENT, ({ payload }) => {
+    heard = true;
+    applyShown(payload);
+  });
+  // The window may have been out of sight before this page loaded.
+  const shown = await invoke<boolean>("is_window_shown");
+  if (!heard) applyShown(shown);
+}
+
+// Started with the module: the mini player has no title bar to start it.
+if ("__TAURI_INTERNALS__" in globalThis) {
+  void watchWindowShown().catch((error: unknown) => {
+    console.error("Window visibility is not watched", error);
+  });
 }

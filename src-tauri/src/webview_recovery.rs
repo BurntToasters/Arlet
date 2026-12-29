@@ -144,12 +144,6 @@ fn restart_after_failure(window: &tauri::WebviewWindow, previous_restarts: u32, 
 fn reload_after_renderer_failure(window: tauri::WebviewWindow) {
     let recovery_window = window.clone();
     if let Err(error) = window.run_on_main_thread(move || {
-        if let Err(error) = crate::mini_player::restore_after_renderer_failure(&recovery_window) {
-            let message = format!("Unable to restore mini player before renderer reload: {error}");
-            eprintln!("{message}");
-            crate::logging::write_native_log(&message);
-        }
-
         if let Err(error) = recovery_window.with_webview(|webview| unsafe {
             match webview.controller().CoreWebView2() {
                 Ok(core) => {

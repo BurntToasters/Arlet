@@ -25,8 +25,9 @@ import type { Track } from "../domain/music.ts";
 import type { RuntimeAppState } from "../state.ts";
 import {
   isActive,
-  libraryViewCapabilities,
+  capabilitiesForItems,
   loadViewOptions,
+  offeredOptions,
   saveViewOptions,
   type LibraryViewOptions,
 } from "../library/view-options.ts";
@@ -57,7 +58,12 @@ import {
   run,
   SECTION_COPY,
 } from "./library-view-shared.ts";
-import { OfflineState, useOffline } from "./CatalogPage.tsx";
+import {
+  OfflineState,
+  SignInActions,
+  StartingState,
+  useAccess,
+} from "./CatalogPage.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 
 export type { CollectionLike, ResourceLike } from "./library-view-convert.ts";
@@ -104,8 +110,7 @@ export function LibraryView({
     Partial<Record<LibrarySection, ReadonlySet<string>>>
   >({});
   const copy = SECTION_COPY[section];
-  const capabilities = libraryViewCapabilities(section);
-  const options = useMemo(
+  const saved = useMemo(
     () => chosen[section] ?? loadViewOptions(section),
     [chosen, section],
   );
@@ -113,16 +118,20 @@ export function LibraryView({
   // Ratings only matter to the Favorites filter, so a change re-sorts nothing
   // without it.
   const ratings = useAppSelector((store) =>
-    options.favorites ? store.ratings : NO_RATINGS,
+    saved.favorites ? store.ratings : NO_RATINGS,
   );
   const collection = readCollection(state, section);
   const authorized =
     state.auth.status === "authorized" &&
     state.initialization.status === "ready";
   const offline = state.library.offline;
-  const outOfReach = useOffline();
-  const canView = authorized || offline;
+  const access = useAccess();
+  // Still starting: the saved library is shown, for reading only.
+  const savedOnly = !authorized && state.library.savedCopy === true;
+  const canView = authorized || offline || savedOnly;
   const canAutoLoad = authorized && !offline;
+  // Nothing more can be read: the saved part of a list is all there is.
+  const readOnly = offline || savedOnly;
   const folderItems =
     section === "playlists" ? readPlaylistFolderItems(state) : NO_ITEMS;
   // Rebuilt only when the stored items change; converted items are cached,
@@ -138,6 +147,14 @@ export function LibraryView({
       return true;
     });
   }, [collection.items, folderItems]);
+  const capabilities = useMemo(
+    () => capabilitiesForItems(section, resources),
+    [section, resources],
+  );
+  const options = useMemo(
+    () => offeredOptions(saved, capabilities),
+    [saved, capabilities],
+  );
   const controlsActive = capabilities !== undefined && isActive(options, text);
   const favoritesOn = controlsActive && options.favorites;
   // The list in the order and subset the controls show. With no control
@@ -183,7 +200,13 @@ export function LibraryView({
   // A stale list with an error is a failed refresh; without it, a later page
   // failed and the list may stop short.
   const failure = collection.stale ? "Refresh failed." : "Could not load more.";
+  const savedPart =
+    readOnly &&
+    controlsActive &&
+    Boolean(collection.next) &&
+    collection.items.length > 0;
   const partial =
+    !readOnly &&
     controlsActive &&
     Boolean(collection.error) &&
     collection.items.length > 0 &&
@@ -199,6 +222,7 @@ export function LibraryView({
     : undefined;
   const noMatches =
     !partial &&
+    !savedPart &&
     controlsActive &&
     totalCount > 0 &&
     visibleCount === 0 &&
@@ -244,10 +268,10 @@ export function LibraryView({
   useEffect(() => {
     if (!canView) return;
     run(() => controller.loadLibrarySection(section));
-    if (section === "playlists") {
+    if (section === "playlists" && !savedOnly) {
       run(() => controller.loadPlaylistFolder());
     }
-  }, [canView, controller, section]);
+  }, [canView, savedOnly, controller, section]);
 
   useEffect(() => {
     // Filters and sorts need every page. After an error the loading stops, and
@@ -380,7 +404,8 @@ export function LibraryView({
   ]);
   // The last page takes the Load more button away; its focus goes to the last
   // item in view.
-  const loadMoreShown = Boolean(collection.next) && !controlsActive;
+  const loadMoreShown =
+    Boolean(collection.next) && !controlsActive && !readOnly;
   useLayoutEffect(() => {
     if (loadMoreShown || !loadMoreFocused.current) return;
     loadMoreFocused.current = false;
@@ -470,25 +495,21 @@ export function LibraryView({
       ) : null}
 
       {offline ? <OfflineBanner /> : null}
-      {!canView && outOfReach ? (
+      {!canView && access === "offline" ? (
         <OfflineState headingLevel={2} />
+      ) : !canView && access === "starting" ? (
+        <StartingState rows />
       ) : !canView ? (
         <EmptyState
           icon={Music2}
           title="Sign in to view your library"
           description="Connect your Apple Music account to sync playlists, albums, songs, and recent listening."
           action={
-            <button
-              className="primary-button"
-              type="button"
-              disabled={
-                state.initialization.status !== "ready" ||
-                state.auth.pending === true
-              }
-              onClick={() => act(controller.authorize)}
-            >
-              {state.auth.pending === true ? "Signing in…" : "Sign in"}
-            </button>
+            <SignInActions
+              pending={state.auth.pending === true}
+              disabled={state.initialization.status !== "ready"}
+              onSignIn={() => act(controller.authorize)}
+            />
           }
         />
       ) : (
@@ -524,6 +545,11 @@ export function LibraryView({
                 </button>
               ) : null}
             </div>
+          ) : null}
+          {savedPart ? (
+            <p className="library-stale-note" role="status" data-library-saved>
+              Only the {copy.title.toLowerCase()} saved on this PC are searched.
+            </p>
           ) : null}
           {folderError ? (
             <div className="library-stale-note library-retry-note">

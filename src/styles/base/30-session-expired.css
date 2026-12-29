@@ -49,8 +49,31 @@
   justify-content: flex-end;
   gap: 8px;
 }
-@media (max-width: 760px) {
+/* The icon rail stays down to 721px, with Settings and Account at its foot. */
+@media (max-width: 720px) {
   .notice-stack {
     left: 16px;
   }
+}
+/* Now Playing has its controls low down, so notices sit under its header and
+   toasts keep the bottom. */
+.app-shell:has(.now-playing) .notice-stack {
+  top: calc(var(--titlebar-height) + 64px);
+  bottom: auto;
+  left: 16px;
+  max-width: min(460px, max(280px, calc(100vw - 460px)));
+}
+.app-shell:has(.now-playing) .notice-stack > * {
+  max-width: 100%;
+}
+body:has(.now-playing):has(.notice-stack > *) .action-toasts {
+  top: auto;
+  bottom: calc(var(--player-height) + 12px);
+  width: min(360px, calc(100vw - 32px));
+}
+/* Fixed, so the empty region adds no scroll height under the mini player. */
+.spoken-status {
+  position: fixed;
+  top: 0;
+  left: 0;
 }

@@ -17,12 +17,11 @@ export function createHomeLoader(deps: LibraryLoaderDeps) {
   const { requireMusic, now, log } = context;
   const { isAccountGenerationCurrent } = cache;
   let homeRequestId = 0;
-  /** When Home last loaded anything from Apple this session. */
+  /** When all three shelves last loaded from Apple this session. */
   let loadedAt = 0;
+  let pending: { generation: number; load: Promise<void> } | undefined;
 
-  const loadHome = async (
-    options: { refresh?: boolean } = {},
-  ): Promise<void> => {
+  const readHome = async (options: { refresh?: boolean }): Promise<void> => {
     const generation = cache.currentGeneration();
     if (isOffline()) throw new Error(OFFLINE_MESSAGE);
     requireLibrary();
@@ -48,76 +47,86 @@ export function createHomeLoader(deps: LibraryLoaderDeps) {
       });
     }
     const client = requireLibrary();
-    const results = await Promise.allSettled([
-      Promise.resolve().then(() =>
-        libraryMethod(client, "getRecentlyPlayed")(20),
-      ),
-      Promise.resolve().then(() =>
-        libraryMethod(client, "getHeavyRotation")(10),
-      ),
-      Promise.resolve().then(() =>
-        libraryMethod(client, "getRecommendations")(10),
-      ),
-      // Replay runs beside the Home shelves. Its failure is logged and reads as
-      // no Replay, so it never fails Home or counts toward its status.
-      Promise.resolve()
-        .then(() => loadReplay(requireMusic()))
-        .catch((error: unknown) => {
-          log(`Replay unavailable: ${safeErrorMessage(error)}`);
-          return undefined;
+
+    // Replay arrives on its own, so it never delays or fails Home. A failed
+    // read keeps the shelves shown; only Apple saying there is none drops them.
+    void Promise.resolve()
+      .then(() => loadReplay(requireMusic()))
+      .then((replay) => {
+        if (isCurrent()) setHomeState({ replay: replay ?? null });
+      })
+      .catch((error: unknown) => {
+        log(`Replay unavailable: ${safeErrorMessage(error)}`);
+      });
+
+    let successful = 0;
+    // Each shelf is shown as its own read ends. A settled shelf has its key in
+    // `errors`, with no value when it loaded.
+    const shelf = async (
+      name: keyof HomeState["errors"],
+      read: () => Promise<unknown>,
+      patch: (value: unknown) => Partial<HomeState>,
+    ): Promise<void> => {
+      try {
+        const value = await read();
+        if (!isCurrent()) return;
+        successful += 1;
+        setHomeState({
+          ...patch(value),
+          errors: { ...getState().home.errors, [name]: undefined },
+        });
+      } catch (error) {
+        if (!isCurrent()) return;
+        setHomeState({
+          errors: {
+            ...getState().home.errors,
+            [name]: safeErrorMessage(error),
+          },
+        });
+      }
+    };
+    // Home resources include stations, which HomeState does not type yet.
+    const entities = (value: unknown): unknown =>
+      asLibraryEntities(asRecord(value)?.items ?? value);
+    await Promise.all([
+      shelf(
+        "recentPlaylists",
+        async () => libraryMethod(client, "getRecentlyPlayed")(20),
+        (value) => ({
+          recentPlaylists: entities(value) as HomeState["recentPlaylists"],
         }),
+      ),
+      shelf(
+        "heavyRotation",
+        async () => libraryMethod(client, "getHeavyRotation")(10),
+        (value) => ({
+          heavyRotation: entities(value) as HomeState["heavyRotation"],
+        }),
+      ),
+      shelf(
+        "recommendations",
+        async () => libraryMethod(client, "getRecommendations")(10),
+        (value) => ({
+          recommendations: Array.isArray(value)
+            ? (value as HomeState["recommendations"])
+            : [],
+        }),
+      ),
     ]);
     if (!isCurrent()) return;
 
-    const errors: HomeState["errors"] = {};
-    let successful = 0;
-    let recentPlaylists = current.recentPlaylists;
-    let heavyRotation = current.heavyRotation;
-    let recommendations = current.recommendations;
-    const [recentResult, heavyResult, recommendationResult, replayResult] =
-      results;
-    const replay =
-      replayResult.status === "fulfilled" ? replayResult.value : undefined;
-    if (recentResult.status === "fulfilled") {
-      successful += 1;
-      // Home resources include stations, which HomeState does not type yet.
-      recentPlaylists = asLibraryEntities(
-        asRecord(recentResult.value)?.items ?? recentResult.value,
-      ) as HomeState["recentPlaylists"];
-    } else {
-      errors.recentPlaylists = safeErrorMessage(recentResult.reason);
-    }
-    if (heavyResult.status === "fulfilled") {
-      successful += 1;
-      heavyRotation = asLibraryEntities(
-        asRecord(heavyResult.value)?.items ?? heavyResult.value,
-      ) as HomeState["heavyRotation"];
-    } else {
-      errors.heavyRotation = safeErrorMessage(heavyResult.reason);
-    }
-    if (recommendationResult.status === "fulfilled") {
-      successful += 1;
-      recommendations = Array.isArray(recommendationResult.value)
-        ? (recommendationResult.value as HomeState["recommendations"])
-        : [];
-    } else {
-      errors.recommendations = safeErrorMessage(recommendationResult.reason);
-    }
-    const hasData =
-      recentPlaylists.length > 0 ||
-      heavyRotation.length > 0 ||
-      recommendations.length > 0;
-    const updatedAt = now();
-    if (successful > 0) loadedAt = Date.now();
+    const home = getState().home;
+    const { errors } = home;
+    // Saved items are on screen only where a shelf that failed still has some.
+    const stale = (
+      ["recentPlaylists", "heavyRotation", "recommendations"] as const
+    ).some((name) => Boolean(errors[name]) && home[name].length > 0);
+    // A shelf that failed is asked for again on the next visit.
+    loadedAt = successful === 3 ? Date.now() : 0;
     setHomeState({
       status: successful > 0 || quiet ? "success" : "error",
-      recentPlaylists,
-      heavyRotation,
-      recommendations,
-      errors,
-      lastUpdatedAt: successful > 0 ? updatedAt : current.lastUpdatedAt,
-      stale: hasData && successful < 3,
-      replay: replay ?? null,
+      lastUpdatedAt: successful > 0 ? now() : current.lastUpdatedAt,
+      stale,
     });
     if (successful === 0 && !quiet) {
       throw new Error(
@@ -126,11 +135,29 @@ export function createHomeLoader(deps: LibraryLoaderDeps) {
       );
     }
   };
+
+  const loadHome = (options: { refresh?: boolean } = {}): Promise<void> => {
+    const generation = cache.currentGeneration();
+    // A visit or a returning window during a load joins it.
+    if (!options.refresh && pending?.generation === generation) {
+      return pending.load;
+    }
+    const load = readHome(options);
+    const entry = { generation, load };
+    pending = entry;
+    const settled = (): void => {
+      if (pending === entry) pending = undefined;
+    };
+    void load.then(settled, settled);
+    return load;
+  };
+
   return {
     loadHome,
     /** Stops a Home load in flight, so its result is ignored. */
     invalidate(): void {
       homeRequestId += 1;
+      pending = undefined;
     },
   };
 }

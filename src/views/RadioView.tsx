@@ -12,10 +12,16 @@ import { Artwork } from "../components/Artwork.tsx";
 import { CardActions, CardShell } from "../components/CardActions.tsx";
 import { SkeletonCardGrid, SkeletonStatus } from "../components/Skeleton.tsx";
 import { EmptyState } from "./EmptyState.tsx";
-import { OfflineState, useOffline } from "./CatalogPage.tsx";
+import {
+  OfflineState,
+  SignInActions,
+  StartingState,
+  useOffline,
+} from "./CatalogPage.tsx";
 import type { Track } from "../domain/music.ts";
 import type { RadioSectionState } from "../state.ts";
 import { reportActionError } from "../components/action-errors.ts";
+import { useReturnToWindow } from "./page-scroll.ts";
 
 function StationCard({
   section,
@@ -53,6 +59,9 @@ function StationCard({
       {section.items.length ? (
         <div className="home-discovery-grid" role="list">
           {section.items.map((station) => {
+            const text =
+              station.description ??
+              (station.isLive ? "Live radio" : "Station");
             const track: Track = {
               id: station.id,
               title: station.name,
@@ -70,15 +79,12 @@ function StationCard({
                   <Artwork
                     track={track}
                     size="lg"
-                    alt={`${station.name} artwork`}
+                    alt=""
                     className="home-discovery-art"
                   />
                   <span className="home-discovery-copy">
-                    <strong>{station.name}</strong>
-                    <small>
-                      {station.description ??
-                        (station.isLive ? "Live radio" : "Station")}
-                    </small>
+                    <strong title={station.name}>{station.name}</strong>
+                    <small title={text}>{text}</small>
                   </span>
                   <span className="home-discovery-source">
                     <Play size={14} fill="currentColor" /> Play
@@ -133,10 +139,17 @@ export function RadioView(): JSX.Element {
       void Promise.resolve(controller.loadRadio()).catch(() => undefined);
     }
   }, [authorized, pending, idle, controller]);
+  useReturnToWindow(() => {
+    if (authorized && !pending && radio.status === "success") {
+      void Promise.resolve(controller.loadRadio()).catch(() => undefined);
+    }
+  }, radio);
 
   if (!authorized) {
     if (offline) return <OfflineState />;
-    const ready = state.initialization.status === "ready";
+    if (state.initialization.status !== "ready") {
+      return <StartingState heading="Radio" />;
+    }
     return (
       <EmptyState
         headingLevel={1}
@@ -144,14 +157,13 @@ export function RadioView(): JSX.Element {
         title="Sign in to listen to Radio"
         description="Connect your Apple Music account to play stations."
         action={
-          <button
-            className="primary-button"
-            type="button"
-            disabled={!ready || pending}
-            onClick={() => void controller.authorize().catch(reportActionError)}
-          >
-            {pending ? "Signing in…" : "Sign in"}
-          </button>
+          <SignInActions
+            pending={pending === true}
+            disabled={false}
+            onSignIn={() =>
+              void controller.authorize().catch(reportActionError)
+            }
+          />
         }
       />
     );

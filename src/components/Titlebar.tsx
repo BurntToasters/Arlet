@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   ArrowLeft,
   ArrowRight,
@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Check,
   CircleAlert,
+  Copy,
   Database,
   LoaderCircle,
   LogIn,
@@ -13,6 +14,7 @@ import {
   Menu,
   Minus,
   RefreshCw,
+  RotateCcw,
   Settings,
   Square,
   X,
@@ -25,6 +27,7 @@ import {
   useAppSelector,
   useAppSlices,
 } from "../app/context.tsx";
+import { isDeveloperTokenExpired } from "../app/session-health.ts";
 import { useOnline } from "../app/use-online.ts";
 import { getState, setUiState, type RuntimeAppState } from "../state.ts";
 import {
@@ -37,8 +40,10 @@ import {
   bindSnapLayout,
 } from "../platform/window.ts";
 import { IconButton } from "./IconButton.tsx";
+import { reconnect } from "./OfflineBanner.tsx";
 import { storefrontName } from "./Sidebar.tsx";
 import { reportActionError } from "./action-errors.ts";
+import { useMenuKeys } from "./use-menu-keys.ts";
 import { closeNowPlayingLeavingFullscreen } from "./window-fullscreen.ts";
 
 function readLastRefresh(
@@ -67,6 +72,7 @@ export function Titlebar(): JSX.Element {
   const state = useAppSlices(
     "account",
     "auth",
+    "developerTokenExpiresAt",
     "initialization",
     "library",
     "navigation",
@@ -110,61 +116,7 @@ export function Titlebar(): JSX.Element {
     };
   }, []);
 
-  // The menu's keys and focus are set up in the commit that opens it: a late
-  // passive effect would take focus back after an item was already chosen.
-  useLayoutEffect(() => {
-    if (!statusOpen) return undefined;
-    const onPointerDown = (event: PointerEvent): void => {
-      const target = event.target;
-      if (
-        target instanceof Node &&
-        (statusMenu.current?.contains(target) ||
-          statusButton.current?.contains(target))
-      ) {
-        return;
-      }
-      setStatusOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setStatusOpen(false);
-        statusButton.current?.focus();
-        return;
-      }
-      const items = Array.from(
-        statusMenu.current?.querySelectorAll<HTMLButtonElement>(
-          'button[role="menuitem"]:not(:disabled)',
-        ) ?? [],
-      );
-      const current = items.indexOf(
-        document.activeElement as HTMLButtonElement,
-      );
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        const delta = event.key === "ArrowDown" ? 1 : -1;
-        items[(current + delta + items.length) % items.length]?.focus();
-      } else if (event.key === "Home" || event.key === "End") {
-        event.preventDefault();
-        (event.key === "Home" ? items[0] : items.at(-1))?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [statusOpen]);
-
-  useLayoutEffect(() => {
-    if (!statusOpen) return;
-    statusMenu.current
-      ?.querySelector<HTMLButtonElement>(
-        'button[role="menuitem"]:not(:disabled)',
-      )
-      ?.focus();
-  }, [statusOpen]);
+  useMenuKeys(statusMenu, statusButton, statusOpen, () => setStatusOpen(false));
 
   useEffect(() => {
     const button = maximizeButton.current;
@@ -237,19 +189,28 @@ export function Titlebar(): JSX.Element {
     closeStatusMenu();
     controller.cancelSignIn();
   };
+  const accessExpired = isDeveloperTokenExpired(
+    state.developerTokenExpiresAt,
+    Date.now(),
+  );
+  const signingOut =
+    state.auth.status === "unauthorized" && state.auth.signingOut === true;
   const statusLabel =
     state.initialization.status === "ready"
-      ? state.auth.status === "authorized"
-        ? sessionExpired
-          ? "Sign in needed"
-          : "Connected"
-        : "Ready"
+      ? accessExpired
+        ? "Access expired"
+        : state.auth.status === "authorized"
+          ? sessionExpired
+            ? "Sign in needed"
+            : "Connected"
+          : "Ready"
       : state.initialization.status === "error"
         ? online
           ? "Can't connect"
           : "Offline"
         : "Starting";
-  const statusTone = sessionExpired ? "error" : state.initialization.status;
+  const statusTone =
+    sessionExpired || accessExpired ? "error" : state.initialization.status;
   const signedInLabel = "Apple Music account";
 
   return (
@@ -263,6 +224,7 @@ export function Titlebar(): JSX.Element {
         className="mobile-menu-button icon-button"
         type="button"
         aria-label={sidebarOpen ? "Close navigation" : "Open navigation"}
+        title={sidebarOpen ? "Close navigation" : "Open navigation"}
         aria-expanded={sidebarOpen}
         onClick={() => setUiState({ sidebarOpen: !sidebarOpen })}
         data-no-drag
@@ -284,12 +246,14 @@ export function Titlebar(): JSX.Element {
         <IconButton
           icon={ArrowLeft}
           label="Go back"
+          shortcut="Alt+←"
           className="titlebar-nav-button"
           onClick={router.back}
         />
         <IconButton
           icon={ArrowRight}
           label="Go forward"
+          shortcut="Alt+→"
           className="titlebar-nav-button"
           onClick={router.forward}
         />
@@ -376,6 +340,20 @@ export function Titlebar(): JSX.Element {
                 <RefreshCw aria-hidden="true" size={15} strokeWidth={1.8} />
                 Refresh this page
               </button>
+              {accessExpired ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="reconnect"
+                  onClick={() => {
+                    closeStatusMenu();
+                    reconnect();
+                  }}
+                >
+                  <RotateCcw aria-hidden="true" size={15} strokeWidth={1.8} />
+                  Reconnect
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="menuitem"
@@ -430,12 +408,17 @@ export function Titlebar(): JSX.Element {
                   role="menuitem"
                   disabled={
                     state.initialization.status !== "ready" ||
-                    state.auth.pending === true
+                    state.auth.pending === true ||
+                    signingOut
                   }
                   onClick={() => runStatusAction(controller.authorize)}
                 >
                   <LogIn aria-hidden="true" size={15} strokeWidth={1.8} />
-                  {state.auth.pending === true ? "Signing in…" : "Sign in"}
+                  {signingOut
+                    ? "Signing out…"
+                    : state.auth.pending === true
+                      ? "Signing in…"
+                      : "Sign in"}
                 </button>
               )}
               {state.auth.status !== "authorized" &&
@@ -475,6 +458,7 @@ export function Titlebar(): JSX.Element {
           className="window-control"
           type="button"
           aria-label="Minimize window"
+          title="Minimize window"
           onClick={() => runWindowAction(minimizeWindow)}
           data-window-control
         >
@@ -482,18 +466,29 @@ export function Titlebar(): JSX.Element {
         </button>
         <button
           ref={maximizeButton}
-          className={`window-control${maximized ? " is-active" : ""}`}
+          className="window-control"
           type="button"
           aria-label={maximized ? "Restore window" : "Maximize window"}
+          title={maximized ? "Restore window" : "Maximize window"}
           onClick={onMaximize}
           data-window-control
         >
-          <Square aria-hidden="true" size={12} strokeWidth={1.7} />
+          {maximized ? (
+            <Copy
+              aria-hidden="true"
+              className="restore-icon"
+              size={12}
+              strokeWidth={1.7}
+            />
+          ) : (
+            <Square aria-hidden="true" size={12} strokeWidth={1.7} />
+          )}
         </button>
         <button
           className="window-control window-control-close"
           type="button"
           aria-label="Close window"
+          title="Close window"
           onClick={() => runWindowAction(closeWindow)}
           data-window-control
         >

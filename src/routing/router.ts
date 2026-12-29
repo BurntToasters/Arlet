@@ -3,6 +3,7 @@ import {
   SEARCH_GROUP_KINDS,
   type PagedSearchGroupKind,
 } from "../musickit/search.ts";
+import type { BrowseShelfKind } from "../musickit/browse.ts";
 
 export type LibrarySection =
   "recent" | "history" | "artists" | "albums" | "songs" | "playlists";
@@ -12,7 +13,8 @@ export type CuratorKind = "curator" | "apple";
 
 export type Route =
   | { kind: "home" }
-  | { kind: "browse" }
+  /** `all` is the shelf whose "See all" list is open. */
+  | { kind: "browse"; all?: BrowseShelfKind }
   /** Legacy route shape accepted by old callers; parser keeps it stable. */
   | { kind: "new" }
   | { kind: "radio" }
@@ -44,6 +46,14 @@ const librarySections = new Set<LibrarySection>([
   "songs",
   "playlists",
 ]);
+
+const BROWSE_SHELVES: readonly BrowseShelfKind[] = [
+  "songs",
+  "albums",
+  "playlists",
+  "cityCharts",
+  "dailyCharts",
+];
 
 function decode(value: string): string {
   try {
@@ -104,7 +114,11 @@ export function parseRoute(hash: string): Route {
     return { kind: "activity", id: segments[1] };
   }
   if (head === "new") return { kind: "new" };
-  if (head === "browse") return { kind: "browse" };
+  if (head === "browse") {
+    const value = new URLSearchParams(queryPart).get("all");
+    const all = BROWSE_SHELVES.find((kind) => kind === value);
+    return all ? { kind: "browse", all } : { kind: "browse" };
+  }
   if (head === "radio") return { kind: "radio" };
   if (head === "settings") return { kind: "settings" };
   return { kind: "home" };
@@ -115,7 +129,7 @@ export function serializeRoute(route: Route): string {
     case "home":
       return "#/home";
     case "browse":
-      return "#/browse";
+      return route.all ? `#/browse?all=${route.all}` : "#/browse";
     case "new":
       return "#/new";
     case "radio":

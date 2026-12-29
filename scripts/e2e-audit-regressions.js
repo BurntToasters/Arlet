@@ -114,6 +114,8 @@ async function staleProbe(page, check) {
     };
     return true;
   `);
+  // Live publishes a playback error only for an item that is playing.
+  await fixtureCall(page, "setCurrentTrack", ["song-a"]);
   await fixtureCall(page, "failCurrentItem", ["MEDIA_LICENSE"]);
   await required(
     page,
@@ -179,6 +181,8 @@ async function staleProbe(page, check) {
     };
     return true;
   `);
+  // Live publishes a playback error only for an item that is playing.
+  await fixtureCall(page, "setCurrentTrack", ["song-a"]);
   await fixtureCall(page, "failCurrentItem", ["MEDIA_LICENSE"]);
   await required(
     page,

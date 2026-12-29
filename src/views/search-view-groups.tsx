@@ -100,9 +100,8 @@ export function searchGroupItems(
                 key={station.id}
                 title={station.name}
                 subtitle={
-                  station.isLive
-                    ? "Live radio"
-                    : (station.description ?? "Station")
+                  station.description ??
+                  (station.isLive ? "Live radio" : "Station")
                 }
                 kindLabel={station.isLive ? "Live radio" : "Station"}
                 artwork={station.artwork}

@@ -24,6 +24,10 @@ export interface SleepTimerDependencies {
 export interface SleepTimer {
   start(option: SleepTimerOption): void;
   cancel(): void;
+  /** A song played to its end, which Repeat One would not show otherwise. */
+  songEnded(): void;
+  /** The user chose another song, so an end-of-track timer follows that one. */
+  rearm(): void;
   /**
    * Called after every playback change and position tick. An end-of-track
    * timer pauses at the first item change, stop, or restart of the same track
@@ -57,6 +61,8 @@ export function createSleepTimer(
         positionSeconds: number;
         durationSeconds: number;
         seek: number;
+        /** The song the user is leaving, until another one shows. */
+        skipping?: Track;
       }
     | undefined;
 
@@ -112,6 +118,20 @@ export function createSleepTimer(
       dependencies.setState(undefined);
     },
 
+    songEnded(): void {
+      if (armed) fire();
+    },
+
+    rearm(): void {
+      if (!armed) return;
+      armed.track = undefined;
+      armed.status = "loading";
+      armed.positionSeconds = 0;
+      armed.durationSeconds = 0;
+      // The next song that starts playing is the one to finish.
+      armed.skipping = dependencies.readPlayback().current;
+    },
+
     observe(playback): void {
       if (minutesEndsAt !== undefined && now() >= minutesEndsAt) {
         fire();
@@ -119,9 +139,18 @@ export function createSleepTimer(
       }
       if (!armed) return;
       const { current, status, positionSeconds, durationSeconds } = playback;
+      if (armed.skipping) {
+        // The skip's own stop and empty item are not the end of a song.
+        if (!current || isSameTrack(armed.skipping, current)) return;
+        armed.skipping = undefined;
+        armed.track = current;
+      }
       armed.track ??= current;
+      // A player with nothing loaded has not moved to another song yet.
       const trackChanged =
-        armed.track !== undefined && !isSameTrack(armed.track, current);
+        armed.track !== undefined &&
+        current !== undefined &&
+        !isSameTrack(armed.track, current);
       const stopped = status === "stopped" && armed.status !== "stopped";
       // Repeat One, or the same song queued twice, keeps the track the same, so
       // the end shows up as the position wrapping from the end to the start. A

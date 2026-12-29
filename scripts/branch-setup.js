@@ -6,8 +6,9 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import npmCli from "./npm-cli.cjs";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { isDirectExecution } from "./script-utils.js";
 
 function git(cwd, args) {
   try {
@@ -127,13 +128,7 @@ function setupTargetBranch(cwd, remote, branch) {
   git(cwd, ["branch", "--set-upstream-to", `${remote}/${branch}`, branch]);
   runNpm(cwd, npm, ["run", "vi"]);
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   try {
     if (process.argv.length !== 4) {

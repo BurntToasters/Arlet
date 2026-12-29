@@ -90,6 +90,23 @@
   .artwork {
     forced-color-adjust: none;
   }
+  /* The sliders are gradients, which forced colors would remove. */
+  input[type="range"] {
+    forced-color-adjust: none;
+  }
+  input[type="range"]::-webkit-slider-runnable-track {
+    background: linear-gradient(
+      to right,
+      Highlight var(--range-progress, 0%),
+      GrayText var(--range-progress, 0%)
+    );
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    border-color: Canvas;
+    background: CanvasText;
+    box-shadow: none;
+    opacity: 1;
+  }
 }
 
 /* Forced colors drop box-shadow, so the selected tab gets an outline. */

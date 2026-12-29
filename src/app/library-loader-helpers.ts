@@ -14,6 +14,10 @@ const DETAIL_REQUEST_LIMIT = 200;
 /** A loaded list older than this is refreshed when it is opened again. */
 export const STALE_AFTER_MS = 15 * 60 * 1000;
 
+/** A long list shows every page up to this many songs, then in batches. */
+export const PUBLISH_EVERY_PAGE_LIMIT = 1_000;
+export const PUBLISH_BATCH_PAGES = 10;
+
 /**
  * Cache pages stay well under the native page caps (10,000 items and 16 MiB
  * of item data) so one big list can be split across chained pages.
@@ -150,8 +154,8 @@ export function createDetailRequests() {
   // Every detail request gets a fresh number. A key can leave the map without
   // its old number being handed out again, so stale continuations stay stale.
   let sequence = 0;
-  // Keys whose every page was read from Apple this session.
-  const complete = new Set<string>();
+  // When every page of a key was last read from Apple.
+  const complete = new Map<string, number>();
   return {
     begin(requestKey: string): number {
       sequence += 1;
@@ -168,13 +172,14 @@ export function createDetailRequests() {
       return requests.get(requestKey) === requestId;
     },
     markComplete(requestKey: string): void {
-      complete.add(requestKey);
+      complete.set(requestKey, Date.now());
     },
     forgetComplete(requestKey: string): void {
       complete.delete(requestKey);
     },
     wasComplete(requestKey: string): boolean {
-      return complete.has(requestKey);
+      const at = complete.get(requestKey);
+      return at !== undefined && Date.now() - at < STALE_AFTER_MS;
     },
     clear(): void {
       requests.clear();

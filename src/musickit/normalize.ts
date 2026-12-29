@@ -15,26 +15,6 @@ import type {
   Track,
 } from "../domain/music.ts";
 
-export interface CatalogSongResource {
-  id: string;
-  type?: string;
-  attributes?: {
-    name?: string;
-    artistName?: string;
-    albumName?: string;
-    durationInMillis?: number;
-    artwork?: { url: string; width?: number; height?: number };
-    contentRating?: string;
-    playParams?: { id?: string; kind?: string; [key: string]: unknown };
-    playable?: boolean;
-    [key: string]: unknown;
-  };
-  relationships?: Record<string, unknown>;
-  href?: string;
-  meta?: Record<string, unknown>;
-}
-
-/** Loose descriptor accepted from MusicKit API responses. */
 export interface AppleMusicResource {
   id?: unknown;
   type?: unknown;
@@ -472,42 +452,17 @@ function streamable(
   return type !== "songs" && type !== "music-videos";
 }
 
-/** Normalize a catalog song while preserving the original search shape. */
-export function normalizeCatalogSong(resource: CatalogSongResource): Track {
-  const record = asRecord(resource);
-  const attributes = (asRecord(record?.attributes) ?? {}) as NonNullable<
-    CatalogSongResource["attributes"]
-  >;
-  const artwork = artworkFromUnknown(attributes.artwork);
-  const title = stringValue(attributes.name) ?? "Unknown Title";
-  const artistName = stringValue(attributes.artistName) ?? "Unknown Artist";
-  return {
-    id: stringValue(record?.id) ?? "",
-    title,
-    artistName,
-    albumTitle: stringValue(attributes.albumName),
-    ...normalizeTrackNavigation(resource),
-    artwork,
-    durationMs:
-      typeof attributes.durationInMillis === "number" &&
-      Number.isFinite(attributes.durationInMillis) &&
-      attributes.durationInMillis > 0
-        ? attributes.durationInMillis
-        : undefined,
-    ...(streamable(attributes as Record<string, unknown>, "songs")
-      ? {}
-      : { playable: false }),
-    ...(String(attributes.contentRating ?? "").toLowerCase() === "explicit"
-      ? { explicit: true }
-      : String(attributes.contentRating ?? "").toLowerCase() === "clean"
-        ? { explicit: false }
-        : {}),
-  };
-}
-
 /** Apple's `attributes.url` page link. `href` is an API path (/v1/...), not one. */
 function catalogUrlOf(attributes: UnknownRecord): string | undefined {
   return stringValue(attributes.url);
+}
+
+/** A library resource has no page link; its included catalog twin does. */
+function linkedCatalogUrlOf(resource: AppleMusicResource): string | undefined {
+  const twin = asRecord(
+    relationValues(relationshipData(resource, "catalog"))[0],
+  );
+  return catalogUrlOf(asRecord(twin?.attributes) ?? {});
 }
 
 function normalizeResourceTrack(
@@ -552,7 +507,7 @@ function normalizeResourceTrack(
     stringValue(playParams?.catalogId) ??
     firstResourceId(relationshipData(resource, "catalog"));
   if (catalogId) track.catalogId = catalogId;
-  const catalogUrl = catalogUrlOf(attributes);
+  const catalogUrl = catalogUrlOf(attributes) ?? linkedCatalogUrlOf(resource);
   if (catalogUrl) track.catalogUrl = catalogUrl;
   return track;
 }
@@ -579,7 +534,7 @@ export function normalizeArtistResource(
   if (albumCount !== undefined) artist.albumCount = albumCount;
   const catalogId = firstResourceId(relationshipData(resource, "catalog"));
   if (catalogId) artist.catalogId = catalogId;
-  const catalogUrl = catalogUrlOf(attributes);
+  const catalogUrl = catalogUrlOf(attributes) ?? linkedCatalogUrlOf(resource);
   if (catalogUrl) artist.catalogUrl = catalogUrl;
   // Present only when the request asked for `extend=editorialNotes,...`.
   const editorialNotes = editorialText(attributes.editorialNotes);
@@ -633,6 +588,29 @@ export function viewBlockOf(
   };
 }
 
+/** For menus, which know only an album's ID. */
+const unplayableAlbumIds = new Set<string>();
+
+export function isUnplayableAlbum(id: string): boolean {
+  return unplayableAlbumIds.has(id);
+}
+
+/**
+ * Apple sends a catalog album without `playParams` when none of it can play.
+ * A library album or a bare reference says nothing, so it stays unknown.
+ */
+function albumPlayable(
+  resource: AppleMusicResource,
+  attributes: UnknownRecord,
+): boolean | undefined {
+  if (typeof attributes.playable === "boolean") return attributes.playable;
+  if (asRecord(attributes.playParams)) return true;
+  return resourceType(resource) === "albums" &&
+    asRecord(resource.attributes) !== undefined
+    ? false
+    : undefined;
+}
+
 export function normalizeAlbumResource(
   resource: AppleMusicResource,
 ): Album | undefined {
@@ -660,14 +638,13 @@ export function normalizeAlbumResource(
   const contentRating = stringValue(attributes.contentRating)?.toLowerCase();
   if (contentRating === "explicit") album.explicit = true;
   if (contentRating === "clean") album.explicit = false;
-  const playable =
-    typeof attributes.playable === "boolean"
-      ? attributes.playable
-      : Boolean(asRecord(attributes.playParams));
-  if (playable) album.playable = true;
+  const playable = albumPlayable(resource, attributes);
+  if (playable !== undefined) album.playable = playable;
+  if (playable === false) unplayableAlbumIds.add(id);
+  else unplayableAlbumIds.delete(id);
   const catalogId = firstResourceId(relationshipData(resource, "catalog"));
   if (catalogId) album.catalogId = catalogId;
-  const catalogUrl = catalogUrlOf(attributes);
+  const catalogUrl = catalogUrlOf(attributes) ?? linkedCatalogUrlOf(resource);
   if (catalogUrl) album.catalogUrl = catalogUrl;
   const editorialNotes = editorialText(attributes.editorialNotes);
   if (editorialNotes) album.editorialNotes = editorialNotes;

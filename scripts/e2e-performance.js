@@ -1,12 +1,15 @@
-/* Failure modes live in docs/TESTING.md ("Rendering performance"). The
- * numbers in each check detail are the deliverable: a ceiling set to null
- * only records them, and a number makes its check fail above it. */
+/* Failure modes live in docs/TESTING.md ("Rendering performance"), plus: a
+ * window that measured nothing, or never reached its state, passes. The numbers
+ * in each check detail are the deliverable: a limit set to null only records
+ * them, and a number makes its check fail above it. */
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
   fixtureCall,
   leaveNoParkedQueue,
+  openQueueDrawer,
   sleep,
   waitFor,
 } from "./e2e-helpers.js";
@@ -28,6 +31,9 @@ const LIBRARY_PATHS = {
 };
 const UP_NEXT_SEED = 499; // upcoming rows are this minus the current song
 const SETTLE_MS = 500;
+const BARS_WINDOW_MS = 3_000;
+// Height animations lay out once a frame, so about 180 in the window.
+const BARS_LAYOUT_MAX = 10;
 // Apple-shaped URL so the app's size rewrite runs; `{id}` is the resource ID.
 const ARTWORK_TEMPLATE =
   "https://is1-ssl.mzstatic.com/image/thumb/Music/e2e/{id}/{w}x{h}bb.jpg";
@@ -39,9 +45,43 @@ const METRICS = [
   "RecalcStyleCount",
   "Nodes",
   "JSHeapUsedSize",
+  "Timestamp",
 ];
+const WINDOW_MS = 5_000;
+const TICK_MS = 250; // one playbackTime event per tick, as playback sends them
+// ShowWindow commands that neither activate the window nor tell tao.
+const SW_SHOWMINNOACTIVE = 7;
+const SW_SHOWNOACTIVATE = 4;
 
 // Ceilings. null records only; a number makes its check fail above it.
+// Earlier runs recorded 75 to 97 layouts and recalcs and 0.005 to 0.008 s of
+// script for steady playback, and 40, 41 and 0.016 s for the volume drag.
+const STEADY_LIMITS = {
+  layouts: 130,
+  styleRecalcs: 130,
+  scriptSeconds: 0.03,
+};
+const VOLUME_DRAG_LIMITS = {
+  layouts: 80,
+  styleRecalcs: 82,
+  scriptSeconds: 0.05,
+};
+const unset = () => ({
+  layouts: null,
+  styleRecalcs: null,
+  scriptSeconds: null,
+});
+// Not recorded before, so these are to be set from a run's numbers.
+const WINDOW_LIMITS = {
+  rowVisible: unset(),
+  nowPlaying: unset(),
+  paused: unset(),
+  minimized: unset(),
+  tray: unset(),
+  miniPlayer: unset(),
+};
+const QUEUE_DRAG_LIMITS = { nowPlaying: unset(), drawer: unset() };
+const SORTED_SONGS_LIMITS = unset();
 const LIBRARY_CARD_MAX = 600; // mounted cards in one library grid
 const UP_NEXT_ROW_MAX = 120; // mounted Playing Next rows
 // Live elements (document.getElementsByTagName("*")) while a grid is scrolled.
@@ -100,6 +140,12 @@ async function readMetrics(page) {
 }
 
 const round = (value) => Math.round(value * 10_000) / 10_000;
+
+/** The names of the recorded numbers that are above their limit. */
+const overLimits = (metrics, limits) =>
+  Object.entries(limits)
+    .filter(([name, limit]) => limit !== null && metrics[name] > limit)
+    .map(([name]) => name);
 
 /** Nodes and heap are gauges, so both readings are kept. */
 function diffMetrics(before, after) {
@@ -344,8 +390,564 @@ async function checkGridFocus(page) {
   }
 }
 
+// Failure mode: the playing row's bars lay the page out on every frame.
+async function checkPlayingBars(page) {
+  // The machine may have animations turned off.
+  await page.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+  });
+  await page.evaluate(`location.hash = "#/album/album-1"; return true;`);
+  await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album"`,
+    10_000,
+  );
+  await page.evaluate(`
+    [...document.querySelectorAll(".library-detail-actions button")]
+      .find((item) => item.textContent?.trim() === "Play")?.click();
+    document.activeElement?.blur();
+    return true;`);
+  const bar = `document.querySelector(".library-track-row .now-playing-bars.is-playing span")`;
+  const moving = await waitFor(page, bar, 10_000);
+  await sleep(1_500);
+  const animated = await page.evaluate(`
+    const frames = ${bar}?.getAnimations()[0]?.effect.getKeyframes() ?? [];
+    const own = ["offset", "computedOffset", "easing", "composite"];
+    return [...new Set(frames.flatMap((frame) => Object.keys(frame)))].filter((name) => !own.includes(name));`);
+  const before = await readMetrics(page);
+  await sleep(BARS_WINDOW_MS);
+  const after = await readMetrics(page);
+  const layouts = after.LayoutCount - before.LayoutCount;
+  await page.send("Emulation.setEmulatedMedia", { features: [] });
+  return {
+    passed:
+      moving &&
+      JSON.stringify(animated) === JSON.stringify(["transform"]) &&
+      layouts <= BARS_LAYOUT_MAX,
+    detail: {
+      moving,
+      animated,
+      layouts,
+      windowMs: BARS_WINDOW_MS,
+      ceiling: BARS_LAYOUT_MAX,
+    },
+  };
+}
+
+/**
+ * ShowWindow on the app's main window, also while hidden, then what it says.
+ * Without a command it only reads.
+ */
+function nativeShow(pid, command) {
+  if (!Number.isInteger(pid) || pid <= 0) return { found: false };
+  const script = `
+Add-Type @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class ArletE2ePerfWindow {
+  public delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder text, int maxCount);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+  public static IntPtr Find(uint processId) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((hwnd, lParam) => {
+      uint owner;
+      GetWindowThreadProcessId(hwnd, out owner);
+      if (owner != processId) return true;
+      var title = new StringBuilder(64);
+      GetWindowText(hwnd, title, title.Capacity);
+      var name = new StringBuilder(64);
+      GetClassName(hwnd, name, name.Capacity);
+      // The tray icon's own window can carry the app's title.
+      if (title.ToString() != "Arlet" || name.ToString() == "tray_icon_app") return true;
+      found = hwnd;
+      return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+"@
+$main = [ArletE2ePerfWindow]::Find(${pid})
+${command === undefined ? "" : `[void][ArletE2ePerfWindow]::ShowWindow($main, ${command}); Start-Sleep -Milliseconds 300`}
+@{ found = $main -ne [IntPtr]::Zero; visible = [ArletE2ePerfWindow]::IsWindowVisible($main); iconic = [ArletE2ePerfWindow]::IsIconic($main) } | ConvertTo-Json -Compress`;
+  const result = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    { encoding: "utf8", windowsHide: true, timeout: 30_000 },
+  );
+  try {
+    return JSON.parse(result.stdout.trim());
+  } catch {
+    return {
+      found: false,
+      error: result.stderr?.trim() ?? String(result.error),
+    };
+  }
+}
+
+async function windowBecomes(pid, wanted, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  let state = nativeShow(pid);
+  while (Date.now() < deadline) {
+    if (state.found && wanted(state)) return true;
+    await sleep(200);
+    state = nativeShow(pid);
+  }
+  return false;
+}
+
+const clock = (seconds) =>
+  `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+
+const positionIn = (scope) =>
+  `document.querySelector("${scope} .player-progress span")?.textContent`;
+const MINI_PROGRESS = `document.querySelector(".mini-player-progress span")?.style.transform`;
+
+/**
+ * The metric deltas of one quiet window. With `from`, playback time events
+ * arrive from that second on, as they do while a song plays.
+ */
+async function measureWindow(page, from) {
+  await sleep(SETTLE_MS);
+  const before = await readMetrics(page);
+  const end = Date.now() + WINDOW_MS;
+  let ticks = 0;
+  let lastTick = null;
+  while (Date.now() < end) {
+    if (from !== undefined) {
+      lastTick = from + (ticks * TICK_MS) / 1000;
+      await fixtureCall(page, "emitPlaybackTime", [lastTick]);
+      ticks += 1;
+    }
+    await sleep(TICK_MS);
+  }
+  const after = await readMetrics(page);
+  const state = await page.evaluate(`return {
+    visibility: document.visibilityState,
+    markedHidden: document.documentElement.hasAttribute("data-window-hidden"),
+  };`);
+  return {
+    ...diffMetrics(before, after),
+    windowSeconds: round(after.Timestamp - before.Timestamp),
+    lifetimeScriptSeconds: round(after.ScriptDuration),
+    lifetimeLayouts: after.LayoutCount,
+    ticks,
+    lastTick,
+    ...state,
+  };
+}
+
+/** A window passes only if it reached its state and the metrics were live. */
+function windowResult(limits, metrics, reached) {
+  const over = overLimits(metrics, limits);
+  const measured =
+    metrics.windowSeconds >= WINDOW_MS / 1000 - 0.5 &&
+    metrics.lifetimeScriptSeconds > 0 &&
+    metrics.lifetimeLayouts > 0;
+  return {
+    passed:
+      measured && Object.values(reached).every(Boolean) && over.length === 0,
+    detail: { ...reached, measured, limits, over, ...metrics },
+  };
+}
+
+/** Whether the shown position follows one more playback time event. */
+async function followsTick(page, seconds) {
+  await fixtureCall(page, "emitPlaybackTime", [seconds]);
+  return waitFor(
+    page,
+    `${positionIn(".player-bar")} === "${clock(seconds)}"`,
+    5000,
+  );
+}
+
+const playButton = `document.querySelector(".player-bar .play-button")`;
+
+async function setPlaying(page, playing) {
+  const label = playing ? "Pause" : "Play";
+  await page.evaluate(`
+    const button = ${playButton};
+    if (button?.getAttribute("aria-label") !== "${label}") button?.click();
+    return true;`);
+  return waitFor(
+    page,
+    `${playButton}?.getAttribute("aria-label") === "${label}"`,
+    10_000,
+  );
+}
+
+async function playAlbum(page) {
+  await page.evaluate(`location.hash = "#/album/album-1"; return true;`);
+  await waitFor(
+    page,
+    `document.querySelector(".library-detail-hero h1")?.textContent === "Fixture Album"`,
+    10_000,
+  );
+  await page.evaluate(`
+    [...document.querySelectorAll(".library-detail-actions button")]
+      .find((item) => item.textContent?.trim() === "Play")?.click();
+    document.activeElement?.blur();
+    return true;`);
+  return waitFor(
+    page,
+    `document.querySelector(".library-track-row .now-playing-bars.is-playing")`,
+    10_000,
+  );
+}
+
+const pressEscape = (page) =>
+  page.evaluate(
+    `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;`,
+  );
+
+/**
+ * Five seconds of each way Arlet sits while a song is loaded: the playing row
+ * on screen, Now Playing, paused, minimized, in the tray and the mini player.
+ */
+async function checkWindows(page, check, { appPid, showAgain }) {
+  // The machine may have animations turned off.
+  await page.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+  });
+  const playing = await playAlbum(page);
+  try {
+    await runCheck(
+      check,
+      "playback window: the playing row on screen",
+      async () => {
+        const metrics = await measureWindow(page, 10);
+        const followed = await waitFor(
+          page,
+          `${positionIn(".player-bar")} === "${clock(metrics.lastTick)}"`,
+          3000,
+        );
+        return windowResult(WINDOW_LIMITS.rowVisible, metrics, {
+          playing,
+          followed,
+        });
+      },
+    );
+
+    await runCheck(check, "playback window: Now Playing open", async () => {
+      await page.evaluate(
+        `document.querySelector(".player-artwork-button")?.click(); return true;`,
+      );
+      const opened = await waitFor(
+        page,
+        `document.querySelector(".now-playing")`,
+        10_000,
+      );
+      try {
+        const metrics = await measureWindow(page, 20);
+        const followed = await waitFor(
+          page,
+          `${positionIn(".now-playing")} === "${clock(metrics.lastTick)}"`,
+          3000,
+        );
+        return windowResult(WINDOW_LIMITS.nowPlaying, metrics, {
+          playing,
+          opened,
+          followed,
+        });
+      } finally {
+        await pressEscape(page);
+        await waitFor(page, `!document.querySelector(".now-playing")`, 5000);
+      }
+    });
+
+    await runCheck(check, "playback window: paused", async () => {
+      const paused = await setPlaying(page, false);
+      try {
+        return windowResult(WINDOW_LIMITS.paused, await measureWindow(page), {
+          paused,
+        });
+      } finally {
+        await setPlaying(page, true);
+      }
+    });
+
+    await runCheck(check, "playback window: minimized", async () => {
+      let metrics;
+      let minimized;
+      try {
+        nativeShow(appPid, SW_SHOWMINNOACTIVE);
+        minimized = await windowBecomes(appPid, (state) => state.iconic);
+        metrics = await measureWindow(page, 30);
+      } finally {
+        nativeShow(appPid, SW_SHOWNOACTIVATE);
+      }
+      const restored = await windowBecomes(appPid, (state) => !state.iconic);
+      const followsAfter = await followsTick(page, 36);
+      return windowResult(WINDOW_LIMITS.minimized, metrics, {
+        playing,
+        minimized,
+        restored,
+        followsAfter,
+      });
+    });
+
+    await runCheck(check, "playback window: hidden in the tray", async () => {
+      const trayOn = await page.evaluate(`
+        const saved = await window.__TAURI_INTERNALS__.invoke("load_settings");
+        return JSON.parse(saved).trayIcon === true;`);
+      // With the tray off, closing would quit the app.
+      if (!trayOn) return { passed: false, detail: { trayOn } };
+      let metrics;
+      let hidden;
+      try {
+        await page.evaluate(`
+          void window.__TAURI_INTERNALS__.invoke("plugin:window|close", { label: "main" });
+          return true;`);
+        hidden = await windowBecomes(appPid, (state) => !state.visible);
+        metrics = await measureWindow(page, 40);
+      } finally {
+        await showAgain();
+      }
+      const shown = await windowBecomes(appPid, (state) => state.visible);
+      const followsAfter = await followsTick(page, 46);
+      return windowResult(WINDOW_LIMITS.tray, metrics, {
+        playing,
+        hidden,
+        shown,
+        followsAfter,
+      });
+    });
+
+    await runCheck(check, "playback window: mini player progress", async () => {
+      await page.evaluate(
+        `document.querySelector("[data-mini-player-toggle]")?.click(); return true;`,
+      );
+      const mini = await waitFor(
+        page,
+        `document.querySelector(".mini-player") && window.innerWidth <= 400`,
+        10_000,
+      );
+      try {
+        const start = await page.evaluate(`return ${MINI_PROGRESS} ?? null;`);
+        const metrics = await measureWindow(page, 50);
+        const end = await page.evaluate(`return ${MINI_PROGRESS} ?? null;`);
+        return windowResult(WINDOW_LIMITS.miniPlayer, metrics, {
+          playing,
+          mini,
+          progressMoved: end !== null && end !== start,
+        });
+      } finally {
+        await page.evaluate(
+          `document.querySelector("[data-mini-expand]")?.click(); return true;`,
+        );
+        await waitFor(page, `document.querySelector(".app-shell")`, 10_000);
+      }
+    });
+  } finally {
+    await page.send("Emulation.setEmulatedMedia", { features: [] });
+  }
+}
+
+/** A volume drag with a long queue listed, in Now Playing and in the drawer. */
+async function checkQueueDrags(page, check) {
+  const places = [
+    [
+      "Now Playing",
+      QUEUE_DRAG_LIMITS.nowPlaying,
+      ".now-playing",
+      ".now-playing-queue",
+      () =>
+        page.evaluate(
+          `document.querySelector(".player-artwork-button")?.click(); return true;`,
+        ),
+    ],
+    [
+      "the drawer",
+      QUEUE_DRAG_LIMITS.drawer,
+      ".player-bar",
+      ".queue-list",
+      () => openQueueDrawer(page),
+    ],
+  ];
+  for (const [place, limits, scope, list, open] of places) {
+    const name = `volume drag: 40 input events with 499 queued songs in ${place}`;
+    const slider = `document.querySelector('${scope} input[aria-label="Volume"]')`;
+    await runCheck(check, name, async () => {
+      await pressEscape(page);
+      await fixtureCall(page, "seedQueue", [UP_NEXT_SEED]);
+      await open();
+      const listed = await waitFor(
+        page,
+        `document.querySelector("${list} > li") && ${slider}`,
+        10_000,
+      );
+      try {
+        let sliderValue;
+        const metrics = await measure(page, async () => {
+          sliderValue = await page.evaluate(`
+            const input = ${slider};
+            if (!input) throw new Error("Volume slider not found");
+            for (let index = 0; index < ${VOLUME_STEPS}; index += 1) {
+              input.value = String(Math.round((1 - (0.4 * (index + 1)) / ${VOLUME_STEPS}) * 100) / 100);
+              input.dispatchEvent(new Event("input", { bubbles: true }));
+              await new Promise((resolve) => setTimeout(resolve, 16));
+            }
+            return Number(input.value);`);
+          return {};
+        });
+        const { volume } = await fixtureCall(page, "snapshot");
+        const reached = Math.abs(volume - 0.6) <= VOLUME_TOLERANCE;
+        const over = overLimits(metrics, limits);
+        return {
+          passed:
+            listed && reached && metrics.scriptSeconds > 0 && over.length === 0,
+          detail: {
+            listed,
+            sliderValue,
+            playerVolume: volume,
+            limits,
+            over,
+            ...metrics,
+          },
+        };
+      } finally {
+        await page.evaluate(`
+          const input = ${slider};
+          if (input) {
+            input.value = "1";
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          return true;`);
+        await sleep(SAVE_FLUSH_MS);
+        await pressEscape(page);
+        await page.evaluate(
+          `document.querySelector('button[aria-label="Close Playing Next"]')?.click(); return true;`,
+        );
+      }
+    });
+  }
+}
+
+const SONG_ROWS = `document.querySelectorAll('section[aria-label="Songs"] .library-track-list > li[aria-posinset]')`;
+const WHOLE_LIST = `document.querySelector('.library-track-list > li[aria-setsize="${LIBRARY_SIZE}"]')`;
+
+/** Answers the library songs path with a long list; the rest is the fixture's. */
+const standInForSongs = (page) =>
+  page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const real = api.music;
+    const total = ${LIBRARY_SIZE};
+    window.__ARLET_E2E_SONGS__ = { api, real, served: 0 };
+    api.music = async (path, query, options) => {
+      const url = new URL(String(path), "https://api.music.apple.com");
+      if (url.pathname !== "/v1/me/library/songs") return real(path, query, options);
+      const offset = Number(url.searchParams.get("offset") ?? query?.offset ?? 0);
+      const data = Array.from({ length: Math.max(0, Math.min(100, total - offset)) }, (_, step) => {
+        const index = offset + step;
+        const id = "i.perf" + String(index).padStart(5, "0");
+        return {
+          id,
+          type: "library-songs",
+          attributes: {
+            name: "Perf Song " + index,
+            artistName: "Fixture Artist",
+            albumName: "Perf Album",
+            durationInMillis: 180000,
+            dateAdded: new Date(Date.UTC(2020, 0, 1) + index * 60000).toISOString(),
+            playParams: { id, kind: "song", isLibrary: true },
+          },
+        };
+      });
+      window.__ARLET_E2E_SONGS__.served += data.length;
+      const next = offset + data.length;
+      return { data: { data, meta: { total }, ...(next < total && { next: "/v1/me/library/songs?offset=" + next }) } };
+    };
+    return true;`);
+
+const chooseSort = (page, sort) =>
+  page.evaluate(`
+    const select = document.querySelector("select[data-library-sort]");
+    if (!select) return false;
+    select.value = "${sort}";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    return select.value === "${sort}";`);
+
+async function refreshLibrary(page) {
+  const button = `document.querySelector('button[aria-label="Refresh library"]:not(:disabled):not([aria-disabled="true"])')`;
+  if (!(await waitFor(page, button, 15_000))) return false;
+  await page.evaluate(`${button}?.click(); return true;`);
+  return true;
+}
+
+/** A 5,000-song list sorted by date added, read to the end. */
+async function checkSortedSongs(page) {
+  await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+  await waitFor(page, `${SONG_ROWS}.length > 0`, 15_000);
+  const sorted = await chooseSort(page, "added-desc");
+  await standInForSongs(page);
+  try {
+    let loaded = false;
+    const metrics = await measure(page, async () => {
+      const refreshed = await refreshLibrary(page);
+      loaded = refreshed && (await waitFor(page, WHOLE_LIST, 60_000, 200));
+      return {};
+    });
+    const view = await page.evaluate(`
+      return {
+        rows: ${SONG_ROWS}.length,
+        first: document.querySelector('.library-track-list > li[aria-posinset="1"]')?.textContent ?? null,
+        count: document.querySelector(".library-result-count")?.textContent ?? null,
+        served: window.__ARLET_E2E_SONGS__.served,
+      };`);
+    const elements = await liveElements(page);
+    const newestFirst =
+      view.first?.includes(`Perf Song ${LIBRARY_SIZE - 1}`) === true;
+    const over = overLimits(metrics, SORTED_SONGS_LIMITS);
+    return {
+      passed:
+        sorted &&
+        loaded &&
+        newestFirst &&
+        view.served >= LIBRARY_SIZE &&
+        view.rows > 0 &&
+        view.rows <= UP_NEXT_ROW_MAX &&
+        elements <= GRID_NODES_MAX &&
+        over.length === 0,
+      detail: {
+        sorted,
+        loaded,
+        newestFirst,
+        ...view,
+        elements,
+        rowCeiling: UP_NEXT_ROW_MAX,
+        nodeCeiling: GRID_NODES_MAX,
+        limits: SORTED_SONGS_LIMITS,
+        over,
+        ...metrics,
+      },
+    };
+  } finally {
+    await page.evaluate(`
+      const held = window.__ARLET_E2E_SONGS__;
+      if (held) held.api.music = held.real;
+      delete window.__ARLET_E2E_SONGS__;
+      return true;`);
+    // Reads the fixture's own list again, so the long one is not kept.
+    await refreshLibrary(page);
+    await waitFor(page, `!${WHOLE_LIST}`, 15_000);
+    await chooseSort(page, "default");
+  }
+}
+
 /** Steady playback, a volume drag, the large library, Playing Next, and artwork. */
-export async function runPerformance({ page, check, dataDir }) {
+export async function runPerformance({
+  page,
+  check,
+  dataDir,
+  appPid,
+  showAgain,
+}) {
   await page.send("Performance.enable");
   // Before the image log, so it records nothing from the restored queue.
   await leaveNoParkedQueue(page);
@@ -390,11 +992,15 @@ export async function runPerformance({ page, check, dataDir }) {
           `);
           return {};
         });
+        const over = overLimits(metrics, STEADY_LIMITS);
         return {
-          passed: true,
+          // No layout at all means the app never reacted to the events.
+          passed: metrics.layouts >= 1 && over.length === 0,
           detail: {
             events: STEADY_EVENTS,
             ticks: STEADY_TICKS,
+            limits: STEADY_LIMITS,
+            over,
             ...metrics,
           },
         };
@@ -456,9 +1062,17 @@ export async function runPerformance({ page, check, dataDir }) {
           after.volume !== null &&
           Math.abs(after.volume - sliderFinal) <= VOLUME_TOLERANCE &&
           after.mtimeMs !== before.mtimeMs;
+        const over = overLimits(metrics, VOLUME_DRAG_LIMITS);
         return {
-          passed: unchangedDuringDrag && readBeforeDebounce && persisted,
+          passed:
+            unchangedDuringDrag &&
+            readBeforeDebounce &&
+            persisted &&
+            metrics.scriptSeconds > 0 &&
+            over.length === 0,
           detail: {
+            limits: VOLUME_DRAG_LIMITS,
+            over,
             events: VOLUME_STEPS,
             debounceMs: VOLUME_DEBOUNCE_MS,
             flushMs: SAVE_FLUSH_MS,
@@ -473,6 +1087,8 @@ export async function runPerformance({ page, check, dataDir }) {
         };
       },
     );
+
+    await checkWindows(page, check, { appPid, showAgain });
 
     await fixtureCall(page, "configure", [{ librarySize: LIBRARY_SIZE }]);
     for (const [section, label, name] of [
@@ -663,6 +1279,17 @@ export async function runPerformance({ page, check, dataDir }) {
           },
         };
       },
+    );
+    await runCheck(
+      check,
+      "playing bars: the current row animates without page layouts",
+      () => checkPlayingBars(page),
+    );
+    await checkQueueDrags(page, check);
+    await runCheck(
+      check,
+      "large library: 5,000 songs sorted by date added load in full",
+      () => checkSortedSongs(page),
     );
   } finally {
     await fixtureCall(page, "configure", [

@@ -35,6 +35,10 @@
   animation: now-playing-enter var(--duration-normal) var(--ease-standard)
     backwards;
 }
+/* It takes focus on opening; a ring around the whole window says nothing. */
+.now-playing:focus-visible {
+  outline: none;
+}
 /* Both artwork images stay below one shared scrim. The inset gives the blur
    room to fade before it reaches the clipped edge of the dialog. */
 .now-playing-backdrop {
@@ -69,18 +73,18 @@
   content: "";
   pointer-events: none;
 }
+/* Moves only, a few times a second: each change repaints two large blurs. */
 @keyframes now-playing-bloom-drift {
-  0%,
-  100% {
-    transform: translate3d(-1.5%, 1%, 0) scale(1.02);
+  from {
+    transform: translate3d(-1.5%, 1%, 0);
   }
-  50% {
-    transform: translate3d(1.5%, -1.2%, 0) scale(1.07);
+  to {
+    transform: translate3d(1.5%, -1.2%, 0);
   }
 }
 .now-playing-backdrop,
 .now-playing-artwork-bloom {
-  animation: now-playing-bloom-drift 18s ease-in-out infinite alternate;
+  animation: now-playing-bloom-drift 9s steps(45) infinite alternate;
   animation-play-state: paused;
 }
 .now-playing.is-playing .now-playing-backdrop,
@@ -179,7 +183,9 @@
 .now-playing-artwork-stage {
   position: relative;
   display: grid;
-  width: min(100%, 320px);
+  flex: none;
+  /* Shrinks with the window's height, so the controls below stay inside it. */
+  width: min(100%, 320px, max(96px, calc(100vh - 340px)));
   aspect-ratio: 1;
   place-items: center;
 }
@@ -195,12 +201,17 @@
   opacity: 0.42;
   pointer-events: none;
 }
+/* The one part that gives way: an error line or many artists scroll here. */
 .now-playing-meta {
   display: grid;
   min-width: 0;
+  min-height: 0;
   max-width: 100%;
+  flex: 0 1 auto;
+  grid-auto-rows: max-content;
   justify-items: center;
   gap: 6px;
+  overflow-y: auto;
 }
 .now-playing-meta h2 {
   max-width: 100%;
@@ -224,6 +235,10 @@
   font: inherit;
   cursor: pointer;
 }
+/* Inside the scrolling block, so the ring is not clipped. */
+.now-playing-artists button:focus-visible {
+  outline-offset: -2px;
+}
 .now-playing-artists button:hover {
   color: var(--text);
   text-decoration: underline;
@@ -233,10 +248,11 @@
 }
 /* The error line takes its room from the cover, not from the controls. */
 .now-playing:has(.player-error) .now-playing-artwork-stage {
-  max-width: 260px;
+  max-width: min(260px, max(96px, calc(100vh - 372px)));
 }
 .now-playing-controls {
   display: grid;
+  flex: none;
   width: min(100%, 420px);
   gap: 10px;
 }
@@ -277,8 +293,8 @@
   padding: 14px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--surface-solid) 62%, transparent);
-  backdrop-filter: blur(28px) saturate(1.18);
+  /* No backdrop blur: what lies behind is already blurred, and it moves. */
+  background: color-mix(in srgb, var(--surface-solid) 72%, transparent);
 }
 .now-playing-side-heading {
   margin: 0;
@@ -295,14 +311,20 @@
   font-size: 13px;
 }
 
-.now-playing-queue {
-  display: grid;
+/* One scroller for the user's songs and the Autoplay section. */
+.now-playing-scroll {
   min-height: 0;
   flex: 1 1 auto;
+  overflow-y: auto;
+}
+.now-playing-autoplay-heading {
+  padding: 14px 7px 6px;
+}
+.now-playing-queue {
+  display: grid;
   align-content: start;
   margin: 0;
   padding: 0;
-  overflow-y: auto;
   /* No grid gap: the virtual list spacers assume rows stack exactly. Rows
      carry the 2px separation as padding instead. */
   gap: 0;
@@ -384,7 +406,6 @@
   }
   .now-playing-side {
     background: Canvas;
-    backdrop-filter: none;
   }
 }
 

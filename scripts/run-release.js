@@ -10,8 +10,8 @@
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDirectExecutionOf } from "./direct-execution.mjs";
 import { usesWindowsCmdShell } from "./npm-safe-update.mjs";
+import { isDirectExecution } from "./script-utils.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -65,20 +65,17 @@ export function main(argv = process.argv.slice(2), runner = runNpm) {
       "[release] --skip-check sets FORCE_UPLOAD=1: the release commit fences are bypassed for this beta.",
     );
   }
-  runner("prerelease:prepare");
+  const override = skipCheck ? { FORCE_UPLOAD: "1" } : {};
+  // The preflight sees the override too, so a stable refuses it before the gate.
+  runner("prerelease:prepare", [], override);
   runner("workspace:bootstrap");
   // Arlet's quality-gate proof requires E2E, so unlike Zinnia it is not skipped.
   runner("test:all", ["--", "--require-clean-proof"]);
   runner("dist:clean-release-artifacts");
-  runner(continueScript, [], skipCheck ? { FORCE_UPLOAD: "1" } : {});
+  runner(continueScript, [], override);
 }
 
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return isDirectExecutionOf(import.meta.url);
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   try {
     main();
   } catch (error) {

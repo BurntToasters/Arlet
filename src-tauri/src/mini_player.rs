@@ -53,41 +53,21 @@ fn capture(window: &WebviewWindow) -> Result<WindowState, String> {
 }
 
 fn apply_mini(window: &WebviewWindow) -> Result<(), String> {
+    // Read before the resize: the window shrinks towards its top-left corner,
+    // which can be off the screen.
+    let area = window_state::current_area(window);
     window
         .set_min_size(Some(LogicalSize::new(MINI_MIN_WIDTH, MINI_MIN_HEIGHT)))
         .map_err(stringify)?;
+    // Snap would otherwise maximize the small window at a screen edge.
+    window.set_maximizable(false).map_err(stringify)?;
     window
         .set_size(LogicalSize::new(MINI_WIDTH, MINI_HEIGHT))
         .map_err(stringify)?;
+    if let Some(area) = area {
+        window_state::keep_inside(window, area).map_err(stringify)?;
+    }
     window.set_always_on_top(true).map_err(stringify)
-}
-
-/// The saved geometry, or the same size centred on the mini window's monitor
-/// when no connected monitor shows enough of it (a monitor disconnected in
-/// mini mode). `window_state::restore` makes the same check at launch.
-fn reachable(window: &WebviewWindow, geometry: WindowState) -> WindowState {
-    let (monitors, scales) = window_state::monitor_rects(window);
-    if window_state::usable_state_scaled(geometry, &monitors, &scales).is_some() {
-        return geometry;
-    }
-    let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten());
-    let Some(monitor) = monitor else {
-        return geometry;
-    };
-    let area = monitor.work_area();
-    let width = geometry.width.min(area.size.width);
-    let height = geometry.height.min(area.size.height);
-    WindowState {
-        x: area.position.x + ((area.size.width - width) / 2) as i32,
-        y: area.position.y + ((area.size.height - height) / 2) as i32,
-        width,
-        height,
-        ..geometry
-    }
 }
 
 fn apply_normal(window: &WebviewWindow, geometry: WindowState) -> Result<(), String> {
@@ -95,17 +75,28 @@ fn apply_normal(window: &WebviewWindow, geometry: WindowState) -> Result<(), Str
     if window.is_maximized().unwrap_or(false) {
         window.unmaximize().map_err(stringify)?;
     }
-    apply_normal_geometry(window, reachable(window, geometry))
+    apply_normal_geometry(window, window_state::reachable(window, geometry))
 }
 
-/// Restores geometry after a renderer failure. Mini entry always unmaximizes
-/// first, so there is nothing to unmaximize here.
+/// Restores geometry for a new page. Mini entry always unmaximizes first, so
+/// there is nothing to unmaximize here.
 fn apply_normal_after_mini(window: &WebviewWindow, geometry: WindowState) -> Result<(), String> {
     window.set_always_on_top(false).map_err(stringify)?;
-    apply_normal_geometry(window, reachable(window, geometry))
+    apply_normal_geometry(window, window_state::reachable(window, geometry))
+}
+
+/// The normal window's limits, for the paths that have no saved geometry.
+fn leave_without_geometry(window: &WebviewWindow) -> Result<(), String> {
+    window
+        .set_min_size(Some(LogicalSize::new(NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)))
+        .and_then(|_| window.set_maximizable(true))
+        .and_then(|_| window.set_always_on_top(false))
+        .map_err(stringify)
 }
 
 fn apply_normal_geometry(window: &WebviewWindow, geometry: WindowState) -> Result<(), String> {
+    // Before `maximize` below.
+    window.set_maximizable(true).map_err(stringify)?;
     window
         .set_min_size(Some(LogicalSize::new(NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)))
         .map_err(stringify)?;
@@ -158,10 +149,7 @@ fn exit(window: &WebviewWindow) -> Result<(), String> {
     let geometry = saved.take();
     let result = match geometry {
         Some(geometry) => apply_normal(window, geometry),
-        None => window
-            .set_min_size(Some(LogicalSize::new(NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)))
-            .and_then(|_| window.set_always_on_top(false))
-            .map_err(stringify),
+        None => leave_without_geometry(window),
     };
     // A failed restore leaves the window in mini mode, so the flag tracks
     // what the window actually is.
@@ -183,9 +171,9 @@ pub fn set_mini_player(window: WebviewWindow, enabled: bool) -> Result<(), Strin
     }
 }
 
-/// Restores native mini-player state before a renderer recovery reloads the
-/// frontend, which initializes its mini-player flag to false.
-pub fn restore_after_renderer_failure(window: &WebviewWindow) -> Result<(), String> {
+/// Restores the normal window when a page loads, whether after a reload or a
+/// renderer recovery: a new page starts outside mini mode.
+pub fn restore_for_new_page(window: &WebviewWindow) -> Result<(), String> {
     let mut saved = SAVED
         .lock()
         .map_err(|_| "Mini player lock poisoned".to_string())?;
@@ -195,10 +183,7 @@ pub fn restore_after_renderer_failure(window: &WebviewWindow) -> Result<(), Stri
     let geometry = saved.take();
     let result = match geometry {
         Some(geometry) => apply_normal_after_mini(window, geometry),
-        None => window
-            .set_min_size(Some(LogicalSize::new(NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)))
-            .and_then(|_| window.set_always_on_top(false))
-            .map_err(stringify),
+        None => leave_without_geometry(window),
     };
     if result.is_ok() {
         ACTIVE.store(false, Ordering::SeqCst);

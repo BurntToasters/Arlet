@@ -43,14 +43,14 @@ let reloadWaiting = false;
 
 /**
  * Reloads the page once no update is downloading, as a reload drops the
- * download and the next one starts from zero.
+ * download and the next one starts from zero. True when the reload waits.
  */
-export function reloadAfterDownload(): void {
+export function reloadAfterDownload(): boolean {
   if (getState().updates.status !== "downloading") {
     window.location.reload();
-    return;
+    return false;
   }
-  if (reloadWaiting) return;
+  if (reloadWaiting) return true;
   reloadWaiting = true;
   const finish = (): void => {
     clearTimeout(timer);
@@ -62,6 +62,7 @@ export function reloadAfterDownload(): void {
     if (getState().updates.status !== "downloading") finish();
   });
   const timer = setTimeout(finish, RELOAD_DOWNLOAD_WAIT_MS);
+  return true;
 }
 
 export function timestamp(now: () => number): string {

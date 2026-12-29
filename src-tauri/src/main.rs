@@ -12,6 +12,7 @@ mod background_launch;
 mod clipboard_paste;
 mod commands;
 mod hosted_token;
+mod json_store;
 mod library_cache;
 mod logging;
 mod min_version;
@@ -28,6 +29,7 @@ mod token_policy;
 mod tray;
 mod webview_recovery;
 mod window_fx;
+mod window_proc;
 mod window_snap;
 mod window_state;
 mod windows_media;
@@ -100,7 +102,7 @@ fn main() {
             tray::on_second_launch(app);
         }));
     }
-    builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    builder = builder.plugin(clipboard_paste::plugin());
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -200,6 +202,10 @@ fn main() {
                     "Unable to install the taskbar toolbar: {error}"
                 ));
             }
+            if let Err(error) = window_proc::install(&window) {
+                logging::write_native_log(&format!("Unable to watch the main window: {error}"));
+            }
+            window_proc::keep_helper_windows_open(app.handle());
             if let Err(error) = tray::watch_session_end(&window) {
                 logging::write_native_log(&format!(
                     "Unable to watch for Windows shutdown: {error}"
@@ -236,8 +242,10 @@ fn main() {
             if !stay_hidden {
                 window.show()?;
             }
-            if let Some(state) = restored {
-                window_state::settle_after_show(&window, state);
+            match restored {
+                Some(state) => window_state::settle_after_show(&window, state),
+                None if !stay_hidden => window_state::fit_work_area(&window),
+                None => {}
             }
             if background && !stay_hidden {
                 background_launch::send_to_back(&window);
@@ -259,6 +267,20 @@ fn main() {
                 });
             }
             Ok(())
+        })
+        .on_page_load(|webview, payload| {
+            if webview.label() != auth_popup::MAIN_WINDOW_LABEL
+                || payload.event() != tauri::webview::PageLoadEvent::Started
+            {
+                return;
+            }
+            if let Some(window) = webview.get_webview_window(auth_popup::MAIN_WINDOW_LABEL) {
+                if let Err(error) = mini_player::restore_for_new_page(&window) {
+                    logging::write_native_log(&format!(
+                        "Unable to leave the mini player for the new page: {error}"
+                    ));
+                }
+            }
         })
         .on_window_event(|window, event| {
             if window.label() == auth_popup::MAIN_WINDOW_LABEL
@@ -334,6 +356,8 @@ fn main() {
             library_cache::library_cache_set_meta,
             library_cache::library_cache_get_meta,
             library_cache::library_cache_clear,
+            window_proc::start_window_drag,
+            window_proc::is_window_shown,
             window_fx::set_window_fx,
             window_fx::supports_window_fx,
             window_snap::set_snap_overlay_bounds,

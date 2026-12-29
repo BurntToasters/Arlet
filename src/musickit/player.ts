@@ -1,4 +1,5 @@
 import { asRecord } from "./response.ts";
+import { playbackErrorSince } from "./errors.ts";
 import {
   idSource,
   isSameTrack,
@@ -164,21 +165,121 @@ function playerRecord(
  * before it plays the chosen song, and that stop reports as an empty item and
  * a stopped state. events.ts drops those echoes while a selection is in flight.
  */
-const selectionsInFlight = new WeakMap<MusicKit.MusicKitInstance, number>();
+const selectionsInFlight = new WeakMap<object, number>();
+/** play() and skip calls not settled yet. */
+const startsInFlight = new WeakMap<object, number>();
+/** Queue replacements whose events still describe the old queue. */
+const queueHolds = new WeakMap<object, number>();
+/** A hold nothing released, because MusicKit never answered, ends here. */
+const HOLD_LIMIT_MS = 60_000;
+/** Moves with every skip Arlet sends. */
+let skips = 0;
+
+export function skipSerial(): number {
+  return skips;
+}
+
+/** Counts one hold until the returned release runs. */
+function hold(counts: WeakMap<object, number>, key: object): () => void {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+  let held = true;
+  const release = (): void => {
+    if (!held) return;
+    held = false;
+    clearTimeout(limit);
+    const remaining = (counts.get(key) ?? 0) - 1;
+    if (remaining > 0) counts.set(key, remaining);
+    else counts.delete(key);
+  };
+  const limit = setTimeout(release, HOLD_LIMIT_MS);
+  return release;
+}
 
 /** True while an Arlet-initiated song selection on `instance` has not settled. */
 export function isSelectingSong(instance: MusicKit.MusicKitInstance): boolean {
   return (selectionsInFlight.get(instance) ?? 0) > 0;
 }
 
-function beginSelection(instance: MusicKit.MusicKitInstance): void {
-  selectionsInFlight.set(instance, (selectionsInFlight.get(instance) ?? 0) + 1);
+/** True while Arlet starts a song itself, so its caller hears of a failure. */
+export function isStartingSong(instance: MusicKit.MusicKitInstance): boolean {
+  return isSelectingSong(instance) || (startsInFlight.get(instance) ?? 0) > 0;
 }
 
-function endSelection(instance: MusicKit.MusicKitInstance): void {
-  const remaining = (selectionsInFlight.get(instance) ?? 0) - 1;
-  if (remaining > 0) selectionsInFlight.set(instance, remaining);
-  else selectionsInFlight.delete(instance);
+/** Keeps MusicKit's own stop out of the store for a whole Play. */
+export function holdStopEchoes(
+  instance: MusicKit.MusicKitInstance,
+): () => void {
+  return hold(selectionsInFlight, instance);
+}
+
+export function holdQueueEvents(
+  instance: MusicKit.MusicKitInstance,
+): () => void {
+  return hold(queueHolds, instance);
+}
+
+export function areQueueEventsHeld(
+  instance: MusicKit.MusicKitInstance,
+): boolean {
+  return (queueHolds.get(instance) ?? 0) > 0;
+}
+
+const autoplayHolds = new WeakMap<
+  object,
+  { count: number; turnedOff: boolean }
+>();
+
+/**
+ * Holds Autoplay off while a queue is replaced, so setQueue neither waits for
+ * an Autoplay station nor takes songs from the old queue's one. The last
+ * release turns it back on, if `wanted` still says so.
+ */
+export function holdAutoplayOff(
+  instance: MusicKit.MusicKitInstance,
+  wanted: () => boolean,
+): () => void {
+  const held = autoplayHolds.get(instance) ?? { count: 0, turnedOff: false };
+  held.count += 1;
+  autoplayHolds.set(instance, held);
+  if (instance.autoplayEnabled === true && setAutoplayEnabled(instance, false))
+    held.turnedOff = true;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    held.count -= 1;
+    if (held.count > 0) return;
+    autoplayHolds.delete(instance);
+    if (held.turnedOff && wanted()) setAutoplayEnabled(instance, true);
+  };
+}
+
+export function isAutoplayHeld(instance: MusicKit.MusicKitInstance): boolean {
+  return autoplayHolds.has(instance);
+}
+
+/**
+ * MusicKit leaves this flag set after a failed Autoplay request, and then asks
+ * for no more songs until restart.
+ */
+function clearStuckAutoplay(instance: MusicKit.MusicKitInstance): void {
+  const controllers = asRecord(
+    (instance as unknown as Record<string, unknown>).playbackControllers,
+  );
+  const songs = asRecord(controllers?.serial);
+  if (songs?.loadingAutoplayTracks === true)
+    songs.loadingAutoplayTracks = false;
+}
+
+/** Near the end of a queue that should have Autoplay songs and has none. */
+export function unstickAutoplayNearEnd(
+  instance: MusicKit.MusicKitInstance,
+): void {
+  const queue = Array.isArray(instance.queue) ? undefined : instance.queue;
+  if (!queue?.hasAutoplayStation) return;
+  if ((queue.unplayedAutoplayItems?.length ?? 0) > 0) return;
+  if ((queue.unplayedUserItems?.length ?? 0) > 2) return;
+  clearStuckAutoplay(instance);
 }
 
 /**
@@ -186,6 +287,7 @@ function endSelection(instance: MusicKit.MusicKitInstance): void {
  * gone for good, so read the instance once and apply a real stop.
  */
 function rereadAfterFailedSelection(instance: MusicKit.MusicKitInstance): void {
+  if (isSelectingSong(instance)) return;
   const states = MusicKit.PlaybackStates;
   const state = instance.playbackState;
   const stopped =
@@ -234,6 +336,7 @@ export function setProviderQueue(
   const previous = queueTurns.get(instance);
   const send = async (): Promise<void> => {
     assertWanted();
+    clearStuckAutoplay(instance);
     await instance.setQueue(options);
   };
   const turn = previous
@@ -259,14 +362,16 @@ export async function changeToMediaAtIndex(
   instance: MusicKit.MusicKitInstance,
   index: number,
 ): Promise<boolean> {
-  beginSelection(instance);
+  cancelPendingPause(instance);
+  const release = hold(selectionsInFlight, instance);
   try {
     return await selectInProviderQueue(instance, index);
   } catch (error) {
+    release();
     rereadAfterFailedSelection(instance);
     throw error;
   } finally {
-    endSelection(instance);
+    release();
   }
 }
 
@@ -659,18 +764,27 @@ export function dropShuffleOverride(instance: MusicKit.MusicKitInstance): void {
 }
 
 /**
- * Restores the desired mode before a new play inspects or changes a queue.
- * A new play also ends a keep-order lease, so MusicKit can shuffle afresh.
+ * Restores the desired mode before a new play inspects or changes a queue. A
+ * keep-order lease stays until the new queue is in: writing shuffle on now
+ * would reshuffle the old queue, which a failed Play keeps.
  */
 export function preparePlaybackModesForPlay(
   instance: MusicKit.MusicKitInstance,
 ): boolean {
   const state = shuffleModeStates.get(instance);
-  if (!state || (!state.override && !state.keepOrder)) return true;
+  if (!state?.override) return true;
   state.override = undefined;
   state.keepOrder = false;
   state.generation += 1;
   return writeShuffleMode(playerRecord(instance), state.desired);
+}
+
+/** Ends the lease once the new queue is in, which shuffles that queue. */
+export function endShuffleLease(instance: MusicKit.MusicKitInstance): void {
+  const state = shuffleModeStates.get(instance);
+  if (!state?.keepOrder) return;
+  state.keepOrder = false;
+  writeShuffleMode(playerRecord(instance), state.desired);
 }
 
 /**
@@ -1029,6 +1143,20 @@ export function queueOptionsForTracks(
 }
 
 /**
+ * MusicKit keeps one copy of a repeated ID, at its last place, and counts
+ * `startWith` on what is left.
+ */
+export function providerStartWith(
+  tracks: readonly Track[],
+  start: number,
+): number {
+  const ids = tracks.map((track) => track.catalogId ?? track.id);
+  const last = new Map(ids.map((id, index) => [id, index]));
+  const kept = ids.filter((id, index) => last.get(id) === index);
+  return Math.max(0, kept.indexOf(ids[start] ?? ""));
+}
+
+/**
  * Queue options carrying each song's details instead of its ID. MusicKit then
  * skips its per-song lookup (one Apple request per 16 songs), measured on
  * live MusicKit: one lookup by IDs, none with details. Undefined when any
@@ -1085,26 +1213,173 @@ export function queueDescriptorsForTracks(
   return items.length ? { items } : undefined;
 }
 
-export async function pause(
-  instance: MusicKit.MusicKitInstance,
-): Promise<void> {
+/** play() and pause() ignore a call this soon after the last one. */
+const PLAY_SPACING_MS = 260;
+let nextPlayAt = 0;
+let playCalls = 0;
+let pausedAt = 0;
+/** Instances with a Pause that MusicKit has not taken yet. */
+const pendingPauses = new WeakSet<object>();
+
+function sendPause(instance: MusicKit.MusicKitInstance): void {
+  pausedAt = Date.now();
   instance.pause();
 }
 
-export async function resume(
-  instance: MusicKit.MusicKitInstance,
-): Promise<void> {
-  await instance.play();
+export function cancelPendingPause(instance: MusicKit.MusicKitInstance): void {
+  pendingPauses.delete(instance);
 }
 
-export async function toggle(
-  instance: MusicKit.MusicKitInstance,
-): Promise<void> {
-  if (instance.playbackState === MusicKit.PlaybackStates.playing) {
-    instance.pause();
-  } else {
-    await instance.play();
+/** Sends a waiting Pause once MusicKit is playing and will hear it. */
+export function applyPendingPause(instance: MusicKit.MusicKitInstance): void {
+  if (!pendingPauses.has(instance)) return;
+  if (instance.playbackState !== MusicKit.PlaybackStates.playing) return;
+  const wait = pausedAt + PLAY_SPACING_MS - Date.now();
+  if (wait > 0) {
+    setTimeout(() => applyPendingPause(instance), wait);
+    return;
   }
+  pendingPauses.delete(instance);
+  sendPause(instance);
+}
+
+/**
+ * pause() does nothing while a song loads, stalls or seeks, so the wish is kept
+ * and sent again once the song plays.
+ */
+export function pausePlayer(instance: MusicKit.MusicKitInstance): void {
+  sendPause(instance);
+  const states = MusicKit.PlaybackStates;
+  const state = instance.playbackState;
+  if (
+    state === states.paused ||
+    state === states.completed ||
+    state === states.none
+  ) {
+    cancelPendingPause(instance);
+    return;
+  }
+  pendingPauses.add(instance);
+  setTimeout(() => applyPendingPause(instance), PLAY_SPACING_MS);
+  setTimeout(() => cancelPendingPause(instance), HOLD_LIMIT_MS);
+}
+
+/** Marks a start as running until it settles, or for a bounded time. */
+function trackStart(
+  instance: MusicKit.MusicKitInstance,
+  start: () => unknown,
+): Promise<unknown> {
+  // Held before the call: MusicKit can report a failed item inside it.
+  const release = hold(startsInFlight, instance);
+  const work = (async () => await start())();
+  void settledWithin(work, SET_QUEUE_WAIT_MS).then(release, release);
+  return work;
+}
+
+/**
+ * play(), spaced so MusicKit does not ignore it. False when it was not sent,
+ * or a later call took over, so this one says nothing about the result.
+ */
+export async function playSpaced(
+  instance: MusicKit.MusicKitInstance,
+  wanted: () => boolean = () => true,
+): Promise<boolean> {
+  const now = Date.now();
+  const at = Math.max(now, nextPlayAt);
+  nextPlayAt = at + PLAY_SPACING_MS;
+  const call = ++playCalls;
+  if (at > now) await new Promise((resolve) => setTimeout(resolve, at - now));
+  if (!wanted() || call !== playCalls) return false;
+  cancelPendingPause(instance);
+  await trackStart(instance, () => instance.play());
+  return call === playCalls;
+}
+
+/** The queue position MusicKit is on, and the song there. */
+export function queuedSong(instance: MusicKit.MusicKitInstance): {
+  index: number | undefined;
+  item: MusicKit.MediaItem | undefined;
+  total: number;
+} {
+  const items = readMusicKitQueue(instance)?.items ?? [];
+  const queue = Array.isArray(instance.queue) ? undefined : instance.queue;
+  const index =
+    indexValue(queue?.position) ??
+    indexValue(instance.currentPlaybackQueueItemIndex);
+  return {
+    index,
+    item: index === undefined ? undefined : items[index],
+    total: items.length,
+  };
+}
+
+function isStopped(state: number): boolean {
+  const states = MusicKit.PlaybackStates;
+  return (
+    state === states.none ||
+    state === states.stopped ||
+    state === states.ended ||
+    state === states.completed
+  );
+}
+
+/** True when a start left a song loaded or loading. */
+function hasStarted(instance: MusicKit.MusicKitInstance): boolean {
+  const state = instance.playbackState;
+  return (
+    !isStopped(state) &&
+    (Boolean(instance.nowPlayingItem) ||
+      state === MusicKit.PlaybackStates.loading)
+  );
+}
+
+/** The reason MusicKit logged since `mark`, or a plain failure. */
+function startFailure(mark: number): Error {
+  const logged = playbackErrorSince(mark);
+  return logged instanceof Error
+    ? logged
+    : new Error("Apple Music couldn't start playback.");
+}
+
+/*
+ * MusicKit resolves play() and the skips for most failures. These throw for a
+ * call that resolved with nothing to show for it.
+ */
+
+export function assertStarted(
+  instance: MusicKit.MusicKitInstance,
+  mark: number,
+): void {
+  if (!hasStarted(instance)) throw startFailure(mark);
+}
+
+export function assertResumed(
+  instance: MusicKit.MusicKitInstance,
+  mark: number,
+): void {
+  // With nothing queued or loaded there was nothing to resume.
+  if (!instance.nowPlayingItem && queuedSong(instance).total === 0) return;
+  const refused =
+    instance.playbackState === MusicKit.PlaybackStates.paused &&
+    playbackErrorSince(mark) !== undefined;
+  if (refused || !hasStarted(instance)) throw startFailure(mark);
+}
+
+export function assertSkipped(
+  instance: MusicKit.MusicKitInstance,
+  mark: number,
+): void {
+  const state = instance.playbackState;
+  // Past the last song is the queue's end, not a failure.
+  if (state === MusicKit.PlaybackStates.completed) return;
+  const { item, total } = queuedSong(instance);
+  if (total === 0) return;
+  const playing = instance.nowPlayingItem;
+  const empty = !playing && !hasStarted(instance);
+  const unmoved =
+    playbackErrorSince(mark) !== undefined &&
+    (isStopped(state) || Boolean(item && playing?.id !== item.id));
+  if (empty || unmoved) throw startFailure(mark);
 }
 
 export async function seekToTime(
@@ -1117,13 +1392,30 @@ export async function seekToTime(
 export async function skipToNext(
   instance: MusicKit.MusicKitInstance,
 ): Promise<void> {
-  await instance.skipToNextItem();
+  skips += 1;
+  cancelPendingPause(instance);
+  await trackStart(instance, () => instance.skipToNextItem());
 }
 
+/**
+ * Previous on the first song stops and replays it, so it counts as a
+ * selection and that stop stays out of the store.
+ */
 export async function skipToPrevious(
   instance: MusicKit.MusicKitInstance,
 ): Promise<void> {
-  await instance.skipToPreviousItem();
+  skips += 1;
+  cancelPendingPause(instance);
+  const release = hold(selectionsInFlight, instance);
+  try {
+    await instance.skipToPreviousItem();
+  } catch (error) {
+    release();
+    rereadAfterFailedSelection(instance);
+    throw error;
+  } finally {
+    release();
+  }
 }
 
 export function setVolume(

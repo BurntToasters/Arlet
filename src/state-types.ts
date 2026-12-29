@@ -75,6 +75,8 @@ export type AuthState =
       status: "unauthorized";
       /** True while the MusicKit authorization popup is in flight. */
       pending?: boolean;
+      /** True while Sign out waits for Apple. */
+      signingOut?: boolean;
       [key: string]: unknown;
     }
   | {
@@ -301,6 +303,8 @@ export interface LibraryState {
   hydrated: boolean;
   /** MusicKit could not start; views show the cached library read-only. */
   offline: boolean;
+  /** MusicKit is still starting; the saved library may be read meanwhile. */
+  savedCopy?: boolean;
   collections: Record<LibrarySection, LibraryCollectionState>;
   details: LibraryDetailsState;
 }

@@ -8,7 +8,14 @@ import {
   assertAccountDataAvailable,
   isAccountDataReadCurrent,
 } from "../platform/account-data.ts";
-import { getState, setAccountSummary, setLibraryHydrated } from "../state.ts";
+import {
+  getState,
+  setAccountSummary,
+  setLibraryCollectionItems,
+  setLibraryHydrated,
+  type LibraryEntity,
+  type LibrarySection,
+} from "../state.ts";
 import {
   safeErrorMessage,
   type ControllerContext,
@@ -16,6 +23,43 @@ import {
 
 export interface LibraryCacheCoordinatorDependencies {
   storedCache: LibraryCache;
+}
+
+/**
+ * Puts one saved section on screen, for reading, while MusicKit starts. The
+ * next load after sign-in is known replaces it.
+ */
+export async function showSavedSection(
+  storedCache: LibraryCache,
+  section: LibrarySection,
+  log: (message: string) => void,
+): Promise<void> {
+  const version = accountDataReadVersion("library");
+  if (version === undefined) return;
+  try {
+    const cached = await storedCache.readSection<LibraryEntity>(
+      LIBRARY_CACHE_SCOPE,
+      section,
+    );
+    const { savedCopy, collections } = getState().library;
+    if (
+      !cached ||
+      !savedCopy ||
+      collections[section].items.length > 0 ||
+      !isAccountDataReadCurrent("library", version)
+    ) {
+      return;
+    }
+    setLibraryCollectionItems(section, cached.items, {
+      source: "cache",
+      status: "success",
+      next: cached.next,
+      lastUpdatedAt: cached.updatedAt,
+      stale: true,
+    });
+  } catch (error) {
+    log(`Library cache read failed (${section}): ${safeErrorMessage(error)}`);
+  }
 }
 
 /**

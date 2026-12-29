@@ -7,7 +7,7 @@ import {
   RefreshCw,
   Sparkles,
 } from "lucide-preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import type { JSX } from "preact";
 import {
   useAppController,
@@ -16,6 +16,7 @@ import {
 } from "../app/context.tsx";
 import { Artwork } from "../components/Artwork.tsx";
 import { CardActions, CardShell } from "../components/CardActions.tsx";
+import { CardTitle } from "../components/SearchCards.tsx";
 import {
   SkeletonCardGrid,
   SkeletonRows,
@@ -23,10 +24,16 @@ import {
 } from "../components/Skeleton.tsx";
 import { SongRow } from "../components/SongRow.tsx";
 import { EmptyState } from "./EmptyState.tsx";
-import { OfflineState, useOffline } from "./CatalogPage.tsx";
+import {
+  OfflineState,
+  SignInActions,
+  StartingState,
+  useOffline,
+} from "./CatalogPage.tsx";
 import type { Album, Playlist, Track } from "../domain/music.ts";
 import type { BrowseGenre, BrowseShelfKind } from "../musickit/browse.ts";
 import { reportActionError } from "../components/action-errors.ts";
+import { useReturnToWindow } from "./page-scroll.ts";
 
 /** Items a shelf shows before "See all" opens the whole loaded list. */
 const SHELF_PREVIEW_LIMIT = 10;
@@ -51,7 +58,8 @@ function cardTrack(item: Album | Playlist): Track {
   return {
     id: item.id,
     title: "title" in item ? item.title : item.name,
-    artistName: "artistName" in item ? item.artistName : "Apple Music",
+    artistName:
+      "name" in item ? (item.curatorName ?? "Playlist") : item.artistName,
     artwork: item.artwork,
     resourceType: item.resourceType,
   };
@@ -90,14 +98,16 @@ function Card({
         <Artwork
           track={track}
           size="lg"
-          alt={`${title} artwork`}
+          alt=""
           className="home-discovery-art"
         />
         <span className="home-discovery-copy">
-          <strong title={title}>{title}</strong>
-          <small>{track.artistName}</small>
+          <CardTitle
+            title={title}
+            explicit={"explicit" in item && item.explicit === true}
+          />
+          <small title={track.artistName}>{track.artistName}</small>
         </span>
-        <span className="home-discovery-source">Apple Music</span>
       </button>
       <CardActions
         title={title}
@@ -205,9 +215,15 @@ function ShelfHeading({
   );
 }
 
-export function BrowseView(): JSX.Element {
+export function BrowseView({
+  all: expanded,
+}: {
+  /** The shelf open under "See all", from the route. */
+  all?: BrowseShelfKind;
+}): JSX.Element {
   const state = useAppSlices("auth", "browse", "initialization");
   const controller = useAppController();
+  const router = useAppRouter();
   const browse = state.browse;
   const authorized = state.auth.status === "authorized";
   const loading = browse.status === "loading" || browse.status === "refreshing";
@@ -225,8 +241,6 @@ export function BrowseView(): JSX.Element {
   const pending = state.auth.pending;
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
-  // The shelf open under "See all", if any.
-  const [expanded, setExpanded] = useState<BrowseShelfKind | undefined>();
   const expandedHeading = useRef<HTMLHeadingElement>(null);
   const pageHeading = useRef<HTMLHeadingElement>(null);
   const offline = useOffline();
@@ -256,20 +270,24 @@ export function BrowseView(): JSX.Element {
     if (authorized && !pending && !loadingRef.current)
       void Promise.resolve(controller.loadBrowse()).catch(() => undefined);
   }, [authorized, pending, idle, controller]);
-  // Layout effect: a late passive one would take focus back from the page heading.
-  useLayoutEffect(() => {
-    if (expanded) expandedHeading.current?.focus();
-  }, [expanded]);
   useEffect(() => {
-    // A shelf that empties while open (after a genre change) closes itself.
-    if (expanded && browse[expanded].length === 0 && !loading) {
-      setExpanded(undefined);
+    // A shelf with nothing in it closes itself, but not before it has loaded.
+    if (expanded && browse.status === "success" && !browse[expanded].length) {
+      router.navigate({ kind: "browse" }, true);
     }
-  }, [browse, expanded, loading]);
+  }, [browse, expanded, router]);
+  // Not under "See all": a reload there drops the pages loaded so far.
+  useReturnToWindow(() => {
+    if (authorized && !pending && !expanded && browse.status === "success") {
+      void Promise.resolve(controller.loadBrowse()).catch(() => undefined);
+    }
+  }, browse);
 
   if (!authorized) {
     if (offline) return <OfflineState />;
-    const ready = state.initialization.status === "ready";
+    if (state.initialization.status !== "ready") {
+      return <StartingState heading="Browse" />;
+    }
     return (
       <EmptyState
         headingLevel={1}
@@ -277,14 +295,13 @@ export function BrowseView(): JSX.Element {
         title="Sign in to browse Apple Music"
         description="Connect your Apple Music account to explore charts."
         action={
-          <button
-            className="primary-button"
-            type="button"
-            disabled={!ready || pending}
-            onClick={() => void controller.authorize().catch(reportActionError)}
-          >
-            {pending ? "Signing in…" : "Sign in"}
-          </button>
+          <SignInActions
+            pending={pending === true}
+            disabled={false}
+            onSignIn={() =>
+              void controller.authorize().catch(reportActionError)
+            }
+          />
         }
       />
     );
@@ -297,13 +314,14 @@ export function BrowseView(): JSX.Element {
   };
 
   const chooseGenre = (genreId: string): void => {
-    setExpanded(undefined);
+    if (expanded) router.navigate({ kind: "browse" }, true);
     void Promise.resolve(controller.loadBrowse({ genreId })).catch(
       () => undefined,
     );
   };
   const scope = browse.genreId ? "this genre" : "your country";
-  const seeAll = (kind: BrowseShelfKind) => () => setExpanded(kind);
+  const seeAll = (kind: BrowseShelfKind) => () =>
+    router.navigate({ kind: "browse", all: kind });
 
   const songRows = (tracks: readonly Track[]): JSX.Element => (
     <ol className="library-track-list">
@@ -325,12 +343,6 @@ export function BrowseView(): JSX.Element {
           numberClassName="library-row-number"
           copyClassName="library-row-copy"
           durationClassName="library-row-duration"
-          contextData={{
-            "data-context-kind": "track",
-            "data-context-id": track.id,
-            "data-context-title": track.title,
-            "data-context-artist": track.artistName,
-          }}
         />
       ))}
     </ol>
@@ -362,10 +374,7 @@ export function BrowseView(): JSX.Element {
           <button
             className="secondary-button"
             type="button"
-            onClick={() => {
-              pageHeading.current?.focus();
-              setExpanded(undefined);
-            }}
+            onClick={() => router.backTo({ kind: "browse" })}
           >
             <ArrowLeft aria-hidden="true" size={16} /> Back to Browse
           </button>
@@ -373,7 +382,13 @@ export function BrowseView(): JSX.Element {
             {title}
           </h2>
         </div>
-        {items}
+        {!count && waiting ? (
+          <SkeletonStatus label="Loading Browse…">
+            <SkeletonRows count={6} />
+          </SkeletonStatus>
+        ) : (
+          items
+        )}
         {paging?.status === "loading" ? (
           <div className="browse-feedback" role="status">
             <LoaderCircle className="spin" size={22} /> Loading more…
@@ -468,7 +483,7 @@ export function BrowseView(): JSX.Element {
       ) : expanded ? (
         seeAllView(expanded)
       ) : (
-        <>
+        <div className="browse-feed">
           <section
             className="home-feed-section"
             aria-labelledby="browse-songs-heading"
@@ -589,7 +604,7 @@ export function BrowseView(): JSX.Element {
               />
             </section>
           ) : null}
-        </>
+        </div>
       )}
     </>
   );

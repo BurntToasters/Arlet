@@ -1,23 +1,21 @@
 #!/usr/bin/env node
 
-// Samples which process owns the foreground window during a native E2E run,
-// and whether a visible Arlet window sits above it in the z-order, so a
-// background launch can prove Arlet never took the keyboard or covered the
-// active app (a full-screen game drops out when a window appears on top).
-// Failure modes it guards: the window activates on first show, on a restart,
-// or when a test maximizes, resizes, or full-screens it; the window rises
-// above the active app without activating; the monitor itself opening a
-// visible console (it runs hidden); a dead monitor reported as "no steals"
-// (zero samples is reported, never treated as a pass); Tao's visible message
-// dispatcher and tauri-plugin-single-instance's IPC window being mistaken for
-// covering windows (exact class and styles); an active desktop, which every
-// window sits above, reported as covered (docs/TESTING.md has the rule).
+// Samples the foreground window during a native E2E run, to prove a background
+// launch never took the keyboard or covered the active app.
+// Failure modes: the window activates on show, restart, maximize, resize or
+// full screen, or rises above the active app without activating; the monitor
+// opens a console; a monitor that saw nothing, exited or stalled passes (all
+// three fail the check); Tao's message dispatcher or the single-instance IPC
+// window counts as covering (exact class and styles); the active desktop, which
+// every window sits above, counts as covered (docs/TESTING.md has the rule).
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const SAMPLE_MS = 250;
+// A longer silence means part of the run went unwatched.
+const GAP_LIMIT_MS = 10_000;
 const DISPATCHER_CLASS = "Tao Thread Event Target";
 // Both helper windows carry WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW
 // | WS_EX_TRANSPARENT: they never take focus, cover anything, or reach the taskbar.
@@ -124,22 +122,69 @@ while ($true) {
 `;
 
 const firstAt = (list) => (list[0] ? new Date(list[0].at).toISOString() : null);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const powershell = (command, stdio) =>
+  spawn(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", command],
+    { stdio, windowsHide: true },
+  );
+
+/** True while Windows shows the lock screen in this process's session. */
+export function sessionLocked() {
+  const sessions = (filter) => {
+    const result = spawnSync("tasklist", ["/FI", filter, "/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    return (result.stdout ?? "")
+      .split(/\r?\n/u)
+      .map((line) => /^"[^"]*","\d+","[^"]*","(\d+)"/u.exec(line)?.[1])
+      .filter(Boolean);
+  };
+  const [own] = sessions(`PID eq ${process.pid}`);
+  return sessions("IMAGENAME eq LogonUI.exe").includes(own);
+}
+
+/**
+ * Keeps the display on, so an idle PC does not lock during a run. The returned
+ * function lets go; the helper also ends by itself once this process is gone.
+ */
+export function keepDisplayAwake() {
+  // 0x80000003: ES_CONTINUOUS, ES_SYSTEM_REQUIRED and ES_DISPLAY_REQUIRED.
+  const helper = powershell(
+    `
+Add-Type -Namespace ArletE2E -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
+[void][ArletE2E.Power]::SetThreadExecutionState([uint32]2147483651)
+while (Get-Process -Id ${process.pid} -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 5 }
+`,
+    "ignore",
+  );
+  helper.on("error", () => undefined);
+  const end = () => helper.kill();
+  process.once("exit", end);
+  return () => {
+    process.off("exit", end);
+    helper.kill();
+  };
+}
 
 /** Starts sampling; `stop()` ends it and summarizes what owned the foreground. */
 export function startForegroundMonitor() {
   const singleInstanceClass = singleInstanceClassName();
   const samples = [];
   let buffer = "";
-  const monitor = spawn(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      foregroundScript(singleInstanceClass),
-    ],
-    { stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
-  );
+  const startedAt = Date.now();
+  const monitor = powershell(foregroundScript(singleInstanceClass), [
+    "ignore",
+    "pipe",
+    "ignore",
+  ]);
+  let exited = false;
+  monitor.once("exit", () => {
+    exited = true;
+  });
   monitor.stdout.setEncoding("utf8");
   monitor.stdout.on("data", (chunk) => {
     buffer += chunk;
@@ -163,14 +208,33 @@ export function startForegroundMonitor() {
       }
     }
   });
-  monitor.on("error", () => undefined);
+  monitor.on("error", () => {
+    exited = true;
+  });
   // Ctrl+C and crashes exit without stop(); the loop must not outlive the run.
   const end = () => monitor.kill();
   process.once("exit", end);
   return {
-    stop() {
+    async stop() {
       process.off("exit", end);
+      const stoppedAt = Date.now();
+      // Samples written while this process was busy have not been read yet.
+      while (
+        !exited &&
+        !(samples.at(-1)?.at >= stoppedAt) &&
+        Date.now() < stoppedAt + GAP_LIMIT_MS
+      ) {
+        await pause(50);
+      }
+      const exitedEarly = exited;
       monitor.kill();
+      let previous = samples[0]?.at ?? startedAt;
+      let maxGapMs = 0;
+      for (const sample of samples) {
+        maxGapMs = Math.max(maxGapMs, sample.at - previous);
+        previous = sample.at;
+      }
+      maxGapMs = Math.max(maxGapMs, stoppedAt - previous);
       const isArlet = (sample) => sample.name.toLowerCase() === "arlet";
       const active = samples.filter(isArlet);
       const above = samples.filter(
@@ -197,6 +261,13 @@ export function startForegroundMonitor() {
       return {
         sampleMs: SAMPLE_MS,
         samples: samples.length,
+        exitedEarly,
+        maxGapMs,
+        gapLimitMs: GAP_LIMIT_MS,
+        firstSampleAfterMs: samples[0] ? samples[0].at - startedAt : null,
+        lastSampleAt: samples.length
+          ? new Date(samples.at(-1).at).toISOString()
+          : null,
         arletSamples: active.length,
         arletFirstAt: firstAt(active),
         // Samples with a visible Arlet window above the active app.

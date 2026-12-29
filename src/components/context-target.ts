@@ -14,6 +14,7 @@ export interface ContextTarget {
   resourceType?: string;
   catalogId?: string;
   explicit?: boolean;
+  durationMs?: number;
   /** Set on a row whose song cannot play. */
   playable?: false;
   /** Validated Apple Music web link; see catalogLinkOf. */
@@ -150,6 +151,7 @@ export function parseTarget(node: HTMLElement | null): ContextTarget {
       : undefined;
   const parentIndex = Number(node.dataset.contextParentIndex);
   const queueIndex = Number(node.dataset.contextQueueIndex);
+  const durationMs = Number(node.dataset.contextDuration);
   let route: Route | undefined;
   if (
     routeKind === "album" ||
@@ -191,6 +193,7 @@ export function parseTarget(node: HTMLElement | null): ContextTarget {
     ...(node.dataset.contextPlayable === "false"
       ? { playable: false as const }
       : {}),
+    ...(durationMs > 0 ? { durationMs } : {}),
     catalogUrl: catalogLinkOf(node.dataset.contextCatalogUrl),
     source,
     route,
@@ -243,6 +246,9 @@ export function targetTrack(target: ContextTarget): Track | undefined {
     resourceType: target.resourceType,
     catalogId: target.catalogId,
     explicit: target.explicit,
+    durationMs: target.durationMs,
+    catalogUrl: target.catalogUrl,
+    playable: target.playable,
     albumRef: target.albumRef,
     artistRefs: target.artistRefs,
   };

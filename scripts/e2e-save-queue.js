@@ -20,6 +20,7 @@ import {
   sleep,
   waitFor,
 } from "./e2e-helpers.js";
+import { storedPinIds } from "./e2e-account-session.js";
 
 const CHUNK_SIZE = 100;
 const LONG_QUEUE = 600;
@@ -148,9 +149,26 @@ const playlistWritesAfter = (snapshotValue, changedAt) =>
     (request) => request.startedAt >= changedAt && isPlaylistWrite(request),
   );
 
-const playlistReadsAfter = (snapshotValue, changedAt) =>
+/**
+ * Sign in again asks the new account, by ID, whether it owns the playlists
+ * pinned before it. That is not the save's work; the playlist list, or a
+ * lookup naming any other playlist, still counts as a read.
+ */
+const isPinOwnershipLookup = (request, pinned) => {
+  const ids = request.query?.ids;
+  return (
+    request.path.split("?", 1)[0] === "/v1/me/library/playlists" &&
+    typeof ids === "string" &&
+    ids.split(",").every((id) => pinned.includes(id))
+  );
+};
+
+const playlistReadsAfter = (snapshotValue, { changedAt, pinned }) =>
   snapshotValue.requests.filter(
-    (request) => request.startedAt >= changedAt && isPlaylistRead(request),
+    (request) =>
+      request.startedAt >= changedAt &&
+      isPlaylistRead(request) &&
+      !isPinOwnershipLookup(request, pinned),
   );
 
 const requestSummary = (request) => ({
@@ -176,6 +194,7 @@ async function changeAccountWhileHeld(page) {
     15_000,
   );
   await fixtureCall(page, "configure", [{ otherAccount: true }]);
+  const pinned = (await storedPinIds(page)) ?? [];
   const changedAt = await page.evaluate("return Date.now();");
   const clicked = await page.evaluate(`
     const button = [...document.querySelectorAll(".account-card button")]
@@ -187,7 +206,7 @@ async function changeAccountWhileHeld(page) {
     `window.__ARLET_E2E_MUSIC__.snapshot().authorized === true && document.querySelector(".titlebar-status")?.textContent.includes("Connected") && !document.querySelector('.account-card button[data-action="cancel-sign-in"]') && [...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
     20_000,
   );
-  return { settings, ready, changedAt, clicked, completed };
+  return { settings, ready, changedAt, pinned, clicked, completed };
 }
 
 async function openSavedPlaylist(page, name, count) {
@@ -403,7 +422,7 @@ async function accountChangeDuringSave(page, check) {
   const creates = postRequests(result, CREATE_PATH, save.mark);
   const adds = addRequests(result, save.mark);
   const writesAfter = playlistWritesAfter(result, changed.changedAt);
-  const readsAfter = playlistReadsAfter(result, changed.changedAt);
+  const readsAfter = playlistReadsAfter(result, changed);
   const created = result.playlistMutations.created[0];
   check(
     "an account change during a save sends no more batches and no refresh",
@@ -509,7 +528,7 @@ async function accountChangeDuringAdd(page, check) {
   const result = await snapshot(page);
   const adds = addRequests(result, marked);
   const writesAfter = playlistWritesAfter(result, changed.changedAt);
-  const readsAfter = playlistReadsAfter(result, changed.changedAt);
+  const readsAfter = playlistReadsAfter(result, changed);
   check(
     "an account change during an add stops the next batch and playlist refresh",
     loaded &&
@@ -588,7 +607,7 @@ async function accountChangeRejectsBatch(page, check) {
   const creates = postRequests(result, CREATE_PATH, save.mark);
   const adds = addRequests(result, save.mark);
   const writesAfter = playlistWritesAfter(result, changed.changedAt);
-  const readsAfter = playlistReadsAfter(result, changed.changedAt);
+  const readsAfter = playlistReadsAfter(result, changed);
   const created = result.playlistMutations.created[0];
   check(
     "a batch rejected after the account change does not refresh on the new account",

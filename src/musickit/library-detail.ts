@@ -11,6 +11,7 @@ import {
 } from "./response.ts";
 import { httpStatusOf } from "./errors.ts";
 import {
+  LIBRARY_PAGE_LIMIT,
   APPLE_PAGE_PREFIXES,
   createPageReaders,
   encodePathPart,
@@ -52,6 +53,8 @@ export type PlaylistLookup = Playlist[] & { failedIds?: string[] };
 export interface DetailWithTracks<T> {
   item?: T;
   firstTracks?: Page<Track>;
+  /** A library album's shelves and label, read from its catalog twin. */
+  extras?: Promise<Partial<T> | undefined>;
 }
 
 /** An artist with the albums from its views request, when Apple returned them. */
@@ -329,8 +332,9 @@ export function createDetailMethods(
       });
       const resource = firstResource(raw);
       if (!resource) return undefined;
+      const shelves = albumShelvesOf(resource);
       return {
-        shelves: albumShelvesOf(resource),
+        ...(shelves ? { shelves } : {}),
         ...recordLabelFieldsOf(resource),
       };
     } catch {
@@ -386,17 +390,8 @@ export function createDetailMethods(
       const catalogId =
         source === "library" ? detail.item?.catalogId : undefined;
       if (!detail.item || !catalogId) return detail;
-      const extras = await catalogAlbumExtras(catalogId);
-      if (!extras) return detail;
-      const { shelves, ...label } = extras;
-      return {
-        ...detail,
-        item: {
-          ...detail.item,
-          ...label,
-          ...(shelves ? { shelves } : {}),
-        },
-      };
+      // Not awaited: the songs must not wait for the shelves below them.
+      return { ...detail, extras: catalogAlbumExtras(catalogId) };
     },
     async getAlbumTracks(
       id: string,
@@ -442,7 +437,7 @@ export function createDetailMethods(
         catalog?.albums ??
         (await getPage(
           `${await catalogArtistPath(catalogId)}/albums`,
-          undefined,
+          { limit: LIBRARY_PAGE_LIMIT },
           undefined,
           normalizeAlbumResource,
         ).catch(() => undefined));
@@ -467,7 +462,16 @@ export function createDetailMethods(
         source === "catalog"
           ? `/v1/catalog/${encodePathPart(await resolveStorefront(instance))}/artists/${encodePathPart(id)}/albums`
           : `/v1/me/library/artists/${encodePathPart(id)}/albums`;
-      return getPage(path, cursor, undefined, normalizeAlbumResource);
+      const page = typeof cursor === "string" ? { cursor } : (cursor ?? {});
+      // Apple documents 100 for the relationship, and nothing for the view.
+      return getPage(
+        path,
+        page.cursor?.includes("/view/")
+          ? page.cursor
+          : { limit: LIBRARY_PAGE_LIMIT, ...page },
+        undefined,
+        normalizeAlbumResource,
+      );
     },
     async getPlaylist(
       id: string,

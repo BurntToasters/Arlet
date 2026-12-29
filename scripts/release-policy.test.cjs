@@ -143,14 +143,10 @@ test("newest published beta above stable leaves the caller's array untouched", (
   assert.equal(JSON.stringify(releases), snapshot);
 });
 
-test("stable release policy rejects signing/upload/mirror overrides", () => {
+test("stable release policy rejects signing/upload overrides", () => {
   assert.equal(isStableReleaseVersion("0.1.0"), true);
   assert.equal(isStableReleaseVersion("0.1.0-beta.1"), false);
-  for (const env of [
-    { SKIP_WIN_CODESIGN: "1" },
-    { FORCE_UPLOAD: "true" },
-    { SKIP_RELEASE_MIRROR: "on" },
-  ]) {
+  for (const env of [{ SKIP_WIN_CODESIGN: "1" }, { FORCE_UPLOAD: "true" }]) {
     assert.throws(
       () => assertStableReleaseOverridesAllowed(env, "0.1.0"),
       /Stable release 0\.1\.0 refuses/,
@@ -167,21 +163,7 @@ test("beta releases retain explicitly supported recovery paths", () => {
   );
 });
 
-test("stable release policy rejects non-canonical GitHub destinations", () => {
-  assert.throws(
-    () =>
-      assertStableReleaseOverridesAllowed(
-        { GH_REPO_OWNER: "untrusted-owner" },
-        "0.1.0",
-      ),
-    /GH_REPO_OWNER/,
-  );
-  assert.doesNotThrow(() =>
-    assertStableReleaseOverridesAllowed(
-      { GH_REPO_OWNER: "BurntToasters", GH_REPO_NAME: "Arlet" },
-      "0.1.0",
-    ),
-  );
+test("stable release policy rejects a non-canonical updater feed", () => {
   assert.throws(
     () =>
       assertStableReleaseOverridesAllowed(
@@ -189,5 +171,14 @@ test("stable release policy rejects non-canonical GitHub destinations", () => {
         "0.1.0",
       ),
     /UPDATER_LIVE_BASE_URL/,
+  );
+  assert.doesNotThrow(() =>
+    assertStableReleaseOverridesAllowed(
+      {
+        UPDATER_LIVE_BASE_URL:
+          "https://github.com/BurntToasters/Arlet/releases/latest/download/",
+      },
+      "0.1.0",
+    ),
   );
 });

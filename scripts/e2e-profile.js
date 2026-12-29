@@ -4,6 +4,12 @@ import os from "node:os";
 import path from "node:path";
 
 const MARKER_NAME = ".arlet-e2e-profile.json";
+const TOKEN_MARKER_NAME = ".arlet-e2e-token.json";
+const TOKEN_DIR_PREFIX = "arlet-e2e-token-";
+const HOUR_MS = 3_600_000;
+// Another run may just have made a folder and not started its app yet.
+const STALE_PROFILE_MS = HOUR_MS;
+const STALE_TOKEN_DIR_MS = 24 * HOUR_MS;
 
 function fail(message) {
   throw new Error(`[e2e-profile] ${message}`);
@@ -182,4 +188,66 @@ export async function withE2eProfileSetup(options, setup) {
     }
     throw setupError;
   }
+}
+
+const tokenMarker = (root) => `${JSON.stringify({ schemaVersion: 1, root })}\n`;
+
+/** Marks a throwaway signing-key folder, so a later run may remove it. */
+export function writeTokenDirMarker(dir) {
+  const root = fs.realpathSync.native(dir);
+  fs.writeFileSync(path.join(root, TOKEN_MARKER_NAME), tokenMarker(root), {
+    flag: "wx",
+  });
+}
+
+function plainMarker(file) {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+  return { text: fs.readFileSync(file, "utf8"), modifiedMs: stat.mtimeMs };
+}
+
+function removeStaleTokenDir(root) {
+  const marker = plainMarker(path.join(root, TOKEN_MARKER_NAME));
+  if (!marker || marker.text !== tokenMarker(root)) return false;
+  if (Date.now() - marker.modifiedMs < STALE_TOKEN_DIR_MS) return false;
+  removeEntryWithoutFollowingLinks(root);
+  return true;
+}
+
+function removeStaleProfile(parent, root) {
+  const marker = plainMarker(path.join(root, MARKER_NAME));
+  if (!marker || Date.now() - marker.modifiedMs < STALE_PROFILE_MS) {
+    return false;
+  }
+  const { runId, ownerToken } = JSON.parse(marker.text);
+  if (!/^[0-9a-f]{64}$/u.test(ownerToken)) return false;
+  // Checks the whole marker against this folder before removing anything.
+  return cleanupE2eProfile({ parent, root, runId, ownerToken });
+}
+
+/**
+ * Removes the folders that killed runs left in the temp folder. Only folders
+ * holding this harness's marker go. Call it only while no Arlet runs.
+ */
+export function removeStaleE2eFolders({ parent = os.tmpdir() } = {}) {
+  const safeParent = canonicalParent(parent);
+  const removed = [];
+  const failed = [];
+  for (const entry of fs.readdirSync(safeParent, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith("arlet-e2e-")) continue;
+    const root = path.join(safeParent, entry.name);
+    try {
+      const isToken =
+        entry.name.startsWith(TOKEN_DIR_PREFIX) &&
+        fs.existsSync(path.join(root, TOKEN_MARKER_NAME));
+      const gone = isToken
+        ? removeStaleTokenDir(root)
+        : fs.existsSync(path.join(root, MARKER_NAME)) &&
+          removeStaleProfile(safeParent, root);
+      if (gone) removed.push(entry.name);
+    } catch (error) {
+      failed.push({ name: entry.name, error: String(error?.message ?? error) });
+    }
+  }
+  return { removed, failed };
 }

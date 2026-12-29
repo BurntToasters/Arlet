@@ -44,6 +44,8 @@ import {
   verifyLiveArtifacts,
 } from "./verify-release-published.js";
 import publisher from "./publish-release.cjs";
+import draftStep from "./ensure-draft-release.cjs";
+import { main as runRelease } from "./run-release.js";
 import { releaseSigningKey } from "./release-signer.cjs";
 
 function fixtureSignature(version = "0.1.0") {
@@ -917,6 +919,11 @@ function liveBetaVersions(github) {
 }
 
 const quickLock = { retries: 1, delayMs: 0 };
+const PUBLISH_ENV = {
+  GPG_RELEASE_FINGERPRINT: "A".repeat(40),
+  AZURE_ARTIFACT_SIGNING_PUBLISHER: "Publisher",
+  AZURE_ARTIFACT_SIGNING_PUBLISHER_DN: "CN=Publisher",
+};
 
 function syncBeta(github, version = NEW_BETA) {
   return syncBetaManifestsAfterPublish({
@@ -933,7 +940,7 @@ function publish(github, { version = NEW_BETA, ...overrides } = {}) {
   const run = publisher.main({
     github: github.client,
     version,
-    env: {},
+    env: PUBLISH_ENV,
     currentCommit: () => COMMIT,
     assertTreeClean: () => {},
     verifyE2eReport: () => {
@@ -1177,6 +1184,178 @@ test("signing a draft never touches the live feed", async () => {
   assert.ok(!github.calls.includes("GET /releases/latest"));
   assert.equal(github.calls.filter(touchesLiveFeed).length, 0);
   assert.equal(github.releases[1].assets.length, 1);
+});
+
+// Ways publish could fail on a missing machine setting: it runs the E2E check and the
+// downloads first; an accepted unsigned beta still demands the publisher names; a
+// stable gets away without them by passing that flag.
+test("publish refuses missing signing settings before any verification", async () => {
+  for (const name of Object.keys(PUBLISH_ENV)) {
+    const github = betaWorld({ draft: true });
+    const attempt = publish(github, {
+      env: { ...PUBLISH_ENV, [name]: "" },
+    });
+    await assert.rejects(attempt.run, /GPG_RELEASE_FINGERPRINT|AZURE_ARTIFACT/);
+    assert.deepEqual(attempt.events, [], name);
+    assert.ok(!github.calls.includes("verify draft"), name);
+  }
+  const { GPG_RELEASE_FINGERPRINT } = PUBLISH_ENV;
+  const unsigned = publish(betaWorld({ draft: true }), {
+    env: { GPG_RELEASE_FINGERPRINT },
+    allowUnsignedBeta: true,
+  });
+  await unsigned.run;
+  const stable = publish(stableWorld(), {
+    version: "0.2.0",
+    env: { GPG_RELEASE_FINGERPRINT },
+    allowUnsignedBeta: true,
+  });
+  await assert.rejects(stable.run, /AZURE_ARTIFACT/);
+});
+
+// Ways the draft step could ship another commit's files or lose good ones:
+// - a reused draft moved to HEAD keeps the old installers;
+// - a draft that already targets HEAD loses its files on a resume;
+// - the draft is retargeted although deleting an old file failed;
+// - without FORCE_UPLOAD a draft at another commit is changed at all;
+// - the read-only check writes, or passes a published version, two drafts, a
+//   mistagged draft, or a draft at another commit.
+const DRAFT_VERSION = draftStep.TAG_NAME.slice(1);
+const OTHER_COMMIT = "f".repeat(40);
+const DRAFT_FILES = { "Arlet-Windows-x64.exe": "old", SHA256SUMS: "old" };
+
+function draftWorld(t, { force = false, ...fields } = {}) {
+  const release = releaseFixture(2, DRAFT_VERSION, {
+    draft: true,
+    files: DRAFT_FILES,
+  });
+  Object.assign(release, fields);
+  const previous = process.env.FORCE_UPLOAD;
+  process.env.FORCE_UPLOAD = force ? "1" : "";
+  t.after(() => {
+    if (previous === undefined) delete process.env.FORCE_UPLOAD;
+    else process.env.FORCE_UPLOAD = previous;
+  });
+  return fakeGitHub([release]);
+}
+
+const ensureDraft = (github) =>
+  draftStep.ensureDraftRelease({ github: github.client, commit: COMMIT });
+const writes = (github) =>
+  github.calls.filter((call) => !call.startsWith("GET "));
+
+test("a draft moved to a new commit loses the old commit's files first", (t) => {
+  const github = draftWorld(t, { force: true, target_commitish: OTHER_COMMIT });
+  ensureDraft(github);
+  assert.deepEqual(writes(github), [
+    "DELETE /releases/assets/2000",
+    "DELETE /releases/assets/2001",
+    "PATCH /releases/2",
+  ]);
+  assert.deepEqual(github.releases[0].assets, []);
+  assert.equal(github.releases[0].target_commitish, COMMIT);
+});
+
+test("a failed delete leaves the draft on its old commit", (t) => {
+  const github = draftWorld(t, { force: true, target_commitish: OTHER_COMMIT });
+  github.intercept = (method) => {
+    if (method === "DELETE") throw httpError(502);
+  };
+  assert.throws(() => ensureDraft(github), /502/);
+  assert.equal(github.releases[0].target_commitish, OTHER_COMMIT);
+});
+
+test("a draft at HEAD keeps its files", (t) => {
+  const github = draftWorld(t, { force: true });
+  ensureDraft(github);
+  assert.deepEqual(writes(github), ["PATCH /releases/2"]);
+  assert.equal(github.releases[0].assets.length, 2);
+});
+
+test("a draft at another commit is left alone without FORCE_UPLOAD", (t) => {
+  const github = draftWorld(t, { target_commitish: OTHER_COMMIT });
+  assert.throws(() => ensureDraft(github), /Delete the stale draft/);
+  assert.deepEqual(writes(github), []);
+});
+
+test("the early draft check refuses what the draft step would, and only reads", (t) => {
+  const check = (github) =>
+    draftStep.inspectReleaseState({ github: github.client, commit: COMMIT });
+  const cases = [
+    [{ target_commitish: OTHER_COMMIT }, /targets f{40}/],
+    [{ draft: false }, /already exists as published/],
+    [{ tag_name: "v0.0.1" }, /wrong tag/],
+  ];
+  for (const [fields, pattern] of cases) {
+    const github = draftWorld(t, fields);
+    assert.throws(() => check(github), pattern);
+    assert.deepEqual(writes(github), []);
+  }
+  const twice = draftWorld(t);
+  twice.releases.push({ ...twice.releases[0], id: 3 });
+  assert.throws(() => check(twice), /Multiple draft releases/);
+  const fine = draftWorld(t);
+  assert.equal(check(fine).id, 2);
+  assert.deepEqual(writes(fine), []);
+});
+
+// Ways a draft upload could still cost both builds: one dropped connection ends the
+// run; it retries without end; a half-uploaded asset from the failed try blocks the
+// next one.
+async function uploadWithFailures(failures, { partial = false } = {}) {
+  const github = betaWorld({ draft: true });
+  github.releases[1].assets = [];
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "arlet-retry-"));
+  const file = path.join(directory, "SHA256SUMS");
+  fs.writeFileSync(file, "sums");
+  const upload = github.client.upload;
+  let attempts = 0;
+  github.client.upload = (url, filePath) => {
+    attempts += 1;
+    if (attempts <= failures) {
+      if (partial && attempts === 1) github.add(2, "SHA256SUMS", "half");
+      throw httpError(502);
+    }
+    return upload(url, filePath);
+  };
+  try {
+    await uploadSignedDraft({
+      github: github.client,
+      version: NEW_BETA,
+      commit: COMMIT,
+      prepare: () => [file],
+      retryDelayMs: 0,
+    });
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+  return { attempts, assets: github.releases[1].assets };
+}
+
+test("a draft upload is retried a limited number of times", async () => {
+  assert.equal((await uploadWithFailures(2)).attempts, 3);
+  await assert.rejects(uploadWithFailures(3), /HTTP 502/);
+  const { assets } = await uploadWithFailures(1, { partial: true });
+  assert.deepEqual(
+    assets.map((asset) => asset.content),
+    ["sums"],
+  );
+});
+
+// Ways --skip-check could still fail late: the preflight does not see the override,
+// so a stable is refused only after the full quality gate.
+test("run-release shows --skip-check to the preflight and the continue step", () => {
+  const overrides = {};
+  runRelease(["win", "--skip-check"], (script, _args, env = {}) => {
+    overrides[script] = env.FORCE_UPLOAD ?? "";
+  });
+  assert.deepEqual(overrides, {
+    "prerelease:prepare": "1",
+    "workspace:bootstrap": "",
+    "test:all": "",
+    "dist:clean-release-artifacts": "",
+    "release:win:continue": "1",
+  });
 });
 
 /** A live CDN and release host: URL suffix to body, anything else is 404. */

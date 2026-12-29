@@ -1,8 +1,12 @@
 //! Settings persistence with atomic writes; preserves reserved `_`-prefixed keys.
 
+use crate::json_store;
 use crate::window_fx::WindowEffectPreference;
 use serde_json::Value;
 use tauri::{Theme, WebviewWindow};
+
+/// The window state is saved with the same atomic swap.
+pub(crate) use crate::json_store::atomic_write_text;
 
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set once settings are reset; the old in-memory settings must not be
@@ -78,9 +82,6 @@ pub struct StartupAppearance {
     pub tray_icon: bool,
     pub debug_mode: bool,
     pub launch_at_startup: bool,
-    /// Only the page acts on this; it is read here with the other switches.
-    #[allow(dead_code)]
-    pub single_key_shortcuts: bool,
 }
 
 impl Default for StartupAppearance {
@@ -91,7 +92,6 @@ impl Default for StartupAppearance {
             tray_icon: true,
             debug_mode: false,
             launch_at_startup: false,
-            single_key_shortcuts: true,
         }
     }
 }
@@ -110,14 +110,6 @@ fn launch_at_startup_setting(value: &Value) -> bool {
         .get("launchAtStartup")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-}
-
-/// Reads the `singleKeyShortcuts` flag; only an explicit `false` turns them off.
-fn single_key_shortcuts_setting(value: &Value) -> bool {
-    value
-        .get("singleKeyShortcuts")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
 }
 
 /// Reads the `debugMode` flag; only an explicit `true` turns logging on.
@@ -167,7 +159,6 @@ pub fn parse_startup_appearance(json: &str) -> StartupAppearance {
         tray_icon: tray_icon_setting(&value),
         debug_mode: debug_mode_setting(&value),
         launch_at_startup: launch_at_startup_setting(&value),
-        single_key_shortcuts: single_key_shortcuts_setting(&value),
     }
 }
 
@@ -179,13 +170,14 @@ pub fn load_startup_appearance(app: &tauri::AppHandle) -> StartupAppearance {
     let Ok(path) = settings_path(app) else {
         return StartupAppearance::default();
     };
-    // Same fallback as `load_settings`: a corrupt file uses the backup, so
-    // the native startup state matches what the frontend loads.
-    [path.clone(), backup_path(&path)]
-        .iter()
-        .find_map(|candidate| read_valid_settings(candidate))
-        .map(|content| parse_startup_appearance(&content))
-        .unwrap_or_default()
+    // Same read as `load_settings`, so the native startup state matches what
+    // the page loads. A damaged file is left for that command to set aside.
+    match json_store::read(&path, MAX_SETTINGS_BYTES, is_settings_object) {
+        Ok(json_store::Saved::Found(content)) => {
+            parse_startup_appearance(&normalize_legacy_explicit_settings(&content))
+        }
+        _ => StartupAppearance::default(),
+    }
 }
 
 fn lock_settings() -> Result<std::sync::MutexGuard<'static, ()>, String> {
@@ -199,124 +191,9 @@ fn settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(dir.join("settings.json"))
 }
 
-fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
-    path.with_extension("json.bak")
-}
-
-pub fn atomic_write_text(path: &std::path::Path, content: &str) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
-    let written = (|| -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            file.write_all(content.as_bytes())
-                .map_err(|e| e.to_string())?;
-            // Flush data before the swap, or a power loss can leave the renamed
-            // file empty.
-            file.sync_all().map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = written {
-        // A partly written temp file must never be moved into place.
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-
-    // On Windows, ReplaceFileW swaps an existing file in one step and keeps
-    // its attributes and ACLs. MoveFileExW covers the first save, when no
-    // destination exists yet.
-    #[cfg(target_os = "windows")]
-    let swapped = replace_existing_windows(&tmp, path);
-    #[cfg(not(target_os = "windows"))]
-    let swapped = std::fs::rename(&tmp, path).map_err(|e| e.to_string());
-    if swapped.is_err() {
-        // ReplaceFileW can fail after removing the destination, which leaves
-        // the temp file as the only current copy.
-        if !path.exists() && std::fs::rename(&tmp, path).is_ok() {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
-    swapped
-}
-
-#[cfg(target_os = "windows")]
-fn replace_existing_windows(
-    temporary: &std::path::Path,
-    destination: &std::path::Path,
-) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{
-        MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        REPLACEFILE_WRITE_THROUGH,
-    };
-
-    fn wide(path: &std::path::Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    let temporary_wide = wide(temporary);
-    let destination_wide = wide(destination);
-    let temporary_name = PCWSTR(temporary_wide.as_ptr());
-    let destination_name = PCWSTR(destination_wide.as_ptr());
-
-    if destination.exists() {
-        // A backup is made by save_settings before this helper is called, so
-        // passing null here avoids changing the backup contract or exposing
-        // another transient file to readers.
-        unsafe {
-            ReplaceFileW(
-                destination_name,
-                temporary_name,
-                PCWSTR::null(),
-                REPLACEFILE_WRITE_THROUGH,
-                None,
-                None,
-            )
-        }
-        .map_err(|error| format!("ReplaceFileW failed: {error}"))
-    } else {
-        unsafe {
-            MoveFileExW(
-                temporary_name,
-                destination_name,
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        }
-        .map_err(|error| format!("MoveFileExW failed: {error}"))
-    }
-}
-
 fn is_settings_object(content: &str) -> bool {
     content.len() <= MAX_SETTINGS_BYTES
         && serde_json::from_str::<Value>(content).is_ok_and(|value| value.is_object())
-}
-
-/// Reads at most `max_bytes + 1` bytes, so an oversized local file is rejected
-/// before its full contents are allocated.
-pub(crate) fn read_bounded_text(
-    path: &std::path::Path,
-    max_bytes: usize,
-) -> std::io::Result<Option<String>> {
-    use std::io::Read;
-
-    let mut content = String::new();
-    std::fs::File::open(path)?
-        .take((max_bytes as u64).saturating_add(1))
-        .read_to_string(&mut content)?;
-    if content.len() > max_bytes {
-        Ok(None)
-    } else {
-        Ok(Some(content))
-    }
 }
 
 /// The old consent workflow is retired. Normalize its persisted Allow choice
@@ -357,39 +234,26 @@ fn normalize_legacy_explicit_settings(content: &str) -> String {
     }
 }
 
-fn read_valid_settings(path: &std::path::Path) -> Option<String> {
-    let content = read_bounded_text(path, MAX_SETTINGS_BYTES).ok()??;
-    is_settings_object(&content).then(|| normalize_legacy_explicit_settings(&content))
-}
-
-/// A readable but corrupt file falls back to the backup instead of silently
-/// resetting every preference on the next save.
+/// A damaged file falls back to the backup instead of silently resetting every
+/// preference on the next save.
 fn read_settings_text(path: &std::path::Path) -> Result<String, String> {
-    match read_bounded_text(path, MAX_SETTINGS_BYTES) {
-        Ok(Some(content)) if is_settings_object(&content) => {
-            Ok(normalize_legacy_explicit_settings(&content))
-        }
-        Ok(_) => Ok(read_valid_settings(&backup_path(path)).unwrap_or_else(|| "{}".to_string())),
-        // Bytes that are not UTF-8 are a corrupt file, not an unreadable one.
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
-            ) =>
-        {
-            Ok(read_valid_settings(&backup_path(path)).unwrap_or_else(|| "{}".to_string()))
-        }
-        Err(e) => read_valid_settings(&backup_path(path))
-            .ok_or_else(|| format!("Settings and backup unreadable: {e}")),
-    }
+    let content = json_store::load(path, MAX_SETTINGS_BYTES, is_settings_object)
+        .map_err(|e| format!("Settings unreadable: {e}"))?;
+    Ok(content.map_or_else(
+        || "{}".to_string(),
+        |content| normalize_legacy_explicit_settings(&content),
+    ))
 }
 
 fn write_settings_text(path: &std::path::Path, json: &str) -> Result<(), String> {
-    // Only a valid current file may replace the backup.
-    if let Some(current) = read_valid_settings(path) {
-        let _ = atomic_write_text(&backup_path(path), &current);
-    }
-    atomic_write_text(path, &normalize_legacy_explicit_settings(json))
+    json_store::save(
+        path,
+        &normalize_legacy_explicit_settings(json),
+        MAX_SETTINGS_BYTES,
+        |current| {
+            is_settings_object(&current).then(|| normalize_legacy_explicit_settings(&current))
+        },
+    )
 }
 
 /// The settings as the page should show them: launch at startup reads as off
@@ -507,13 +371,8 @@ pub fn reset_settings(app: tauri::AppHandle) -> Result<(), String> {
         let _guard = lock_settings()?;
         RESET_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
         let removed = (|| -> Result<(), String> {
-            let path = settings_path(&app)?;
             // The backup goes too, or the next start would restore from it.
-            for file in [backup_path(&path), path] {
-                if file.exists() {
-                    std::fs::remove_file(&file).map_err(|e| e.to_string())?;
-                }
-            }
+            json_store::remove(&settings_path(&app)?)?;
             // Window size and position reset too; RESET_PENDING stops the
             // closing window from writing them back.
             crate::window_state::remove_saved_state(&app)
@@ -535,6 +394,7 @@ pub fn reset_settings(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json_store::backup_path;
 
     #[test]
     fn atomic_write_creates_file() {

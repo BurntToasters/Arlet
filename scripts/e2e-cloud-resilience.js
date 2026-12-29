@@ -1,5 +1,7 @@
 // Cloud resilience (docs/TESTING.md "Cloud resilience"): an expired developer
-// token does not expire the sign-in; a failed token command at startup recovers
+// token does not expire the sign-in; a refused one is replaced or named, not
+// blamed on the sign-in; a newer one is taken up before the old one runs out;
+// Reconnect stays reachable and says when it waits for a download; a failed token command at startup recovers
 // without a click once the command works; a required update leaves the mini
 // player and its dialog fits the window. Everything is driven from the E2E side:
 // the token command is answered by an init script that reads sessionStorage on
@@ -10,6 +12,7 @@
 import {
   blockFixtureUrls,
   fixtureCall,
+  leaveNoParkedQueue,
   sleep,
   waitFor as pollFor,
 } from "./e2e-helpers.js";
@@ -39,6 +42,15 @@ const SHORT_POLL_MS = 3000;
 const TOKEN_LIFETIME_S = 25;
 // The first recovery tick is 30 s after the failed start; this leaves room for it.
 const RECOVERY_TIMEOUT_MS = 75_000;
+// The limit on asking for a new token after a 401 (session-health.ts).
+const TOKEN_REFRESH_KEY = "arlet-developer-token-refresh";
+const DAY_S = 86_400;
+// The waits between looks for a newer token (controller-musickit.ts).
+const RENEWAL_SCRIPT = `(() => {
+  const nativeSetTimeout = window.setTimeout.bind(window);
+  window.setTimeout = (callback, delay, ...rest) =>
+    nativeSetTimeout(callback, delay === 90000 || delay === 86400000 ? 1500 : delay, ...rest);
+})();`;
 const UPDATE_ACTIONS = ["Check for updates", "Download manually", "Quit Arlet"];
 // The app reads the stable floor on a release build and the beta floor on a beta
 // build, so every policy sets both: REQUIRED raises both above the build,
@@ -558,6 +570,277 @@ async function expiredDeveloperToken(page, check, artifactDir) {
   );
 }
 
+const tokenLasting = (seconds) => {
+  const now = Math.floor(Date.now() / 1000);
+  return syntheticMusicKitToken({ iat: now - 60, exp: now + seconds });
+};
+
+const timeOrigin = (page) => page.evaluate("return performance.timeOrigin;");
+
+/** Waits for a new document that is signed in again. */
+const reloadedSignedIn = (page, origin, timeoutMs = 30_000) =>
+  waitAcrossReload(
+    page,
+    `performance.timeOrigin !== ${q(origin)} && ${shellReady} && ${signedInUi}`,
+    timeoutMs,
+  );
+
+/** Opens the connection menu, or leaves it open. */
+async function openConnectionMenu(page) {
+  await page.evaluate(`
+    if (!document.querySelector(".connection-popover")) {
+      document.querySelector(${q(STATUS)})?.click();
+    }
+    return true;`);
+  return waitFor(
+    page,
+    `Boolean(document.querySelector(".connection-popover"))`,
+    8000,
+  );
+}
+
+async function refreshThisPage(page) {
+  await openConnectionMenu(page);
+  await page.evaluate(`
+    [...document.querySelectorAll(".connection-popover [role=menuitem]")]
+      .find((node) => node.textContent.trim() === "Refresh this page")?.click();
+    return true;`);
+}
+
+/** Starts signed in with `token` answered, and the 401 retry limit cleared. */
+async function startWithToken(page, token) {
+  await setTokenAnswer(page, token === null ? null : { mode: "token", token });
+  await page.evaluate(
+    `location.hash = "#/home"; sessionStorage.removeItem(${q(TOKEN_REFRESH_KEY)}); return true;`,
+  );
+  const reloaded = await reloadShell(page);
+  return reloaded && (await waitFor(page, signedInUi, 20_000));
+}
+
+const noticesShown = (page) =>
+  page.evaluate(`return {
+    session: Boolean(document.querySelector(${q(SESSION_NOTICE)})),
+    token: document.querySelector(${q(TOKEN_NOTICE)})?.textContent ?? null,
+    status: document.querySelector(${q(STATUS)})?.textContent.trim() ?? null,
+  };`);
+
+/**
+ * Apple refuses Arlet's access token, so MusicKit drops the user token too.
+ * Failure modes: a newer token is never asked for and the sign-in is blamed;
+ * a sign-in that fails on the old token fetches nothing; with no newer token
+ * the user is told their password changed.
+ */
+async function refusedAccessToken(page, check) {
+  await fixtureCall(page, "reset");
+  const first = await startWithToken(page, null);
+  const newer = tokenLasting(60 * DAY_S);
+  await setTokenAnswer(page, { mode: "token", token: newer });
+  let origin = await timeOrigin(page);
+  await fixtureCall(page, "configure", [{ rejectMeStatus: 401 }]);
+  await page.evaluate(
+    "window.MusicKit.getInstance().isAuthorized = false; return true;",
+  );
+  await refreshThisPage(page);
+  const lost = await reloadedSignedIn(page, origin, 20_000);
+  const afterLost = await noticesShown(page);
+  check(
+    "a sign-in MusicKit dropped for a refused access token gets a new token and reloads",
+    first && lost.ok && !afterLost.session,
+    { first, reloaded: lost.ok, ...afterLost },
+  );
+
+  const again = await startWithToken(page, newer);
+  await setTokenAnswer(page, {
+    mode: "token",
+    token: tokenLasting(61 * DAY_S),
+  });
+  await page.evaluate(`location.hash = "#/settings"; return true;`);
+  await fixtureCall(page, "configure", [{ rejectAuthorize: true }]);
+  origin = await timeOrigin(page);
+  const ready = await waitFor(
+    page,
+    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
+    15_000,
+  );
+  await page.evaluate(`
+    [...document.querySelectorAll(".account-card button")]
+      .find((node) => node.textContent.trim() === "Sign in again")?.click();
+    return true;`);
+  const failedSignIn = await reloadedSignedIn(page, origin, 20_000);
+  check(
+    "a sign-in that fails fetches a new access token when there is one",
+    again && ready && failedSignIn.ok,
+    { again, ready, reloaded: failedSignIn.ok },
+  );
+
+  const same = tokenLasting(62 * DAY_S);
+  const connected = await startWithToken(page, same);
+  await fixtureCall(page, "configure", [
+    {
+      rejectMeStatus: 401,
+      failPaths: [{ path: "/v1/catalog/us/genres", status: 401, times: 10 }],
+    },
+  ]);
+  await refreshThisPage(page);
+  const named = await waitFor(
+    page,
+    `document.querySelector(${q(TOKEN_NOTICE)})?.textContent.includes("expired") === true`,
+    10_000,
+  );
+  await sleep(1000);
+  const refused = await noticesShown(page);
+  check(
+    "a refused access token with no newer one shows the access notice, not an expired sign-in",
+    connected && named && !refused.session,
+    { connected, named, ...refused },
+  );
+  await fixtureCall(page, "configure", [{ rejectMeStatus: 0, failPaths: [] }]);
+  await setTokenAnswer(page, null);
+}
+
+/**
+ * Arlet stays open into the last days of its token. Failure modes: nothing
+ * looks for a newer one and the sign-in is lost at expiry; the reload cuts off
+ * music.
+ */
+async function renewedBeforeExpiry(page, check) {
+  await fixtureCall(page, "reset");
+  const script = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: RENEWAL_SCRIPT,
+  });
+  try {
+    const connected = await startWithToken(page, tokenLasting(5 * DAY_S));
+    await leaveNoParkedQueue(page, { reset: false });
+    await setTokenAnswer(page, {
+      mode: "token",
+      token: tokenLasting(60 * DAY_S),
+    });
+    const origin = await timeOrigin(page);
+    await sleep(6000);
+    const heldOff = (await timeOrigin(page)) === origin;
+    await page.evaluate(
+      `document.querySelector(".play-button")?.click(); return true;`,
+    );
+    const renewed = await reloadedSignedIn(page, origin, 20_000);
+    const after = await noticesShown(page);
+    check(
+      "a newer access token is taken up before the old one runs out, once nothing plays",
+      connected && heldOff && renewed.ok && !after.session && !after.token,
+      { connected, heldOff, reloaded: renewed.ok, ...after },
+    );
+  } finally {
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+      identifier: script.identifier,
+    });
+    await setTokenAnswer(page, null);
+  }
+}
+
+/** Reconnect pressed while an update downloads: it waits, and must say so. */
+async function reconnectDuringDownload(page, check) {
+  await fixtureCall(page, "reset");
+  const connected = await startWithToken(page, tokenLasting(5 * DAY_S));
+  const warned = await waitFor(
+    page,
+    `Boolean(document.querySelector(${q(TOKEN_NOTICE)}))`,
+    10_000,
+  );
+  // The updater's answers, so nothing is fetched: the download never ends.
+  await page.evaluate(`
+    const native = window.fetch;
+    const answer = (body) => Promise.resolve(new Response(JSON.stringify(body), {
+      headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+    }));
+    window.fetch = (input, init) => {
+      let command = "";
+      try {
+        const url = new URL(String(input?.url ?? input));
+        if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+      } catch {}
+      if (command === "plugin:updater|check") {
+        return answer({ rid: 999000001, currentVersion: "0.0.0", version: "999.0.0", body: "Fixture", rawJson: {} });
+      }
+      if (command === "plugin:updater|download") return new Promise(() => {});
+      return native.call(window, input, init);
+    };
+    location.hash = "#/settings";
+    return true;`);
+  const checkNow = `[...document.querySelectorAll(".update-actions button")].find((node) => node.textContent.trim() === "Check now" && !node.disabled)`;
+  const ready = await waitFor(page, checkNow, 45_000);
+  await page.evaluate(`${checkNow}?.click(); return true;`);
+  const downloading = await waitFor(
+    page,
+    `Boolean(document.querySelector(".update-status-downloading"))`,
+    15_000,
+  );
+  const origin = await timeOrigin(page);
+  await page.evaluate(`
+    document.querySelector(${q(`${TOKEN_NOTICE} .token-expiry-action`)})?.click();
+    return true;`);
+  const told = await waitFor(
+    page,
+    `document.body.textContent.includes("Arlet reconnects when the update has downloaded.")`,
+    5000,
+  );
+  const stayed = (await timeOrigin(page)) === origin;
+  check(
+    "Reconnect during an update download says it waits for the download",
+    connected && warned && ready && downloading && told && stayed,
+    { connected, warned, ready, downloading, told, stayed },
+  );
+  await setTokenAnswer(page, null);
+  await reloadShell(page);
+}
+
+/**
+ * The expired notice is dismissed, which leaves the menu as the way back.
+ * Failure modes: no Reconnect anywhere; the title bar still says Connected.
+ */
+async function reconnectAfterDismiss(page, check) {
+  await fixtureCall(page, "reset");
+  const expSeconds = Math.floor(Date.now() / 1000) + TOKEN_LIFETIME_S;
+  await setTokenAnswer(page, {
+    mode: "token",
+    token: syntheticMusicKitToken({
+      iat: expSeconds - 3600,
+      exp: expSeconds,
+    }),
+  });
+  const reloaded = await reloadShell(page);
+  await sleep(Math.max(0, expSeconds * 1000 + 1500 - Date.now()));
+  const expired = await waitFor(
+    page,
+    `document.querySelector(${q(TOKEN_NOTICE)})?.textContent.includes("expired") === true`,
+    10_000,
+  );
+  await page.evaluate(
+    `document.querySelector(${q(`${TOKEN_NOTICE} button[aria-label="Dismiss"]`)})?.click(); return true;`,
+  );
+  await openConnectionMenu(page);
+  await sleep(300);
+  const menu = await page.evaluate(`return {
+    items: [...document.querySelectorAll(".connection-popover [role=menuitem]")]
+      .map((node) => node.textContent.trim()),
+    status: document.querySelector(${q(STATUS)})?.textContent.trim() ?? null,
+  };`);
+  await setTokenAnswer(page, null);
+  const origin = await timeOrigin(page);
+  await page.evaluate(`
+    [...document.querySelectorAll(".connection-popover [role=menuitem]")]
+      .find((node) => node.textContent.trim() === "Reconnect")?.click();
+    return true;`);
+  const reconnected = await reloadedSignedIn(page, origin, 15_000);
+  check(
+    "a dismissed expired-access notice leaves Reconnect in the connection menu",
+    reloaded &&
+      expired &&
+      menu.items.includes("Reconnect") &&
+      !menu.status?.includes("Connected") &&
+      reconnected.ok,
+    { reloaded, expired, ...menu, reconnected: reconnected.ok },
+  );
+}
+
 /**
  * A failed token command at startup recovers without a click.
  * Failure modes: the non-expiry error does not show the offline banner (the
@@ -577,6 +860,9 @@ async function failedTokenRecovers(page, check, artifactDir) {
   await setTokenAnswer(page, null);
   await fixtureCall(page, "configure", [{ rejectMeStatus: 0 }]);
   await clearRecoveryAttempt(page);
+  // The offline banner is on Home and the library pages, not on Settings,
+  // where an earlier scenario may have left the app.
+  await page.evaluate(`location.hash = "#/home"; return true;`);
   const readyBefore = await reloadShell(page);
   const signedInBefore =
     readyBefore && (await waitFor(page, signedInUi, 20_000));
@@ -663,6 +949,90 @@ async function failedTokenRecovers(page, check, artifactDir) {
       recoveredShot,
     },
   );
+}
+
+/**
+ * A list saved in part, opened offline. Failure modes: a Load more button that
+ * does nothing; a filter answers "No matches" for songs that were never saved,
+ * or offers a retry that cannot run.
+ */
+async function offlinePartialList(page, check) {
+  const songs = Array.from({ length: 100 }, (_, index) => ({
+    id: `lv-song-${String(index).padStart(5, "0")}`,
+    type: "library-songs",
+    title: `Saved song ${index + 1}`,
+  }));
+  const save = (body) =>
+    page.evaluate(`
+      await window.__TAURI_INTERNALS__.invoke(${body});
+      return true;`);
+  const text = (selector) =>
+    page.evaluate(
+      `return document.querySelector(${q(selector)})?.textContent.trim() ?? null;`,
+    );
+  await save(`"library_cache_replace_section", {
+    scope: "current-account",
+    section: "songs",
+    pages: [{ items: ${q(songs)}, next: "/v1/me/library/songs?offset=100", updatedAt: Date.now() }],
+  }`);
+  await clearRecoveryAttempt(page);
+  await setTokenAnswer(page, {
+    mode: "error",
+    code: "NETWORK",
+    message: "Arlet couldn't reach its token service.",
+  });
+  try {
+    await page.send("Page.reload", { ignoreCache: true });
+    await sleep(1000);
+    const banner = await waitFor(
+      page,
+      `Boolean(document.querySelector(${q(BANNER)}))`,
+      30_000,
+    );
+    await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+    const rows = await waitFor(
+      page,
+      `Boolean(document.querySelector(".library-track-list [data-context-id]"))`,
+    );
+    const loadMore = await page.evaluate(
+      `return Boolean(document.querySelector(".library-load-more"));`,
+    );
+    await page.evaluate(`
+      const field = document.querySelector("input[data-library-filter]");
+      if (field) {
+        field.value = "zzqx";
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return true;`);
+    await waitFor(
+      page,
+      `Boolean(document.querySelector("[data-library-saved]"))`,
+      5_000,
+    );
+    const note = await text("[data-library-saved]");
+    const other = await page.evaluate(`return {
+      retry: Boolean(document.querySelector("[data-library-retry]")),
+      noMatches: document.body.textContent.includes("No matches"),
+    };`);
+    check(
+      "a list saved in part says offline that only it is searched",
+      banner &&
+        rows &&
+        !loadMore &&
+        note === "Only the songs saved on this PC are searched." &&
+        !other.retry &&
+        !other.noMatches,
+      { banner, rows, loadMore, note, ...other },
+    );
+  } finally {
+    await setTokenAnswer(page, null);
+    await clearRecoveryAttempt(page);
+    await save(`"library_cache_clear_section", {
+      scope: "current-account",
+      section: "songs",
+    }`);
+    await reloadShell(page);
+  }
 }
 
 /**
@@ -870,8 +1240,23 @@ export async function runCloudResilience({
       "expired developer token does not expire the sign-in",
       () => expiredDeveloperToken(current, check, artifactDir),
     );
+    await group(check, "dismissed access notice", () =>
+      reconnectAfterDismiss(current, check),
+    );
+    await group(check, "refused access token", () =>
+      refusedAccessToken(current, check),
+    );
+    await group(check, "access token renewed before expiry", () =>
+      renewedBeforeExpiry(current, check),
+    );
+    await group(check, "reconnect during a download", () =>
+      reconnectDuringDownload(current, check),
+    );
     await group(check, "failed token command recovers without a click", () =>
       failedTokenRecovers(current, check, artifactDir),
+    );
+    await group(check, "offline list saved in part", () =>
+      offlinePartialList(current, check),
     );
     await group(check, "required update leaves the mini player", () =>
       requiredUpdateLeavesMini(

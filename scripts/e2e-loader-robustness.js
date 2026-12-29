@@ -9,6 +9,9 @@
 // its offline copy shrinks to its first page, is paged again when unchanged, or
 // is never refreshed; an empty playlist reads as an error, or an error as empty.
 
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { reloadWithFixtureOptions } from "./e2e-account-session.js";
 import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
 
@@ -34,9 +37,19 @@ const SONG_COUNT = 120;
 const SONGS_PATH = "/v1/me/library/songs";
 const SONGS_PAGE_TWO = "library/songs?offset=100";
 const LARGE_LIBRARY = 50_100;
+const REOPEN_LIBRARY = 1_000;
+const REOPEN_SAVED = 200;
+const WHOLE_LIBRARY = 450;
+const ALBUMS_PATH = "library/albums";
+const VIEW_KEY = "arlet.library.view.v1";
 const EMPTIED_SECTION = "playlist:saved-playlist-1";
 const BROKEN_SECTION = "playlist:saved-playlist-2";
 const CLEANUP_LISTS = [
+  "playlist:catalog:pl.catalog-fixture",
+  "album:album-1",
+  "album:library-album-discover",
+  "artist:library-artist-views",
+  "playlists",
   "songs",
   "albums",
   "artists",
@@ -861,6 +874,238 @@ async function runPlaylistRevisit(page, check) {
   );
 }
 
+// Apple's library playlists carry an edit time and no song count, and the
+// fixture's list leaves playlist-big out. Stands in for both until a reload.
+async function appleBigPlaylist(page, modified) {
+  await page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const real = api.music;
+    const modified = ${q(modified)};
+    const dated = modified ? { lastModifiedDate: modified } : {};
+    const plain = (item) => {
+      const { trackCount, ...attributes } = item.attributes;
+      return { ...item, attributes: { ...attributes, ...dated } };
+    };
+    api.music = async (path, query, options) => {
+      const response = await real.call(api, path, query, options);
+      const data = response?.data?.data;
+      const base = String(path).split("?")[0];
+      const answer = (items) => ({
+        ...response,
+        data: { ...response.data, data: items },
+      });
+      if (data && base === "/v1/me/library/playlists/playlist-big") {
+        return answer(data.map(plain));
+      }
+      if (data && base === "/v1/me/library/playlists" && !options) {
+        return answer([...data, {
+          id: "playlist-big",
+          type: "library-playlists",
+          attributes: { name: "Big Playlist", ...dated },
+        }]);
+      }
+      return response;
+    };
+    return true;`);
+}
+
+// Failure modes: a visit to Playlists strips what a playlist's own page saved,
+// so an unchanged one is paged again; without a change time, one full read
+// counts as current for the whole session.
+async function runPlaylistSavedRows(page, check) {
+  const playlist = "#/playlist/playlist-big";
+  const listPath = "/v1/me/library/playlists";
+  const firstPagePath = `${listPath}/playlist-big/tracks`;
+  const laterPages = (mark) =>
+    requestsSince(page, mark, (request) =>
+      request.path.includes(BIG_OFFSET_PATH),
+    );
+  const requested = (mark, path) =>
+    waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${mark}).some((request) => request.path === ${q(path)} && request.completedAt)`,
+      15_000,
+    );
+  const readWhole = async (modified) => {
+    await clearSection(page, BIG_SECTION);
+    await reloadApp(page);
+    await appleBigPlaylist(page, modified);
+    await open(page, playlist);
+    return waitCacheCount(page, BIG_SECTION, BIG_ITEM_COUNT, 30_000);
+  };
+
+  await clearSection(page, "playlists");
+  const dated = await readWhole("2026-01-01T00:00:00Z");
+  await open(page, "#/library/playlists");
+  await sleep(1000);
+  const listMark = await requestMark(page);
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Refresh library"]')?.click(); return true;`,
+  );
+  const listed = await requested(listMark, listPath);
+  await sleep(1000);
+  const mark = await requestMark(page);
+  await open(page, playlist);
+  const first = await requested(mark, firstPagePath);
+  await sleep(1000);
+  const later = await laterPages(mark);
+  check(
+    "a visit to Playlists keeps the saved change time of a long playlist",
+    dated && listed && first && later.length === 0,
+    { dated, listed, first, laterPages: later.length },
+  );
+
+  const undated = await readWhole(null);
+  await open(page, "#/settings");
+  try {
+    await ageClock(page);
+    const ageMark = await requestMark(page);
+    await open(page, playlist);
+    const reread = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${ageMark}).filter((request) => request.path.includes(${q(BIG_OFFSET_PATH)}) && request.completedAt).length === ${BIG_OFFSET_REQUESTS}`,
+      15_000,
+    );
+    check(
+      "without a change time, a long playlist is read in full again after 15 minutes",
+      undated && reread,
+      { undated, reread, laterPages: (await laterPages(ageMark)).length },
+    );
+  } finally {
+    await restoreClock(page);
+  }
+}
+
+// Answers Songs as Apple would with a `total`, or without the songs from
+// `heldBack` on until something is added. Stays until a reload.
+async function appleSongs(page, { total, heldBack }) {
+  await page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    window.__ARLET_E2E_SONGS__ ??= api.music;
+    const real = window.__ARLET_E2E_SONGS__;
+    const total = ${q(total ?? null)};
+    const heldBack = ${q(heldBack ?? null)};
+    let added = false;
+    api.music = async (path, query, options) => {
+      const base = String(path).split("?")[0];
+      if (options?.fetchOptions?.method === "POST" && base === "/v1/me/library") {
+        added = true;
+      }
+      const response = await real.call(api, path, query, options);
+      const data = response?.data?.data;
+      if (!data || base !== "/v1/me/library/songs" || query?.ids) return response;
+      return {
+        ...response,
+        data: {
+          ...response.data,
+          data: heldBack && !added ? data.filter((item) => item.id < heldBack) : data,
+          ...(total === null ? {} : { meta: { total } }),
+        },
+      };
+    };
+    return true;`);
+}
+
+const savedAlbums = (count) =>
+  Array.from({ length: count }, (_, index) => ({
+    id: `lib-library-albums-${String(index).padStart(5, "0")}`,
+    type: "library-albums",
+    title: `Saved album ${index + 1}`,
+  }));
+
+const albumOffsets = async (page, mark) =>
+  (
+    await requestsSince(page, mark, (request) =>
+      request.path.includes(ALBUMS_PATH),
+    )
+  )
+    .map((request) =>
+      new URLSearchParams(request.path.split("?")[1] ?? "").get("offset"),
+    )
+    .filter(Boolean)
+    .map(Number);
+
+// Failure modes: reopening a list shown in part reads the whole library; a
+// whole-list read, from a refresh or a sort, goes on after its page is left.
+async function runListReopen(page, check) {
+  await replaceCache(
+    page,
+    "albums",
+    savedAlbums(REOPEN_SAVED),
+    `/v1/me/library/albums?offset=${REOPEN_SAVED}&limit=100`,
+  );
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [{ librarySize: REOPEN_LIBRARY }]);
+  const mark = await requestMark(page);
+  await open(page, "#/library/albums");
+  await sleep(4000);
+  const opened = await albumOffsets(page, mark);
+  const saved = await cacheCount(page, "albums");
+  const moreMark = await requestMark(page);
+  await page.evaluate(
+    `const scroller = document.querySelector(".content-scroll"); scroller.scrollTop = scroller.scrollHeight; return true;`,
+  );
+  const grown = await waitCacheCount(page, "albums", REOPEN_SAVED + 100);
+  const more = await albumOffsets(page, moreMark);
+  check(
+    "reopening a list shown in part reads that much again, and no more",
+    opened.join() === "100" &&
+      saved === REOPEN_SAVED &&
+      grown &&
+      more[0] === REOPEN_SAVED,
+    { opened, saved, grown, more },
+  );
+
+  const slow = { delayPaths: ["offset="], delayMs: 500 };
+  const leftDuringRead = async () => {
+    await reloadApp(page);
+    await fixtureCall(page, "configure", [
+      { librarySize: WHOLE_LIBRARY, ...slow },
+    ]);
+    const leaveMark = await requestMark(page);
+    await open(page, "#/library/albums");
+    const paging = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${leaveMark}).some((request) => request.path.includes("offset=100"))`,
+      15_000,
+    );
+    await open(page, "#/settings");
+    await sleep(3000);
+    return {
+      paging,
+      offsets: await albumOffsets(page, leaveMark),
+      cached: await cacheCount(page, "albums"),
+    };
+  };
+
+  await replaceCache(page, "albums", savedAlbums(WHOLE_LIBRARY));
+  const refresh = await leftDuringRead();
+  check(
+    "leaving a list stops its full refresh and keeps the saved copy",
+    refresh.paging &&
+      refresh.offsets.join() === "100" &&
+      refresh.cached === WHOLE_LIBRARY,
+    refresh,
+  );
+
+  await clearSection(page, "albums");
+  await page.evaluate(
+    `localStorage.setItem(${q(VIEW_KEY)}, ${q(JSON.stringify({ albums: { sort: "title-desc", favorites: false, content: "all" } }))}); return true;`,
+  );
+  try {
+    const sorted = await leftDuringRead();
+    check(
+      "leaving a sorted list stops loading the rest of it",
+      sorted.paging && sorted.offsets.join() === "100",
+      sorted,
+    );
+  } finally {
+    await page.evaluate(
+      `localStorage.removeItem(${q(VIEW_KEY)}); return true;`,
+    );
+  }
+}
+
 // Failure modes: a refresh shows or saves page 1 of a longer list; a failed
 // later page loses the list; a failed or old refresh is never tried again; a
 // song that sorts past page 1 is missing after Add to library.
@@ -963,16 +1208,54 @@ async function runSectionRefresh(page, check) {
     await restoreClock(page);
   }
 
-  // The saved list predates ten songs, which sort onto page 2.
-  const saved = await page.evaluate(`
-    const cached = await window.__TAURI_INTERNALS__.invoke(
-      "library_cache_read_section",
-      { scope: ${q(CACHE_SCOPE)}, section: "songs" },
+  // Apple says how long the list is; the fixture leaves that out.
+  const listAsks = async (mark) => {
+    await sleep(2000);
+    const asked = await requestsSince(
+      page,
+      mark,
+      (request) =>
+        request.path.startsWith(SONGS_PATH) &&
+        request.query?.extend !== "inFavorites",
     );
-    return cached.items.slice(0, ${SONG_COUNT - 10});`);
-  await replaceCache(page, "songs", saved);
+    return { requests: asked.length, ...(await state()) };
+  };
+  await appleSongs(page, { total: SONG_COUNT });
+  let unchanged;
+  try {
+    await ageClock(page);
+    const mark = await requestMark(page);
+    await reopen(page, "#/library/songs");
+    unchanged = await listAsks(mark);
+  } finally {
+    await restoreClock(page);
+  }
   await reloadApp(page);
   await configure();
+  await appleSongs(page, { total: SONG_COUNT + 1 });
+  const longerMark = await requestMark(page);
+  await open(page, "#/library/songs");
+  const longer = await listAsks(longerMark);
+  check(
+    "an unchanged list reopened later asks for its first page only",
+    unchanged.requests === 1 &&
+      whole(unchanged) &&
+      longer.requests === 2 &&
+      whole(longer),
+    { unchanged, longer },
+  );
+
+  // Apple lists ten more songs, on page 2, once one is added.
+  await clearSection(page, "songs");
+  await reloadApp(page);
+  await configure();
+  await appleSongs(page, { heldBack: "lv-song-00110" });
+  await open(page, "#/library/songs");
+  const before = await waitFor(
+    page,
+    `${lastRowNumber} === "${SONG_COUNT - 10}"`,
+    15_000,
+  );
   await fixtureCall(page, "selectContext", ["top-3"]);
   const menu = await waitFor(
     page,
@@ -986,8 +1269,8 @@ async function runSectionRefresh(page, check) {
   const summary = await cacheSectionSummary(page, "songs");
   check(
     "after Add to library, a song that sorts past page 1 is in the list",
-    menu && grown && summary?.lastId === "lv-song-00119",
-    { menu, grown, summary },
+    before && menu && grown && summary?.lastId === "lv-song-00119",
+    { before, menu, grown, summary },
   );
 }
 
@@ -1038,7 +1321,243 @@ async function runLoadMoreDuringSave(page, check) {
   }
 }
 
-// Failure modes: paging stops at 50,000; the cache drops its first pages.
+const trackRows = `document.querySelectorAll("button.library-track-row").length`;
+const albumCards = `document.querySelectorAll(".artist-albums .library-card").length`;
+
+// Failure modes: an album's songs wait for the shelves below them; the shelves
+// that arrive late are not saved.
+async function runSongsBeforeShelves(page, check) {
+  const section = "album:library-album-discover";
+  const shelf = `document.getElementById("album-other-versions")`;
+  await clearSection(page, section);
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [
+    { delayPaths: ["/v1/catalog/us/albums/album-discover"], delayMs: 4000 },
+  ]);
+  await open(page, "#/album/library-album-discover");
+  const shown = await waitFor(page, `${trackRows} === 4`, 15_000);
+  const first = await page.evaluate(`return !${shelf};`);
+  const merged = await waitFor(page, shelf, 15_000);
+  await sleep(500);
+  const saved = await page.evaluate(`
+    const cached = await window.__TAURI_INTERNALS__.invoke(
+      "library_cache_read_section",
+      { scope: ${q(CACHE_SCOPE)}, section: ${q(section)} },
+    );
+    return Boolean(cached?.items?.[0]?.shelves);`);
+  check(
+    "a library album lists its songs before the catalog shelves arrive",
+    shown && first && merged && saved,
+    { shown, first, merged, saved },
+  );
+}
+
+// Failure modes: a detail page stays loading until its cache write ends.
+async function runSongsBeforeSave(page, check) {
+  await clearSection(page, "album:album-1");
+  await reloadApp(page);
+  try {
+    await page.evaluate(`
+      const real = window.fetch;
+      window.__ARLET_E2E_UNPATCH__ = () => { window.fetch = real; };
+      window.fetch = async (input, init) => {
+        const url = String(input?.url ?? input);
+        if (url.includes("library_cache_replace_section")) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          window.__ARLET_E2E_SAVE_RELEASED__ = true;
+        }
+        return real.call(window, input, init);
+      };
+      return true;`);
+    await open(page, "#/album/album-1");
+    const shown = await waitFor(page, `${trackRows} > 0`, 15_000);
+    const early = await page.evaluate(
+      "return window.__ARLET_E2E_SAVE_RELEASED__ !== true;",
+    );
+    const saved = await waitFor(
+      page,
+      "window.__ARLET_E2E_SAVE_RELEASED__ === true",
+      10_000,
+    );
+    check(
+      "a detail page lists its songs while they are still being saved",
+      shown && early && saved,
+      { shown, early, saved },
+    );
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_UNPATCH__?.();
+      delete window.__ARLET_E2E_UNPATCH__;
+      delete window.__ARLET_E2E_SAVE_RELEASED__;
+      return true;`);
+  }
+}
+
+// Failure modes: an artist page waits for every album page; a failed later
+// page saves a cut-off album list over the whole one.
+async function runArtistAlbumPages(page, check) {
+  const section = "artist:library-artist-views";
+  const secondPage = "/view/full-albums?offset=25";
+  await clearSection(page, section);
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [
+    { delayPaths: [secondPage], delayMs: 4000 },
+  ]);
+  await open(page, "#/artist/library-artist-views");
+  const first = await waitFor(page, `${albumCards} === 25`, 15_000);
+  const all = await waitFor(page, `${albumCards} === 30`, 15_000);
+  // The header and the thirty albums.
+  const saved = await waitCacheCount(page, section, 31);
+  check(
+    "an artist page shows its first albums before the rest arrive",
+    first && all && saved,
+    { first, all, saved },
+  );
+
+  await fixtureCall(page, "configure", [
+    { delayPaths: [], delayMs: 800, rejectPaths: [secondPage] },
+  ]);
+  const mark = await requestMark(page);
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Refresh this page"]')?.click(); return true;`,
+  );
+  const failed = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().requests.slice(${mark}).some((request) => request.path.includes(${q(secondPage)}) && request.error)`,
+    15_000,
+  );
+  await sleep(1500);
+  const cards = await page.evaluate(`return ${albumCards};`);
+  const cached = await cacheCount(page, section);
+  check(
+    "a failed later album page keeps every saved album",
+    failed && cards === 30 && cached === 31,
+    { failed, cards, cached },
+  );
+}
+
+// Failure modes: a saved album the catalog leaves out is missing from its
+// artist's page, or one the catalog lists is shown a second time.
+async function runOwnedAlbums(page, check) {
+  const saved = (id, title, extra = {}) => ({
+    id,
+    type: "library-albums",
+    title,
+    artistName: "Discovery Artist",
+    ...extra,
+  });
+  await replaceCache(page, "albums", [
+    saved("l.only", "Home Recordings"),
+    saved("l.same-title", "artist views album 1"),
+    saved("l.same-id", "Renamed", { catalogId: "artist-views-album-02" }),
+    saved("l.other", "Elsewhere", { artistName: "Someone Else" }),
+  ]);
+  await reloadApp(page);
+  await open(page, "#/artist/library-artist-views");
+  const listed = await waitFor(page, `${albumCards} === 30`, 15_000);
+  await sleep(500);
+  const titles = await page.evaluate(`
+    return [...document.querySelectorAll("#artist-library .library-card-copy strong")]
+      .map((node) => node.textContent.trim());`);
+  check(
+    "a library artist's page lists the saved albums the catalog leaves out",
+    listed && titles.join() === "Home Recordings",
+    { listed, titles },
+  );
+}
+
+// Failure modes: a long catalog playlist is read 100 songs at a time, or its
+// first page is large and slow; an artist's albums come 25 at a time.
+async function runPageSizes(page, check) {
+  const limitOf = (request) =>
+    Number(
+      new URLSearchParams(request.path.split("?")[1] ?? "").get("limit") ??
+        request.query?.limit,
+    );
+  await clearSection(page, "playlist:catalog:pl.catalog-fixture");
+  await reloadApp(page);
+  const mark = await requestMark(page);
+  await open(page, "#/playlist/pl.catalog-fixture?source=catalog");
+  const listed = await waitFor(page, `${trackRows} === 30`, 15_000);
+  const tracks = (
+    await requestsSince(page, mark, (request) =>
+      request.path.includes("pl.catalog-fixture/tracks"),
+    )
+  ).map((request) => ({
+    later: request.path.includes("offset="),
+    limit: limitOf(request),
+  }));
+  check(
+    "a catalog playlist's later track pages ask for 300 songs, not its first",
+    listed &&
+      tracks.some((request) => request.later) &&
+      tracks.every((request) => request.limit === (request.later ? 300 : 100)),
+    { listed, tracks },
+  );
+
+  await clearSection(page, "artist:library-artist-views");
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [{ rejectQueryKeys: ["views"] }]);
+  const albumsMark = await requestMark(page);
+  await open(page, "#/artist/library-artist-views");
+  const albums = await waitFor(page, `${albumCards} === 30`, 15_000);
+  const asked = (
+    await requestsSince(page, albumsMark, (request) =>
+      request.path.split("?")[0].endsWith("/artists/artist-views/albums"),
+    )
+  ).map(limitOf);
+  await fixtureCall(page, "configure", [{ rejectQueryKeys: [] }]);
+  check(
+    "an artist's albums relationship is read 100 at a time",
+    albums && asked.join() === "100",
+    { albums, asked },
+  );
+}
+
+/** The app's library database, beside the profile's settings folder. */
+const libraryDatabase = (dataDir) =>
+  path.join(dataDir, "..", "local", "arlet-library.db");
+
+// Failure modes: saving an unchanged list rewrites every item it holds.
+async function runUnchangedSave(page, check, { dataDir }) {
+  await clearSection(page, "albums");
+  await reloadApp(page);
+  await fixtureCall(page, "configure", [{ librarySize: REOPEN_LIBRARY }]);
+  await open(page, "#/library/albums");
+  const loaded = await waitCacheCount(page, "albums", 100);
+  await sleep(1000);
+  const since = Date.now();
+  await page.evaluate(
+    `document.querySelector('button[aria-label="Refresh library"]')?.click(); return true;`,
+  );
+  await sleep(3000);
+  const db = new DatabaseSync(libraryDatabase(dataDir), { readOnly: true });
+  let written;
+  try {
+    written = db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM music_pages
+             WHERE section = 'albums' AND updated_at >= ?1) AS pages,
+           (SELECT COUNT(*) FROM music_page_items i
+             JOIN music_resources r ON r.scope = i.scope
+               AND r.resource_type = i.resource_type
+               AND r.resource_id = i.resource_id
+             WHERE i.section = 'albums' AND r.updated_at >= ?1) AS items`,
+      )
+      .get(since);
+  } finally {
+    db.close();
+  }
+  check(
+    "saving an unchanged list again leaves its stored items alone",
+    loaded && written.pages === 1 && written.items === 0,
+    { loaded, ...written },
+  );
+}
+
+// Failure modes: paging stops at 50,000; the cache drops its first pages; a
+// sorted list is shown again for every page of it.
 async function runLargeLibrary(page, check) {
   const seed = Array.from({ length: 101 }, (_, index) => ({
     id: `lib-library-albums-${String(index).padStart(5, "0")}`,
@@ -1051,9 +1570,29 @@ async function runLargeLibrary(page, check) {
     seed,
     "/v1/me/library/albums?offset=101&limit=100",
   );
+  // A sort is what loads the rest of a list.
+  await page.evaluate(
+    `localStorage.setItem(${q(VIEW_KEY)}, ${q(JSON.stringify({ albums: { sort: "title-asc", favorites: false, content: "all" } }))}); return true;`,
+  );
   await reloadApp(page);
   await fixtureCall(page, "configure", [{ librarySize: LARGE_LIBRARY }]);
   await open(page, "#/library/albums");
+  // Past a thousand, the list is shown ten pages at a time.
+  const counts = await page.evaluate(`
+    const seen = new Set();
+    const deadline = Date.now() + 40_000;
+    while (Date.now() < deadline && seen.size < 6) {
+      const text = document.querySelector("[data-library-loading-all]")?.textContent ?? "";
+      const count = Number(/([0-9][0-9,.]*) loaded/.exec(text)?.[1]?.replace(/[,.]/g, ""));
+      if (count > 1000) seen.add(count);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return [...seen];`);
+  check(
+    "a long list loading for a sort is shown in batches of ten pages",
+    counts.length > 1 && counts.every((count) => count % 1000 === 0),
+    { counts },
+  );
   const complete = await waitCacheCount(
     page,
     "albums",
@@ -1061,6 +1600,7 @@ async function runLargeLibrary(page, check) {
     120_000,
     3000,
   );
+  await page.evaluate(`localStorage.removeItem(${q(VIEW_KEY)}); return true;`);
   const summary = await cacheSectionSummary(page, "albums");
   check(
     "a library over 50,000 loads and saves every page, first one included",
@@ -1694,7 +2234,51 @@ async function runSignedOutDetail(page, check) {
   }
 }
 
-export async function runLoaderRobustness({ page, check }) {
+/** Overwrites every page after the first, as a failing disk could. */
+function damageDatabase(file) {
+  // The log is folded in first, or its pages would stand in for the damaged ones.
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  const pageSize = Number(db.prepare("PRAGMA page_size").get().page_size);
+  db.close();
+  const bytes = fs.readFileSync(file);
+  bytes.fill(0xa5, pageSize);
+  fs.writeFileSync(file, bytes);
+  for (const suffix of ["-wal", "-shm"]) {
+    fs.rmSync(`${file}${suffix}`, { force: true });
+  }
+  return bytes.length > pageSize;
+}
+
+/**
+ * A library database damaged while Arlet is closed. Failure modes: the list
+ * never loads again; nothing is saved again; the new database is lost on the
+ * next launch. `launch(body)` starts Arlet connected on the fixture, runs
+ * `body(page)` and closes it.
+ */
+export async function runDamagedCache({ check, databasePath, launch }) {
+  const listed = async (page) => {
+    await fixtureCall(page, "configure", [{ librarySize: REOPEN_LIBRARY }]);
+    await open(page, "#/library/albums");
+    const shown = await waitFor(
+      page,
+      `document.querySelector(".content-scroll [data-context-id]")`,
+      30_000,
+    );
+    return shown && (await waitCacheCount(page, "albums", 100, 15_000));
+  };
+  const before = await launch(listed);
+  const damaged = damageDatabase(databasePath);
+  const after = await launch(listed);
+  const kept = await launch((page) => cacheCount(page, "albums"));
+  check(
+    "a damaged library database is replaced, and lasts another launch",
+    before && damaged && after && kept === 100,
+    { before, damaged, after, kept },
+  );
+}
+
+export async function runLoaderRobustness({ page, check, dataDir }) {
   try {
     await fixtureCall(page, "reset");
     await dismissToasts(page);
@@ -1732,7 +2316,9 @@ export async function runLoaderRobustness({ page, check }) {
       "a Play whose song lookup answers 503 twice starts on the retry",
     );
     for (const run of [
+      runPlaylistSavedRows,
       runSectionRefresh,
+      runListReopen,
       runLoadMoreDuringSave,
       runEmptiedPlaylist,
       runHomeRefresh,
@@ -1745,11 +2331,17 @@ export async function runLoaderRobustness({ page, check }) {
       runEmptySection,
       runShelfList,
       runSignedOutDetail,
+      runSongsBeforeShelves,
+      runSongsBeforeSave,
+      runArtistAlbumPages,
+      runOwnedAlbums,
+      runPageSizes,
+      runUnchangedSave,
       runLargeLibrary,
     ]) {
       await fixtureCall(page, "reset");
       await dismissToasts(page);
-      await run(page, check);
+      await run(page, check, { dataDir });
     }
   } finally {
     await fixtureCall(page, "reset");

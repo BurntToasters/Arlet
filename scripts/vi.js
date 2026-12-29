@@ -3,10 +3,11 @@
 // is original. Syncs the current branch to its upstream and installs deps.
 
 import { spawnSync } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import npmCli from "./npm-cli.cjs";
 import { assertCurrentBranchSafe } from "./branch-setup.js";
+import { isDirectExecution } from "./script-utils.js";
 
 function run(root, cmd, args) {
   console.log(`> ${cmd} ${args.join(" ")}`);
@@ -37,13 +38,7 @@ function runSetup(root) {
     `\n\x1b[32mVM Setup Complete. You are on branch ${branch}.\x1b[0m\n`,
   );
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   try {
     runSetup(root);

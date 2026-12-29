@@ -6,11 +6,7 @@ const path = require("node:path");
 // Release-only recovery switches. They are useful while repairing a beta
 // release, but they must never silently weaken a stable release. Keep this
 // list centralized so every release boundary applies the same policy.
-const STABLE_FORBIDDEN_ENV = [
-  "SKIP_WIN_CODESIGN",
-  "FORCE_UPLOAD",
-  "SKIP_RELEASE_MIRROR",
-];
+const STABLE_FORBIDDEN_ENV = ["SKIP_WIN_CODESIGN", "FORCE_UPLOAD"];
 
 // What Authenticode signing needs. Preflight and the build driver share this list so a
 // missing value is found before any build.
@@ -25,10 +21,11 @@ const WINDOWS_SIGNING_ENV = [
   "AZURE_ARTIFACT_SIGNING_PUBLISHER_DN",
 ];
 
-const STABLE_CANONICAL_ENV = {
-  GH_REPO_OWNER: "BurntToasters",
-  GH_REPO_NAME: "Arlet",
-};
+// Every release script reads and writes this repository only.
+const RELEASE_REPOSITORY = Object.freeze({
+  owner: "BurntToasters",
+  name: "Arlet",
+});
 
 function isExplicitTruthy(value) {
   return /^(1|true|yes|on)$/i.test(String(value || "").trim());
@@ -62,21 +59,11 @@ function assertStableReleaseOverridesAllowed(
     );
   }
 
-  const mismatches = [];
-  for (const [name, canonical] of Object.entries(STABLE_CANONICAL_ENV)) {
-    const value = String(env[name] || "").trim();
-    if (value && value !== canonical) mismatches.push(`${name}="${value}"`);
-  }
   const liveBaseUrl = String(env.UPDATER_LIVE_BASE_URL || "").trim();
-  if (liveBaseUrl) {
-    const canonical = `https://github.com/${STABLE_CANONICAL_ENV.GH_REPO_OWNER}/${STABLE_CANONICAL_ENV.GH_REPO_NAME}/releases/latest/download`;
-    if (liveBaseUrl.replace(/\/+$/, "") !== canonical) {
-      mismatches.push(`UPDATER_LIVE_BASE_URL="${liveBaseUrl}"`);
-    }
-  }
-  if (mismatches.length > 0) {
+  const canonical = `https://github.com/${RELEASE_REPOSITORY.owner}/${RELEASE_REPOSITORY.name}/releases/latest/download`;
+  if (liveBaseUrl && liveBaseUrl.replace(/\/+$/, "") !== canonical) {
     throw new Error(
-      `Stable release ${version} refuses non-canonical GitHub targets: ${mismatches.join(", ")}.`,
+      `Stable release ${version} refuses a non-canonical updater feed: UPDATER_LIVE_BASE_URL="${liveBaseUrl}".`,
     );
   }
 }
@@ -139,7 +126,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  STABLE_CANONICAL_ENV,
+  RELEASE_REPOSITORY,
   STABLE_FORBIDDEN_ENV,
   WINDOWS_SIGNING_ENV,
   assertStableReleaseOverridesAllowed,

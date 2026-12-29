@@ -6,13 +6,14 @@
 // the AFTER_PACK_LOC archive dir (outside the repo) with per-file hash
 // verification, because `release:finalize` then resets the checkout.
 // Stable releases require the mirror; beta releases skip it by default
-// (OVERRIDE_BETA_MIRROR_SKIP=1 forces it, SKIP_RELEASE_MIRROR=1 skips all).
+// (OVERRIDE_BETA_MIRROR_SKIP=1 forces it).
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
+import { sha256File } from "./script-utils.js";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 export const REPOSITORY_ROOT = path.resolve(scriptDir, "..");
@@ -20,24 +21,6 @@ export const RELEASE_DIR = path.join(REPOSITORY_ROOT, "release");
 
 // Machine-local markers; never mirrored, never shipped.
 export const BUILD_ONLY_FILES = [".build-session.json"];
-
-const HASH_BUFFER_BYTES = 1024 * 1024;
-
-export function sha256File(filePath) {
-  const hash = crypto.createHash("sha256");
-  const buffer = Buffer.allocUnsafe(HASH_BUFFER_BYTES);
-  const fd = fs.openSync(filePath, "r");
-  try {
-    let bytesRead;
-    do {
-      bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (bytesRead > 0) hash.update(buffer.subarray(0, bytesRead));
-    } while (bytesRead > 0);
-  } finally {
-    fs.closeSync(fd);
-  }
-  return hash.digest("hex");
-}
 
 export function removePath(targetPath) {
   fs.rmSync(targetPath, {
@@ -76,12 +59,6 @@ export function readPackageVersion(repositoryRoot = REPOSITORY_ROOT) {
 export function shouldSkipBetaMirror(env = process.env, version) {
   if (!isBetaReleaseVersion(version)) return false;
   return String(env.OVERRIDE_BETA_MIRROR_SKIP ?? "").trim() !== "1";
-}
-
-export function allowSkipMirror(env = process.env) {
-  return /^(1|true|yes|on)$/i.test(
-    String(env.SKIP_RELEASE_MIRROR ?? "").trim(),
-  );
 }
 
 export function pathsEqual(left, right, platform = process.platform) {

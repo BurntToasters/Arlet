@@ -11,6 +11,7 @@ import { loadSongInfo } from "../musickit/song-info.ts";
 import { safeNextPath } from "../musickit/response.ts";
 import type { CuratorKind } from "../routing/router.ts";
 import {
+  bumpCuratorRevision,
   getState,
   setActivityState,
   setRecordLabelState,
@@ -23,14 +24,44 @@ import type {
   Track,
 } from "../domain/music.ts";
 import { safeErrorMessage } from "./controller-support.ts";
+import { STALE_AFTER_MS } from "./library-loader-helpers.ts";
 
 /** Loaded label, activity, and curator pages kept so Back shows them at once. */
 const KEPT_PAGES = 6;
 const INTERRUPTED_MESSAGE = "A sign-in interrupted this page. Try again.";
 
 interface LoadOptions {
-  /** Read Apple again instead of showing the kept page. */
+  /** Read Apple again. A page already shown stays until the answer is in. */
   refresh?: boolean;
+}
+
+interface KeptPage {
+  page: unknown;
+  readAt: number;
+  /** IDs of the curator playlists that "Load more" added to the first page. */
+  added?: ReadonlySet<string>;
+}
+
+const isOld = (entry: KeptPage): boolean =>
+  Date.now() - entry.readAt >= STALE_AFTER_MS;
+
+/** A curator page read again, with the further playlists already loaded. */
+function withAdded(
+  fresh: CuratorPage,
+  old: CuratorPage,
+  added: ReadonlySet<string>,
+): CuratorPage {
+  const seen = new Set(fresh.playlists.map((playlist) => playlist.id));
+  return {
+    ...fresh,
+    playlists: [
+      ...fresh.playlists,
+      ...old.playlists.filter(
+        (playlist) => added.has(playlist.id) && !seen.has(playlist.id),
+      ),
+    ],
+    next: old.next,
+  };
 }
 
 /**
@@ -58,66 +89,101 @@ export function createCatalogLoaders(deps: {
   let songInfoRequestId = 0;
 
   // Oldest first. Kept in memory only, and for one account.
-  const kept = new Map<string, unknown>();
+  const kept = new Map<string, KeptPage>();
   let keptAccount = 0;
-  const pages = (): Map<string, unknown> => {
+  const pages = (): Map<string, KeptPage> => {
     if (keptAccount !== accountGeneration()) {
       kept.clear();
       keptAccount = accountGeneration();
     }
     return kept;
   };
-  const keep = (key: string, page: unknown): void => {
+  /** Stores an entry as the newest one. */
+  const store = (key: string, entry: KeptPage): void => {
     const held = pages();
     held.delete(key);
-    held.set(key, page);
+    held.set(key, entry);
     for (const oldest of held.keys()) {
       if (held.size <= KEPT_PAGES) break;
       held.delete(oldest);
     }
   };
-  const keptPage = <T>(key: string, options: LoadOptions): T | undefined => {
-    const held = pages();
-    if (options.refresh) held.delete(key);
-    const page = held.get(key) as T | undefined;
-    if (page) keep(key, page);
-    return page;
+  const keep = (key: string, page: unknown): void => {
+    store(key, { page, readAt: Date.now() });
+  };
+  const keptEntry = (key: string): KeptPage | undefined => {
+    const entry = pages().get(key);
+    if (entry) store(key, entry);
+    return entry;
   };
   /** Adds a further page to the kept curator whose cursor asked for it. */
   const extendKeptCurator = (
     cursor: string,
     more: CuratorPlaylistsPage,
   ): void => {
-    for (const [key, value] of pages()) {
-      const page = value as CuratorPage;
+    for (const [key, entry] of pages()) {
+      const page = entry.page as CuratorPage;
       if (!key.startsWith("curator:") || page.next !== cursor) continue;
       const seen = new Set(page.playlists.map((playlist) => playlist.id));
+      const extra = more.playlists.filter((playlist) => !seen.has(playlist.id));
       // A new object: the open view still adds its own copy to the old one.
-      keep(key, {
-        ...page,
-        playlists: [
-          ...page.playlists,
-          ...more.playlists.filter((playlist) => !seen.has(playlist.id)),
-        ],
-        next: more.next,
+      store(key, {
+        readAt: entry.readAt,
+        added: new Set([
+          ...(entry.added ?? []),
+          ...extra.map((playlist) => playlist.id),
+        ]),
+        page: {
+          ...page,
+          playlists: [...page.playlists, ...extra],
+          next: more.next,
+        },
       });
       return;
     }
   };
 
+  const rereading = new Set<string>();
+  /** Reads an old kept curator again behind the copy already on screen. */
+  const rereadCurator = async (
+    id: string,
+    kind: CuratorKind,
+    key: string,
+  ): Promise<void> => {
+    const before = pages().get(key);
+    if (!before || rereading.has(key)) return;
+    rereading.add(key);
+    try {
+      const page = await loadCuratorPage(requireMusic(), id, kind);
+      // Dropped when the kept copy changed meanwhile, as by "Load more".
+      if (page.partial || pages().get(key) !== before) return;
+      store(key, {
+        readAt: Date.now(),
+        added: before.added,
+        page: before.added
+          ? withAdded(page, before.page as CuratorPage, before.added)
+          : page,
+      });
+      bumpCuratorRevision();
+    } catch {
+      // The kept page stays, and the next visit tries again.
+    } finally {
+      rereading.delete(key);
+    }
+  };
+
   return {
-    /** Drops every kept page; for an explicit refresh. */
-    forgetPages(): void {
-      kept.clear();
-    },
     async loadCurator(
       id: string,
       kind: CuratorKind,
       options: LoadOptions = {},
     ): Promise<CuratorPage> {
       const key = `curator:${kind}:${id}`;
-      const held = keptPage<CuratorPage>(key, options);
-      if (held) return held;
+      const held = keptEntry(key);
+      if (held && !options.refresh) {
+        if (isOld(held)) void rereadCurator(id, kind, key);
+        return held.page as CuratorPage;
+      }
       const account = accountGeneration();
       const page = await loadCuratorPage(requireMusic(), id, kind);
       if (!page.partial && account === accountGeneration()) keep(key, page);
@@ -158,12 +224,20 @@ export function createCatalogLoaders(deps: {
         }
       };
       const key = `label:${id}`;
-      const held = keptPage<RecordLabel>(key, options);
-      if (held) {
-        setRecordLabelState({ status: "success", id, page: held });
-        return held;
-      }
-      setRecordLabelState({ status: "loading", id });
+      const held = keptEntry(key);
+      const shown = getState().recordLabel;
+      // What stays on screen while Apple is read.
+      const visible =
+        (held?.page as RecordLabel | undefined) ??
+        (shown.id === id && shown.status === "success"
+          ? shown.page
+          : undefined);
+      setRecordLabelState(
+        visible
+          ? { status: "success", id, page: visible }
+          : { status: "loading", id },
+      );
+      if (held && !options.refresh && !isOld(held)) return visible;
       try {
         const page = await loadRecordLabel(requireMusic(), id);
         if (!current()) return settleDropped();
@@ -172,11 +246,13 @@ export function createCatalogLoaders(deps: {
         return page;
       } catch (error) {
         if (!current()) return settleDropped();
-        setRecordLabelState({
-          status: "error",
-          id,
-          error: safeErrorMessage(error),
-        });
+        if (!visible) {
+          setRecordLabelState({
+            status: "error",
+            id,
+            error: safeErrorMessage(error),
+          });
+        }
         throw error;
       }
     },
@@ -197,25 +273,36 @@ export function createCatalogLoaders(deps: {
         }
       };
       const key = `activity:${id}`;
-      const held = keptPage<Activity>(key, options);
-      if (held) {
-        setActivityState({ status: "success", id, page: held });
-        return held;
-      }
-      setActivityState({ status: "loading", id });
+      const held = keptEntry(key);
+      const shown = getState().activity;
+      const visible =
+        (held?.page as Activity | undefined) ??
+        (shown.id === id && shown.status === "success"
+          ? shown.page
+          : undefined);
+      setActivityState(
+        visible
+          ? { status: "success", id, page: visible }
+          : { status: "loading", id },
+      );
+      if (held && !options.refresh && !isOld(held)) return visible;
       try {
         const page = await loadActivity(requireMusic(), id);
         if (!current()) return settleDropped();
+        // A page with lookups missing never replaces a whole one.
+        if (page.partial && held) return visible;
         if (!page.partial) keep(key, page);
         setActivityState({ status: "success", id, page });
         return page;
       } catch (error) {
         if (!current()) return settleDropped();
-        setActivityState({
-          status: "error",
-          id,
-          error: safeErrorMessage(error),
-        });
+        if (!visible) {
+          setActivityState({
+            status: "error",
+            id,
+            error: safeErrorMessage(error),
+          });
+        }
         throw error;
       }
     },

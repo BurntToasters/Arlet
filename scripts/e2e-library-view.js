@@ -51,10 +51,13 @@
 //    no retry.
 // 21. Load more drops focus while busy, or leaves it on no card in view.
 // 22. A playlist's Refresh button wraps to a row of its own at 1000 px.
+// 23. The saved library stays hidden while MusicKit starts, is shown as
+//     offline then, or stays on screen when the start ends signed out.
 
 import fs from "node:fs";
 import path from "node:path";
 import { fixtureCall, sleep, waitFor } from "./e2e-helpers.js";
+import { reloadHeld } from "./e2e-account-session.js";
 
 const STORAGE_KEY = "arlet.library.view.v1";
 const LIBRARY_CACHE_SCOPE = "current-account";
@@ -244,10 +247,17 @@ function compareAdded(a, b, direction) {
   return direction === "desc" ? b.added - a.added : a.added - b.added;
 }
 
+// Apple sorts past leading quotes and articles; the whole title breaks a tie.
+const sortName = (title) =>
+  title.replace(/^["'“‘\s]*(?:(?:the|an|a)\s+(?=\S))?["'“‘]*/iu, "") || title;
+const compareTitles = (a, b) =>
+  COLLATOR.compare(sortName(a.title), sortName(b.title)) ||
+  COLLATOR.compare(a.title, b.title);
+
 const COMPARE = {
   default: () => 0,
-  "title-asc": (a, b) => COLLATOR.compare(a.title, b.title),
-  "title-desc": (a, b) => COLLATOR.compare(b.title, a.title),
+  "title-asc": compareTitles,
+  "title-desc": (a, b) => compareTitles(b, a),
   "added-desc": (a, b) => compareAdded(a, b, "desc"),
   "added-asc": (a, b) => compareAdded(a, b, "asc"),
 };
@@ -268,13 +278,16 @@ const fold = (value) =>
     .toLowerCase();
 
 function filtered(section, items, controls) {
-  const needle = fold(controls.text ?? "");
+  const words = fold(controls.text ?? "")
+    .split(/\s+/u)
+    .filter(Boolean);
   const favorites = favoriteIds(section);
   return items.filter((item) => {
     if (
-      needle &&
-      ![item.title, item.artist, item.album].some((value) =>
-        fold(value).includes(needle),
+      !words.every((word) =>
+        [item.title, item.artist, item.album].some((value) =>
+          fold(value).includes(word),
+        ),
       )
     ) {
       return false;
@@ -719,6 +732,32 @@ async function checkFolders(page, record) {
     { folders: refreshed.folders, cached: refreshed.cached },
   );
 
+  // A playlist's own page saves the same playlist with fewer fields.
+  await page.evaluate(`location.hash = "#/playlist/lv-pl-01"; return true;`);
+  await waitFor(
+    page,
+    "document.querySelector('.library-track-list [data-context-id]')",
+    15_000,
+  );
+  await sleep(1000);
+  const parent = await page.evaluate(`
+    const cached = await window.__TAURI_INTERNALS__.invoke(
+      "library_cache_read_section",
+      { scope: ${q(LIBRARY_CACHE_SCOPE)}, section: ${q(FOLDER_CACHE_SECTION)} },
+    );
+    return cached?.items?.find((item) => item.id === "lv-pl-01")?.parentId ?? null;`);
+  record(
+    "opening a playlist keeps it in its folder in the saved tree",
+    parent === FOLDER_ID,
+    { parent },
+  );
+  await openSection(page, "playlists");
+  await waitFor(
+    page,
+    "document.querySelector('.playlist-folder-heading')",
+    15_000,
+  );
+
   // Twice: a read answered 500 is sent once more.
   await fixtureCall(page, "configure", [
     {
@@ -803,9 +842,116 @@ async function checkFolders(page, record) {
     found,
   );
   await applyControls(page, {});
+
+  const article = await page.evaluate(`
+    const response = await window.MusicKit.getInstance().api.music(
+      "/v1/me/library/playlists", undefined,
+      { fetchOptions: { method: "POST",
+        body: JSON.stringify({ attributes: { name: "The Aardvark" } }) } });
+    return response.data.data[0].id;`);
+  await refreshAndSettle(page);
+  await applyControls(page, { sort: "title-asc" });
+  await sleep(300);
+  const sorted = (await readView(page, "playlists")).items.filter(
+    (item) => item.kind !== "folder" && !item.folder,
+  );
+  record(
+    "a title sort passes over a leading The (The Aardvark comes first)",
+    sorted[0]?.id === article,
+    { article, first: sorted.slice(0, 3).map((item) => item.id) },
+  );
+  await applyControls(page, {});
+
+  // A start with the tree just saved shows it without asking Apple again.
+  await refreshAndSettle(page);
+  await reloadApp(page);
+  await startFixture(page);
+  const treeMark = (await snapshot(page)).requests.length;
+  await openSection(page, "playlists");
+  const kept = await waitFor(
+    page,
+    `document.querySelectorAll('.playlist-folder-content [data-context-id]').length >= ${FOLDER_MEMBERS.length}`,
+    10_000,
+  );
+  await page.evaluate(`location.hash = "#/settings"; return true;`);
+  await sleep(200);
+  await openSection(page, "playlists");
+  await sleep(1500);
+  const asked = (await snapshot(page)).requests
+    .slice(treeMark)
+    .filter((request) => request.path.includes("playlist-folder"));
+  record(
+    "a tree saved just now opens in its folders without being read again",
+    kept && asked.length === 0,
+    { kept, asked: asked.map((request) => request.path) },
+  );
   // Later checks count the seeded playlists only.
   await clearCachedSection(page, "playlists");
   await clearCachedSection(page, FOLDER_CACHE_SECTION);
+}
+
+/** What the albums page holds while, or after, MusicKit starts. */
+const savedCopyState = (page) =>
+  page.evaluate(`return {
+    rows: document.querySelectorAll(${q(`${ROOTS.albums} [data-context-id]`)}).length,
+    offlineBanner: Boolean(document.querySelector(".offline-banner")),
+    refreshOff: document.querySelector('button[aria-label="Refresh library"]')?.disabled ?? null,
+    signIn: document.body.textContent.includes("Sign in to view your library"),
+  };`);
+
+const savedRows = `document.querySelector(${q(`${ROOTS.albums} [data-context-id]`)})`;
+const connected = `document.querySelector(".titlebar-status")?.textContent.includes("Connected")`;
+
+async function checkSavedCopyAtStart(page, record) {
+  const options = { librarySize: ALBUM_COUNT, libraryView: true };
+  const openHeld = async (extra) => {
+    await page.evaluate(`location.hash = "#/home"; return true;`);
+    const held = await reloadHeld(page, { ...options, ...extra });
+    await page.evaluate(`location.hash = "#/library/albums"; return true;`);
+    const shown = await waitFor(page, savedRows, 8_000);
+    return { held, shown, state: await savedCopyState(page) };
+  };
+
+  // A favorites or content filter would need answers Apple has not given yet.
+  await page.evaluate(
+    `localStorage.removeItem(${q(STORAGE_KEY)}); return true;`,
+  );
+  await openSection(page, "albums");
+  await waitFor(page, savedRows, 15_000);
+  await sleep(1000);
+  const starting = await openHeld({});
+  record(
+    "the saved library is shown for reading while MusicKit starts, not as offline",
+    starting.held &&
+      starting.shown &&
+      !starting.state.offlineBanner &&
+      starting.state.refreshOff === true,
+    starting,
+  );
+  await page.evaluate("window.__ARLET_E2E_START__?.run(); return true;");
+  const ready = await waitFor(
+    page,
+    `${connected} && ${savedRows} && document.querySelector('button[aria-label="Refresh library"]')?.disabled === false`,
+    20_000,
+  );
+  record("the saved library stays and unlocks once MusicKit is ready", ready, {
+    ready,
+    state: await savedCopyState(page),
+  });
+
+  const signedOut = await openHeld({ startUnauthorized: true });
+  await page.evaluate("window.__ARLET_E2E_START__?.run(); return true;");
+  const dropped = await waitFor(
+    page,
+    `!${savedRows} && document.body.textContent.includes("Sign in to view your library")`,
+    20_000,
+  );
+  record(
+    "the saved library is dropped when MusicKit starts signed out",
+    signedOut.shown && dropped,
+    { signedOut, dropped, state: await savedCopyState(page) },
+  );
+  await reloadApp(page);
 }
 
 /** Library view: sort, text, favorites and content on the four sections, with auto-load. */
@@ -1136,6 +1282,15 @@ export async function runLibraryView({ page, check, artifactDir }) {
         orchard.expected.includes(songId(100)),
       orchard.summary,
     );
+    const words = await expectView(page, "songs", {
+      sort: "default",
+      text: "holt song",
+    });
+    record(
+      "songs text filter takes each word from any field (artist and title)",
+      words.ok && words.expected.length > 0,
+      words.summary,
+    );
     await applyControls(page, {});
 
     // Playlists: folder layout under each sort and filter.
@@ -1445,6 +1600,56 @@ export async function runLibraryView({ page, check, artifactDir }) {
       },
     );
 
+    // Apple sends no added date for these songs.
+    await clearCachedSection(page, "songs");
+    await reloadApp(page);
+    await startFixture(page);
+    await page.evaluate(`
+      const api = window.MusicKit.getInstance().api;
+      const real = api.music;
+      api.music = async (path, query, options) => {
+        const response = await real.call(api, path, query, options);
+        const data = response?.data?.data;
+        if (!data || String(path).split("?")[0] !== "/v1/me/library/songs") {
+          return response;
+        }
+        return {
+          ...response,
+          data: {
+            ...response.data,
+            data: data.map((item) => {
+              const { dateAdded, ...attributes } = item.attributes ?? {};
+              return { ...item, attributes };
+            }),
+          },
+        };
+      };
+      return true;`);
+    await openSection(page, "songs");
+    await waitFor(
+      page,
+      "document.querySelector('.library-track-list [data-context-id]')",
+      15_000,
+    );
+    await sleep(500);
+    const undated = await page.evaluate(`
+      const select = document.querySelector("select[data-library-sort]");
+      return {
+        options: [...(select?.options ?? [])].map((option) => option.value),
+        value: select?.value ?? null,
+      };`);
+    const kept = JSON.parse((await readStorage(page)) ?? "null")?.songs?.sort;
+    record(
+      "songs without an added date offer no added sorts and keep the saved one",
+      sameList(undated.options, ["default", "title-asc", "title-desc"]) &&
+        undated.value === "default" &&
+        kept === "added-desc",
+      { ...undated, kept },
+    );
+    await clearCachedSection(page, "songs");
+    await reloadApp(page);
+    await startFixture(page);
+
     for (const hash of ["#/library/recent", "#/library/history"]) {
       await page.evaluate(`location.hash = ${q(hash)}; return true;`);
       await waitFor(
@@ -1543,6 +1748,8 @@ export async function runLibraryView({ page, check, artifactDir }) {
         topAfterUpdate,
       },
     );
+
+    await checkSavedCopyAtStart(page, record);
   } finally {
     await page.evaluate(
       `localStorage.removeItem(${q(STORAGE_KEY)}); return true;`,

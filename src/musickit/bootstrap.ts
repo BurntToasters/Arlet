@@ -2,6 +2,7 @@ import {
   createNativeTokenProvider,
   type DeveloperTokenProvider,
 } from "./token.ts";
+import { recordPlaybackLog } from "./errors.ts";
 
 export const MUSICKIT_SCRIPT_URL =
   "https://js-cdn.music.apple.com/musickit/v3/musickit.js";
@@ -59,10 +60,18 @@ export async function waitForMusicKit(timeoutMs = 10000): Promise<void> {
   });
 }
 
+let configuredToken: string | undefined;
+
+/** The developer token MusicKit was configured with in this document. */
+export function configuredDeveloperToken(): string | undefined {
+  return configuredToken;
+}
+
 export function configureMusicKit(
   developerToken: string,
 ): MusicKit.MusicKitInstance {
-  return window.MusicKit.configure({
+  configuredToken = developerToken;
+  const config = {
     developerToken,
     app: {
       name: "Arlet",
@@ -70,7 +79,10 @@ export function configureMusicKit(
     },
     // Errors reach the UI through events; MusicKit's own dialog shows raw codes.
     suppressErrorDialog: true,
-  });
+    // The only report of the failures MusicKit hides.
+    logHandler: recordPlaybackLog,
+  };
+  return window.MusicKit.configure(config);
 }
 
 export async function initializeMusicKit(

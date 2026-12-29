@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDirectExecution } from "./script-utils.js";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 export const repoRoot = path.resolve(scriptDir, "..");
@@ -204,12 +205,7 @@ export function runPhase0Preflight(options = {}) {
   return { env, report };
 }
 
-function isMain() {
-  const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
-  return entry === fileURLToPath(import.meta.url);
-}
-
-if (isMain()) {
+if (isDirectExecution(import.meta.url)) {
   const requireToken = process.argv.includes("--require-token");
   try {
     const { report } = runPhase0Preflight({ requireToken });

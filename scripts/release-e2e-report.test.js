@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   DEFAULT_MAX_AGE_MS,
+  skippedCheckNames,
   validateReleaseE2eReport,
   verifyReleaseE2eReport,
 } from "./release-e2e-report.js";
@@ -22,6 +23,11 @@ import { SCENARIO_NAMES } from "./e2e-scenario-names.js";
 // - timestamps must prove a completed run built before the run and within the proof lifetime;
 // - after an SSH-deferred quality proof, only a later complete passing desktop report may pass;
 // - when multiple full reports exist for the release commit, the newest one governs.
+// Skipped checks:
+// - a skipped check that had to run must not authorize publication;
+// - a skip without the runner's mark (only a reason in its detail) must still count;
+// - a skip that only spared the owner's clipboard is accepted and named;
+// - a boolean "skipped" in a detail (a skipped song) is not a skipped check.
 
 const now = Date.parse("2026-11-27T12:00:00.000Z");
 const commit = "a".repeat(40);
@@ -318,6 +324,37 @@ test("release E2E verifier rejects missing or malformed report artifacts", () =>
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("release E2E report refuses a skipped check that had to run, and names it", () => {
+  const skips = [
+    { name: "launch checks", passed: true, skipped: true },
+    { name: "unmarked skip", passed: true, detail: { skipped: "no desktop" } },
+  ];
+  for (const skip of skips) {
+    const checks = [...e2eReport().checks, skip];
+    assert.throws(
+      () => validateReleaseE2eReport(e2eReport({ checks }), commit, { now }),
+      new RegExp(`skipped.*${skip.name}`, "i"),
+      skip.name,
+    );
+  }
+});
+
+test("release E2E report accepts and names a skip that spared the clipboard", () => {
+  const name = "the copy-link click is skipped to keep the clipboard";
+  const checks = [
+    ...e2eReport().checks,
+    { name, passed: true, skipped: true, detail: { skipped: "an image" } },
+    {
+      name: "Ctrl+Right skips the song",
+      passed: true,
+      detail: { skipped: true },
+    },
+  ];
+  const report = e2eReport({ checks });
+  validateReleaseE2eReport(report, commit, { now });
+  assert.deepEqual(skippedCheckNames(report), [name]);
 });
 
 test("native E2E runner validates the shared scenario list and records completion", () => {

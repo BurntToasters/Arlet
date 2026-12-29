@@ -8,11 +8,12 @@
 
 import { execFileSync } from "node:child_process";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   isIgnorableReleaseDirtyPath,
   porcelainPaths,
 } from "./release-session.js";
+import { isDirectExecution } from "./script-utils.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -61,10 +62,7 @@ function main() {
   console.log("finalize-reset: checkout reset to the released commit.");
 }
 
-if (
-  process.argv[1] &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
-) {
+if (isDirectExecution(import.meta.url)) {
   try {
     main();
   } catch (error) {

@@ -11,14 +11,9 @@ const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const TITLE =
   'document.querySelector(".player-bar .player-track-copy strong")?.textContent';
 const ALBUM_IDS = ["album-a", "album-b", "album-c", "album-d"];
-const PLAYLIST_IDS = [
-  "song-a",
-  "song-duplicate",
-  "song-c",
-  "song-duplicate",
-  "song-e",
-  "song-f",
-];
+// What MusicKit queues for the playlist: one copy of the repeated ID, at its
+// last occurrence.
+const PLAYLIST_IDS = ["song-a", "song-c", "song-duplicate", "song-e", "song-f"];
 const q = (value) => JSON.stringify(value);
 const sameIds = (actual, expected) =>
   JSON.stringify(actual ?? []) === JSON.stringify(expected);
@@ -492,6 +487,9 @@ async function parkedShuffle(page, check) {
 
     await playBigFromFirstRow(page);
     await handOff(page);
+    // The handoff minute is shortened here, and live MusicKit ignores a play()
+    // within 250 ms of the one before.
+    await sleep(400);
     await clickLabelled(page, "Toggle shuffle");
     const pressed = await waitFor(
       page,
@@ -616,6 +614,7 @@ async function shuffleRebuild(page, check, turnOff) {
   );
   const beforeEdit = await state(page);
   await openQueueDrawer(page);
+  // Six rows: turning Shuffle on queues the repeated song's other copy again.
   const queueDrawerReady = await waitFor(
     page,
     'document.querySelectorAll(".queue-drawer .queue-list > li").length === 6',
@@ -696,10 +695,10 @@ async function shuffleRebuild(page, check, turnOff) {
       ? "an explicit Shuffle off after a newer Play survives an older rejected queue edit"
       : "a rejected queue rebuild retains Shuffle and a newer Play's whole small album",
     {
-      sixSongPlaylistStarted:
+      playlistStarted:
         initial.accepted &&
         initial.state.activeId === "song-a" &&
-        JSON.stringify(initial.state.queueIds) === JSON.stringify(PLAYLIST_IDS),
+        sameIds(initial.state.queueIds, PLAYLIST_IDS),
       shuffleWasOnBeforeEdit: shuffleTurnedOn && beforeEdit.shuffle,
       rebuildTierEnabled: beforeEdit.queueEdit?.native === false,
       editWasHeld: installed && heldEdit.held,
@@ -1257,6 +1256,84 @@ function writeObservations(artifactDir, results) {
   );
 }
 
+/** MusicKit never finishes starting; update checks are counted, not sent. */
+const STALLED_START_SCRIPT = `(() => {
+  const musicKit = window.MusicKit;
+  if (musicKit) musicKit.configure = () => new Promise(() => {});
+  window.__ARLET_E2E_UPDATE_CHECKS__ = 0;
+  const native = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    let command = "";
+    try {
+      const url = new URL(String(input?.url ?? input));
+      if (url.hostname === "ipc.localhost") command = decodeURIComponent(url.pathname.slice(1));
+    } catch {}
+    if (command !== "plugin:updater|check") return native(input, init);
+    window.__ARLET_E2E_UPDATE_CHECKS__ += 1;
+    return Promise.resolve(new Response("null", {
+      headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+    }));
+  };
+})();`;
+
+const STARTUP_CHECK_BOX = `[...document.querySelectorAll("label.settings-toggle-field")].find((node) => node.textContent.includes("Check for updates on startup"))?.querySelector("input")`;
+
+/** Reloads into a stalled start and opens Settings. */
+async function openStalledSettings(page) {
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1000);
+  const stalled = await waitFor(
+    page,
+    `typeof window.__ARLET_E2E_UPDATE_CHECKS__ === "number" && document.querySelector(".app-shell .player-bar")`,
+    30_000,
+  );
+  await page.evaluate('location.hash = "#/settings"; return true;');
+  const ready = await waitFor(page, STARTUP_CHECK_BOX, 10_000);
+  return stalled && ready;
+}
+
+/** Sets the startup check; a run starts with it off to stay off the feed. */
+async function setStartupCheck(page, on) {
+  await page.evaluate(`
+    const box = ${STARTUP_CHECK_BOX};
+    if (box && box.checked !== ${on}) box.click();
+    return true;`);
+  await sleep(1500);
+}
+
+/* A start that hangs may be what an update fixes, so updates are still checked. */
+async function updateCheckWithStalledStart(page, check) {
+  const script = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: STALLED_START_SCRIPT,
+  });
+  try {
+    const prepared = await openStalledSettings(page);
+    await setStartupCheck(page, true);
+    const reloaded = await openStalledSettings(page);
+    const checked = await waitFor(
+      page,
+      "window.__ARLET_E2E_UPDATE_CHECKS__ > 0",
+      25_000,
+    );
+    const status = await page.evaluate(
+      'return document.querySelector(".titlebar-status")?.textContent.trim() ?? null;',
+    );
+    gatedCheck(
+      check,
+      "updates are checked although MusicKit never finishes starting",
+      { prepared, reloaded },
+      checked,
+      { checked, status },
+    );
+    await setStartupCheck(page, false);
+    return { prepared, reloaded, checked, status };
+  } finally {
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+      identifier: script.identifier,
+    });
+  }
+}
+
 export async function runHandoffSettingsRegressions({
   page,
   check,
@@ -1270,6 +1347,7 @@ export async function runHandoffSettingsRegressions({
     ["shuffle-rebuild-retains-mode", (p, c) => shuffleRebuild(p, c, false)],
     ["shuffle-explicit-off-wins", (p, c) => shuffleRebuild(p, c, true)],
     ["parked-shuffle", (p, c) => parkedShuffle(p, c)],
+    ["update-check-stalled-start", (p, c) => updateCheckWithStalledStart(p, c)],
     [
       "settings-missing-primary",
       (p, c) =>

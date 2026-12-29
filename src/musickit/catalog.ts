@@ -11,12 +11,11 @@ import { asRecord, dataArray, resultsOf } from "./response.ts";
 import {
   normalizeAlbumResource,
   normalizeArtistResource,
-  normalizeCatalogSong,
   normalizePlaylistResource,
   artworkFromUnknown,
   normalizeTrackResource,
+  plainTextFromHtml,
   type AppleMusicResource,
-  type CatalogSongResource,
 } from "./normalize.ts";
 
 export interface SearchResourceGroups {
@@ -108,11 +107,20 @@ export type MusicKitMusicRequest = (
   options?: Record<string, unknown>,
 ) => Promise<unknown>;
 
+/** The request options that let `signal` stop a read, when there is one. */
+export function abortable(
+  signal: AbortSignal | undefined,
+): [] | [Record<string, unknown>] {
+  return signal ? [{ fetchOptions: { signal } }] : [];
+}
+
 /** Backoff for HTTP 429 on reads; Retry-After wins, capped at 10 s. */
 export const RATE_LIMIT_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 const MAX_RETRY_AFTER_MS = 10_000;
 /** Pause before the one retry of a read that hit a 5xx or a lost connection. */
 const TRANSIENT_RETRY_DELAY_MS = 500;
+/** How long a failed language lookup is left alone. */
+const LANGUAGE_RETRY_COOLDOWN_MS = 60_000;
 
 export interface MusicRequestOptions {
   sleep?: (ms: number) => Promise<void>;
@@ -195,18 +203,30 @@ function pickLanguage(
 }
 
 /**
- * The reads Apple takes `l` on: the catalog, and Home recommendations among
- * the user's own. Writes never carry it.
+ * Reads that carry `l`: the catalog, and the user's recommendations, recently
+ * played, heavy rotation and Replay. Library reads go without it, because
+ * their names are cached. Writes never carry it.
  */
 const isLocalizedPath = (path: string): boolean =>
   path.startsWith("/v1/catalog/") ||
-  /^\/v1\/me\/recommendations(?:[/?]|$)/u.test(path);
+  /^\/v1\/me\/(?:recommendations|recent|history\/heavy-rotation|music-summaries)(?:[/?]|$)/u.test(
+    path,
+  );
+
+/** The signal of a request the caller may give up on. */
+function abortSignalOf(
+  requestOptions: Record<string, unknown> | undefined,
+): AbortSignal | undefined {
+  return asRecord(requestOptions?.fetchOptions)?.signal as
+    AbortSignal | undefined;
+}
 
 /**
  * Wraps MusicKit's request function: rate-limited reads are retried with
  * bounded backoff, a read that failed with a 5xx or a lost connection is tried
  * once more, and localized reads carry `l` for the user's language when the
- * storefront supports it (otherwise Apple's default applies).
+ * storefront supports it (otherwise Apple's default applies). A read whose
+ * signal is aborted is not retried.
  */
 export function createMusicRequest(
   instance: MusicKit.MusicKitInstance,
@@ -236,11 +256,13 @@ export function createMusicRequest(
   let storefrontLanguages: Promise<readonly string[]> | undefined;
   // The instance outlives sign-out; another account can have another storefront.
   let languageStorefront = "";
+  let languageRetryAt = 0;
 
   const withRetry = async (
     path: string,
     query?: Record<string, unknown>,
     requestOptions?: Record<string, unknown>,
+    rateLimitDelays: readonly number[] = RATE_LIMIT_RETRY_DELAYS_MS,
   ): Promise<unknown> => {
     const method = String(
       requestOptions?.method ??
@@ -248,6 +270,7 @@ export function createMusicRequest(
         "GET",
     ).toUpperCase();
     const call = (): Promise<unknown> => raw(path, query, requestOptions);
+    const signal = abortSignalOf(requestOptions);
     let rateLimited = 0;
     let retriedFailure = false;
     for (;;) {
@@ -255,9 +278,9 @@ export function createMusicRequest(
         return await call();
       } catch (error) {
         // A write may already have been applied, so it is never sent again.
-        if (method !== "GET") throw error;
+        if (method !== "GET" || signal?.aborted) throw error;
         if (isRateLimited(error)) {
-          const delay = RATE_LIMIT_RETRY_DELAYS_MS[rateLimited];
+          const delay = rateLimitDelays[rateLimited];
           if (delay === undefined) throw error;
           rateLimited += 1;
           await sleep(retryAfterMs(error) ?? delay);
@@ -268,6 +291,8 @@ export function createMusicRequest(
           retriedFailure = true;
           await sleep(TRANSIENT_RETRY_DELAY_MS);
         }
+        // Given up on during the pause.
+        if (signal?.aborted) throw error;
       }
     }
   };
@@ -280,7 +305,10 @@ export function createMusicRequest(
     if (storefront !== languageStorefront) {
       languageStorefront = storefront;
       storefrontLanguages = undefined;
+      languageRetryAt = 0;
     }
+    // Asking again before every read would delay each one while Apple refuses.
+    if (!storefrontLanguages && Date.now() < languageRetryAt) return undefined;
     // Only the storefront's tags are kept: the preferred languages can change
     // while the app runs.
     storefrontLanguages ??= (async () => {
@@ -289,6 +317,9 @@ export function createMusicRequest(
           dataArray(
             await withRetry(
               `/v1/storefronts/${encodeURIComponent(storefront)}`,
+              undefined,
+              undefined,
+              [],
             ),
           )[0],
         );
@@ -297,7 +328,11 @@ export function createMusicRequest(
           ? supported.filter((tag): tag is string => typeof tag === "string")
           : [];
       } catch {
-        storefrontLanguages = undefined;
+        // An older account's failure must not forget a newer one's lookup.
+        if (languageStorefront === storefront) {
+          storefrontLanguages = undefined;
+          languageRetryAt = Date.now() + LANGUAGE_RETRY_COOLDOWN_MS;
+        }
         return [];
       }
     })();
@@ -328,6 +363,8 @@ export function createMusicRequest(
     try {
       return await request(path, query, requestOptions);
     } catch (error) {
+      // Given up on by the caller: not a refusal, nor a lost connection.
+      if (abortSignalOf(requestOptions)?.aborted) throw error;
       if (guard && userPath) guard.onRejected(error, path);
       throw readableRefusal(error, userPath);
     }
@@ -356,6 +393,9 @@ function refusalMessage(
   }
   if (status !== undefined && status >= 500) {
     return "Apple Music is having a problem right now. Try again later.";
+  }
+  if (status !== undefined && status >= 400) {
+    return "Apple Music couldn't answer this request.";
   }
   return undefined;
 }
@@ -497,42 +537,27 @@ export async function resolveStorefront(
   return cached.storefront;
 }
 
-export function songsFromSearchResponse(raw: unknown): CatalogSongResource[] {
-  const songs = asRecord(resultsOf(raw)?.songs);
-  const data = songs?.data;
-  if (!Array.isArray(data)) return [];
-  return data.filter((item): item is CatalogSongResource => {
-    const record = asRecord(item);
-    return typeof record?.id === "string" && record.id.length > 0;
-  });
-}
-
 /** Apple accepts 1 to 25 search results per type; anything else is a 400. */
-function searchLimit(requested: number | undefined, fallback: number): number {
+export function searchLimit(
+  requested: number | undefined,
+  fallback: number,
+): number {
   const value = requested ?? fallback;
   return Number.isFinite(value)
     ? Math.min(25, Math.max(1, Math.floor(value)))
     : fallback;
 }
 
-export async function searchCatalogSongs(
-  instance: MusicKit.MusicKitInstance,
-  term: string,
-  options: { limit?: number } = {},
+/**
+ * Never called. `ControllerDependencies` in app/controller.ts still names this
+ * type; delete both together.
+ */
+export function searchCatalogSongs(
+  _instance: MusicKit.MusicKitInstance,
+  _term: string,
+  _options: { limit?: number } = {},
 ): Promise<Track[]> {
-  const trimmed = term.trim();
-  if (!trimmed) return [];
-  const storefront = await resolveStorefront(instance);
-  const request = resolveMusicKitMusicRequest(instance);
-  const raw = await request(
-    `/v1/catalog/${encodeURIComponent(storefront)}/search`,
-    {
-      term: trimmed,
-      types: "songs",
-      limit: searchLimit(options.limit, 25),
-    },
-  );
-  return songsFromSearchResponse(raw).map(normalizeCatalogSong);
+  return Promise.resolve([]);
 }
 
 export interface CleanTrackResolution {
@@ -739,35 +764,26 @@ export async function resolveCleanTracks(
   };
 }
 
+/** Search in the user's own library. */
 export async function searchMusicResources(
   instance: MusicKit.MusicKitInstance,
   term: string,
-  source: "catalog" | "library",
-  options: { limit?: number } = {},
+  options: { limit?: number; signal?: AbortSignal } = {},
 ): Promise<SearchResourceGroups> {
   const trimmed = term.trim();
   if (!trimmed) {
     return { songs: [], albums: [], artists: [], playlists: [] };
   }
-  const request = resolveMusicKitMusicRequest(instance);
   const limit = searchLimit(options.limit, 10);
-  if (source === "catalog") {
-    const storefront = await resolveStorefront(instance);
-    const raw = await request(
-      `/v1/catalog/${encodeURIComponent(storefront)}/search`,
-      {
-        term: trimmed,
-        types: "songs,albums,artists,playlists",
-        limit,
-      },
-    );
-    return limitSearchGroups(normalizeSearchGroups(raw), limit);
-  }
-  const raw = await request("/v1/me/library/search", {
-    term: trimmed,
-    types: "library-songs,library-albums,library-artists,library-playlists",
-    limit,
-  });
+  const raw = await resolveMusicKitMusicRequest(instance)(
+    "/v1/me/library/search",
+    {
+      term: trimmed,
+      types: "library-songs,library-albums,library-artists,library-playlists",
+      limit,
+    },
+    ...abortable(options.signal),
+  );
   return limitSearchGroups(normalizeSearchGroups(raw, "library-"), limit);
 }
 
@@ -786,13 +802,44 @@ function stationUrl(resource: AppleMusicResource): string | undefined {
   return candidate?.trim();
 }
 
+/**
+ * Apple's station text on one line: the short note, else the tagline, else the
+ * long one. `description` is read last; Apple does not document it.
+ */
+function stationText(
+  attributes: Record<string, unknown> | undefined,
+): string | undefined {
+  const notes = asRecord(attributes?.editorialNotes);
+  for (const value of [notes?.short, notes?.tagline, notes?.standard]) {
+    if (typeof value !== "string") continue;
+    const text = plainTextFromHtml(value).replace(/\s+/gu, " ").trim();
+    if (text) return text;
+  }
+  return typeof attributes?.description === "string"
+    ? attributes.description
+    : undefined;
+}
+
+/**
+ * Another broadcaster's station. MusicKit plays these only with a feature
+ * Arlet does not turn on, and the content policy would block the stream.
+ */
+function isThirdPartyBroadcast(
+  attributes: Record<string, unknown> | undefined,
+): boolean {
+  return (
+    attributes?.streamingRadioSubType === "Shoutcast" &&
+    Boolean(attributes.stationProviderName)
+  );
+}
+
 export function normalizeStation(
   resource: AppleMusicResource,
 ): Station | undefined {
   const record = asRecord(resource);
   const attributes = asRecord(record?.attributes);
   const id = typeof record?.id === "string" ? record.id : undefined;
-  if (!id) return undefined;
+  if (!id || isThirdPartyBroadcast(attributes)) return undefined;
   // Shared with every other resource: fills all template fields and drops
   // URLs that are not http(s).
   const artwork = artworkFromUnknown(attributes?.artwork, 300);
@@ -814,10 +861,7 @@ export function normalizeStation(
   return {
     id,
     name,
-    description:
-      typeof attributes?.description === "string"
-        ? attributes.description
-        : undefined,
+    description: stationText(attributes),
     artwork,
     url: stationUrl(resource),
     isLive,

@@ -17,7 +17,7 @@ import {
   SkeletonStatus,
 } from "../components/Skeleton.tsx";
 import { EmptyState } from "./EmptyState.tsx";
-import { usePageScroll } from "./page-scroll.ts";
+import { returnFocus, usePageScroll } from "./page-scroll.ts";
 
 type DetailSource = "library" | "catalog";
 
@@ -102,10 +102,13 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
   const router = useAppRouter();
   const hasMounted = useRef(false);
   const focusPending = useRef(false);
+  const stopFocus = useRef<(() => void) | undefined>(undefined);
   const [loadedCount, setLoadedCount] = useState(0);
   const routeKey = serializeRoute(route);
   const onViewReady = (): void => setLoadedCount((count) => count + 1);
   const entry = router.getEntry();
+  const shownEntry = useRef(entry);
+  shownEntry.current = entry;
   // Typing in Search rewrites the address without leaving the page.
   const pageKey =
     route.kind === "search" ? `search:${route.all ?? ""}` : routeKey;
@@ -121,14 +124,19 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
     ) {
       return;
     }
-    // Signed-out, loading and error states have no h1, so they fall back to
-    // the EmptyState heading and then to the page itself.
-    const target =
-      page.current?.querySelector<HTMLElement>("h1") ??
-      page.current?.querySelector<HTMLElement>(".empty-state h2") ??
-      page.current;
-    // The scroll position belongs to usePageScroll.
-    target?.focus({ preventScroll: true });
+    const root = page.current;
+    if (!root) return;
+    stopFocus.current?.();
+    // Back and Forward return to the control the entry was left from. Signed-out,
+    // loading and error states have no h1, so the heading falls back twice.
+    stopFocus.current = returnFocus(
+      root,
+      shownEntry.current,
+      () =>
+        root.querySelector<HTMLElement>("h1") ??
+        root.querySelector<HTMLElement>(".empty-state h2") ??
+        root,
+    );
   };
 
   useEffect(() => {
@@ -139,6 +147,8 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
     focusPending.current = true;
     focusPage();
   }, [entry, pageKey]);
+
+  useEffect(() => () => stopFocus.current?.(), []);
 
   // A lazy view renders after the navigation focus, so its h1 is focused once
   // it loads. Initial load never sets focusPending, so startup keeps focus.
@@ -153,7 +163,12 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
       case "browse":
       // Old URLs go through the replacement Browse experience.
       case "new":
-        return <BrowseRoute onReady={onViewReady} />;
+        return (
+          <BrowseRoute
+            all={route.kind === "browse" ? route.all : undefined}
+            onReady={onViewReady}
+          />
+        );
       case "radio":
         return <RadioRoute onReady={onViewReady} />;
       case "search":
@@ -210,9 +225,14 @@ export function RouteView({ route }: { route: Route }): JSX.Element {
     >
       <div className="content-scroll">
         {/* Keyed by route: navigating away always clears a failed page.
-            Search keeps one key so typing never remounts its field. */}
+            Search keeps one key so typing never remounts its field, and Browse
+            so that "See all" stays on the same page. */}
         <ErrorBoundary
-          key={route.kind === "search" ? "search" : routeKey}
+          key={
+            route.kind === "search" || route.kind === "browse"
+              ? route.kind
+              : routeKey
+          }
           onError={(error) =>
             controller.log(
               `Page failed to render (${route.kind}): ${safeErrorMessage(error)}`,

@@ -7,8 +7,8 @@
 import { createPrivateKey, createSign } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseEnvFile, repoRoot } from "./phase0-preflight.js";
+import { isDirectExecution } from "./script-utils.js";
 
 export const TOKEN_ENV_KEY = "MUSICKIT_DEVELOPER_TOKEN";
 export const MAX_TTL_SECONDS = 180 * 24 * 60 * 60;
@@ -207,12 +207,7 @@ export function mintReleaseTokenIntoEnv(options = {}) {
   });
 }
 
-function isMain() {
-  const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
-  return entry === fileURLToPath(import.meta.url);
-}
-
-if (isMain()) {
+if (isDirectExecution(import.meta.url)) {
   try {
     if (process.argv.includes("--release")) {
       const result = mintReleaseTokenIntoEnv();

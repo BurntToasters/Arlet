@@ -47,7 +47,13 @@ function fixture(t) {
   fs.mkdirSync(repo);
   fs.mkdirSync(path.join(repo, "scripts"));
   fs.writeFileSync(path.join(repo, "package.json"), '{"type":"module"}\n');
-  for (const file of ["branch-setup.js", "vi.js", "npm-cli.cjs"]) {
+  for (const file of [
+    "branch-setup.js",
+    "vi.js",
+    "npm-cli.cjs",
+    "script-utils.js",
+    "direct-execution.mjs",
+  ]) {
     fs.copyFileSync(
       path.join(scriptsDir, file),
       path.join(repo, "scripts", file),

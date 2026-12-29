@@ -5,15 +5,34 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { assertReleaseTreeClean } from "./release-session.js";
 import { SCENARIO_NAMES } from "./e2e-scenario-names.js";
+import { isDirectExecution } from "./script-utils.js";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const defaultRoot = path.resolve(scriptDirectory, "..");
 const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const REPORT_DIRECTORY = "e2e-artifacts";
 const EXPECTED_BINARY_PATH = "src-tauri/target/e2e/release/arlet.exe";
+// Checks that may be skipped: they would overwrite what the tester had copied.
+// Every other check must run.
+const OPTIONAL_SKIPS = new Set([
+  "the paste checks are skipped to keep what the owner copied",
+  "the copy check is skipped to keep what the owner copied",
+  "the support report copy is skipped to keep the clipboard",
+  "the copy-link click is skipped to keep the clipboard",
+]);
+
+// Older scenarios give only the reason in the detail, without the runner's mark.
+function skippedCheckNames(report) {
+  return (Array.isArray(report?.checks) ? report.checks : [])
+    .filter(
+      (check) =>
+        check?.skipped === true || typeof check?.detail?.skipped === "string",
+    )
+    .map((check) => String(check.name));
+}
 
 function asTimestamp(value, label) {
   const timestamp = Date.parse(value);
@@ -107,6 +126,14 @@ function validateReleaseE2eReport(
     report.checks.some((check) => check?.passed !== true)
   ) {
     throw new Error("Release E2E report has missing or failed checks.");
+  }
+  const unrun = skippedCheckNames(report).filter(
+    (name) => !OPTIONAL_SKIPS.has(name),
+  );
+  if (unrun.length > 0) {
+    throw new Error(
+      `Release E2E report skipped checks that must run: ${unrun.join(", ")}.`,
+    );
   }
   // Only the runner marks its checks, so a scenario reusing the name does not count.
   const passedCheckNames = new Set(
@@ -272,13 +299,7 @@ function currentCommit(root) {
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   try {
     const { report, reportPath } = verifyReleaseE2eReport(defaultRoot, {
       requireCleanWorktree: true,
@@ -286,6 +307,12 @@ if (isDirectExecution()) {
     console.log(
       `release-e2e-report: ok (${report.commit.slice(0, 12)}, ${reportPath})`,
     );
+    const skipped = skippedCheckNames(report);
+    if (skipped.length > 0) {
+      console.log(
+        `release-e2e-report: ${skipped.length} check(s) skipped: ${skipped.join(", ")}`,
+      );
+    }
   } catch (error) {
     console.error(
       `release-e2e-report: FAILED: ${error instanceof Error ? error.message : String(error)}`,
@@ -294,4 +321,9 @@ if (isDirectExecution()) {
   }
 }
 
-export { DEFAULT_MAX_AGE_MS, validateReleaseE2eReport, verifyReleaseE2eReport };
+export {
+  DEFAULT_MAX_AGE_MS,
+  skippedCheckNames,
+  validateReleaseE2eReport,
+  verifyReleaseE2eReport,
+};

@@ -1,5 +1,16 @@
-import { authorize, isAuthorized, unauthorize } from "../musickit/auth.ts";
-import { probeUserToken } from "../musickit/catalog.ts";
+import {
+  authorize,
+  authPopupState,
+  closeAuthPopup,
+  focusAuthPopup,
+  isAuthorized,
+  unauthorize,
+} from "../musickit/auth.ts";
+import { configuredDeveloperToken } from "../musickit/bootstrap.ts";
+import {
+  probeUserToken,
+  resolveMusicKitMusicRequest,
+} from "../musickit/catalog.ts";
 import type { AppleMusicLibraryClient } from "../musickit/library.ts";
 import {
   ACCOUNT_DATA_CATEGORIES,
@@ -16,11 +27,13 @@ import { registerSensitiveValue } from "../platform/redact.ts";
 import {
   clearRecentSearches,
   getState,
+  rememberSignedIn,
   resetState,
   setAccountSubscription,
   setAccountSummary,
   setAuthPending,
   setAuthState,
+  setDeveloperTokenExpiry,
   setInitializationState,
   setPins,
   setSessionExpired,
@@ -127,8 +140,9 @@ export interface ControllerAccount {
 
 interface SignInAttempt {
   abandoned: boolean;
-  /** Explicit Sign out invalidates this attempt, even if its popup finishes later. */
   invalidatedBySignOut: boolean;
+  /** Resolves once the attempt has ended, however it ended. */
+  settled: Promise<void>;
 }
 
 /**
@@ -370,8 +384,22 @@ export function createControllerAccount(
   const sessionHealth = createSessionHealth({
     probe: () => probeUserToken(requireMusic()),
     onExpired: handleSessionExpired,
+    probeDeveloperToken: async () => {
+      const instance = requireMusic();
+      const storefront = String(instance.storefrontId ?? "").trim() || "us";
+      await resolveMusicKitMusicRequest(instance)(
+        `/v1/catalog/${encodeURIComponent(storefront)}/genres`,
+        { limit: 1 },
+      );
+    },
+    onAccessRefused: () => {
+      log("Apple refused Arlet's Apple Music access.");
+      // Shows the access notice, which offers Reconnect.
+      setDeveloperTokenExpiry(now());
+    },
     retryDeveloperToken: createDeveloperTokenRetry({
-      current: () => requireMusic().developerToken,
+      current: () =>
+        configuredDeveloperToken() ?? requireMusic().developerToken,
       fetch: async () => {
         const token = await deps.invokeFn<string>("get_developer_token", {
           refresh: true,
@@ -420,6 +448,18 @@ export function createControllerAccount(
     if (!instance || typeof instance.hasMusicSubscription !== "function") {
       return;
     }
+    // MusicKit silently drops the user token when this lookup is refused, so
+    // the sign-in is checked first.
+    try {
+      await probeUserToken(instance);
+    } catch (error) {
+      if (isCurrent()) {
+        log(`Subscription check skipped: ${safeErrorMessage(error)}`);
+        sessionHealth.suspect(error, "/v1/me/storefront");
+      }
+      return;
+    }
+    if (!isCurrent()) return;
     try {
       const subscribed = await instance.hasMusicSubscription();
       if (!isCurrent() || typeof subscribed !== "boolean") return;
@@ -449,15 +489,35 @@ export function createControllerAccount(
       "Arlet's Apple Music access has expired. Reconnect to refresh it.",
     );
 
+  /** stop() leaves the songs in MusicKit's queue, which Arlet would show again. */
+  const clearProviderQueue = async (
+    instance: MusicKit.MusicKitInstance,
+  ): Promise<void> => {
+    const provider = instance as MusicKit.MusicKitInstance & {
+      clearQueue?: () => Promise<unknown>;
+    };
+    try {
+      await provider.clearQueue?.();
+    } catch (error) {
+      // A station's queue cannot be cleared.
+      log(`Queue clear failed: ${safeErrorMessage(error)}`);
+    }
+  };
+
+  const closeSignInWindowError = (): Error => {
+    focusAuthPopup();
+    return new Error("Close the Apple Music sign-in window first.");
+  };
+
   const signIn = async (options: { reauth: boolean }): Promise<void> => {
     // Checked before any state changes: the sign-in would fail anyway, and
     // clearing account data first would lose it.
     if (developerTokenExpired()) throw developerTokenExpiredError();
     // A window left open across Sign out cannot be replaced until it closes.
-    if (
-      [...activeSignInAttempts].some((attempt) => attempt.invalidatedBySignOut)
-    ) {
-      throw new Error("Close the Apple Music sign-in window first.");
+    for (const older of activeSignInAttempts) {
+      if (!older.invalidatedBySignOut) continue;
+      if (authPopupState() !== "closed") throw closeSignInWindowError();
+      await older.settled;
     }
     if (
       getState().auth.pending ||
@@ -466,10 +526,29 @@ export function createControllerAccount(
     ) {
       return;
     }
+    // MusicKit ends only the first of two attempts when its window closes, so
+    // a cancelled one that still runs is taken up again, not replaced.
+    const [older] = activeSignInAttempts;
+    if (older) {
+      if (authPopupState() !== "closed") {
+        older.abandoned = false;
+        signInAttempt = older;
+        setAuthPending(true);
+        focusAuthPopup();
+        return;
+      }
+      await older.settled;
+      return signIn(options);
+    }
+    let settle = (): void => undefined;
     const attempt: SignInAttempt = {
       abandoned: false,
       invalidatedBySignOut: false,
+      settled: new Promise<void>((resolve) => {
+        settle = resolve;
+      }),
     };
+    let popupRequested = false;
     let authorizationStarted = false;
     let authorized = false;
     let instance: MusicKit.MusicKitInstance | undefined;
@@ -497,9 +576,9 @@ export function createControllerAccount(
     try {
       instance = requireMusic();
       // Any authorization popup can select another Apple ID. Fence account
-      // data before opening it; only fresh sign-in may later restore verified
-      // owned pins. Reauthorization discards pins and the saved queue.
-      if (!options.reauth) previousPins = [...getState().pins];
+      // data before opening it. The queue is discarded; pins come back only
+      // for the account that still owns their playlists.
+      previousPins = [...getState().pins];
       invalidation = beginAccountDataInvalidation();
       authorizationStarted = true;
       signInAttempt = attempt;
@@ -508,6 +587,7 @@ export function createControllerAccount(
       resetAccountScope();
       const generation = accountGeneration;
       log("Authorizing… waiting for Apple Music sign-in window.");
+      popupRequested = true;
       const userToken = await authorize(instance);
       authorized = true;
       // The popup authorized: keep the fence until the clears succeed, and
@@ -523,6 +603,8 @@ export function createControllerAccount(
         );
       }
       registerSensitiveValue(userToken);
+      if (await stopIfSignedOut()) return;
+      await clearProviderQueue(instance);
       if (await stopIfSignedOut()) return;
       // MusicKit may have switched accounts while the popup was open. Drop
       // the old in-memory view before any new account data can load.
@@ -572,16 +654,11 @@ export function createControllerAccount(
       }
       await Promise.all([library.ensureLibraryCache(), pinning.reload()]);
       if (await stopIfSignedOut()) return;
-      if (!options.reauth) {
-        await pinning.restoreIfOwned(
-          previousPins,
-          () =>
-            !attempt.abandoned &&
-            !attempt.invalidatedBySignOut &&
-            generation === accountGeneration,
-        );
-        if (await stopIfSignedOut()) return;
-      }
+      await pinning.restoreIfOwned(
+        previousPins,
+        () => !attempt.invalidatedBySignOut && generation === accountGeneration,
+      );
+      if (await stopIfSignedOut()) return;
       const storefront = String(instance.storefrontId ?? "").trim();
       if (storefront) setAccountSummary({ storefront, connectedAt: now() });
       log("Authorization successful.");
@@ -611,7 +688,16 @@ export function createControllerAccount(
       }
       const message = safeErrorMessage(error);
       log(`Authorization failed: ${message}`);
-      throw error;
+      if (authorized || !popupRequested) throw error;
+      // A refused developer token also fails here, on every try.
+      void sessionHealth.checkDeveloperToken();
+      // MusicKit's own words say neither what happened nor what to do.
+      throw new Error(
+        message.includes("Storefront Country Code")
+          ? "Apple Music couldn't finish the sign-in. Check your connection and try again."
+          : "Sign-in wasn't finished. Try again when you're ready.",
+        { cause: error },
+      );
     } finally {
       if (authorizationStarted) activeSignInAttempts.delete(attempt);
       // A newer attempt may own the pending flag now; only the current one
@@ -621,8 +707,12 @@ export function createControllerAccount(
         setAuthPending(false);
         void sessionHealth.afterTransition();
       }
+      settle();
     }
   };
+
+  /** Set while Sign in again waits for Apple to end the old sign-in. */
+  let reauthWait: { cancelled: boolean } | undefined;
 
   const authorizeAccount = async (): Promise<void> => {
     await signIn({ reauth: false });
@@ -631,17 +721,40 @@ export function createControllerAccount(
   const reauthorize = async (): Promise<void> => {
     if (developerTokenExpired()) throw developerTokenExpiredError();
     if (getState().auth.pending || accountTransitions > 0) return;
+    // The window of an attempt still running may be about to hand over a new
+    // token, which dropping the old one now would lose.
+    if (activeSignInAttempts.size > 0 && authPopupState() !== "closed") {
+      await signIn({ reauth: true });
+      return;
+    }
+    // Apple's window cannot load offline, and the old sign-in would be gone.
+    if (navigator.onLine === false) {
+      throw new Error("You're offline. Connect, then sign in again.");
+    }
     const signOutAtStart = signOutGeneration;
     const instance = requireMusic();
+    // Apple's logout can take long; Signing in and Cancel show meanwhile.
+    const wait = { cancelled: false };
+    reauthWait = wait;
+    setAuthPending(true);
     // MusicKit hands back the stale token without a popup while it still
     // looks valid, so it is dropped first; its own event is not a revocation.
     accountTransitions += 1;
     try {
       await unauthorize(instance);
+    } catch (error) {
+      setAuthPending(false);
+      throw error;
     } finally {
       accountTransitions -= 1;
+      reauthWait = undefined;
     }
     if (signOutAtStart !== signOutGeneration) return;
+    setAuthPending(false);
+    if (wait.cancelled) {
+      expireUnlessAuthorized("sign-in cancelled");
+      return;
+    }
     try {
       await signIn({ reauth: true });
     } finally {
@@ -675,6 +788,10 @@ export function createControllerAccount(
     for (const attempt of activeSignInAttempts) {
       attempt.invalidatedBySignOut = true;
     }
+    // Closing Apple's window ends the attempt instead of leaving it to block
+    // the next sign-in.
+    if (activeSignInAttempts.size > 0) closeAuthPopup();
+    rememberSignedIn(false);
     accountTransitions += 1;
     try {
       // Late responses from this account must not land after sign-out.
@@ -682,7 +799,11 @@ export function createControllerAccount(
       // Recents are synchronous local storage. Clear them before publishing
       // the signed-out state, even while native data clears are still pending.
       clearRecentSearches();
+      const { initialization } = getState();
       resetState();
+      // MusicKit stays started while Apple's logout runs.
+      setInitializationState(initialization);
+      setAuthState({ status: "unauthorized", signingOut: true });
       setPins([]);
       const persistedClear = clearPersistedAccountData();
       // The clear is also awaited below; this handler prevents an early
@@ -699,6 +820,7 @@ export function createControllerAccount(
         } catch (error) {
           log(`Stop before sign-out failed: ${safeErrorMessage(error)}`);
         }
+        await clearProviderQueue(instance);
         await unauthorize(instance);
       } catch (error) {
         unauthorizeFailed = true;
@@ -740,10 +862,12 @@ export function createControllerAccount(
   const cancelSignIn = (): void => {
     const attempt = signInAttempt;
     if (!attempt && getState().auth.pending !== true) return;
+    if (reauthWait) reauthWait.cancelled = true;
     if (attempt) {
       attempt.abandoned = true;
       signInAttempt = undefined;
       log("Sign-in cancelled; the Apple Music window may still finish.");
+      closeAuthPopup();
     }
     setAuthPending(false);
     if (attempt) expireUnlessAuthorized("sign-in cancelled");

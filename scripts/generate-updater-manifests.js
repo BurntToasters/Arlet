@@ -13,11 +13,18 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { validateUpdaterManifest } from "./validate-updater-manifest.js";
-import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
+import {
+  RELEASE_REPOSITORY,
+  assertStableReleaseOverridesAllowed,
+} from "./release-policy.cjs";
 import { readChangelogSection } from "./changelog.cjs";
 import releaseAssets from "./release-assets.cjs";
+import { isDirectExecution } from "./script-utils.js";
+import { normalizeUpdaterSignature } from "./updater-signature-verifier.js";
+
+export { normalizeUpdaterSignature };
 
 const {
   UPDATER_ARCH,
@@ -33,8 +40,7 @@ const { version: VERSION } = JSON.parse(
   fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
 );
 const TAG_NAME = `v${VERSION}`;
-const REPO_OWNER = process.env.GH_REPO_OWNER || "BurntToasters";
-const REPO_NAME = process.env.GH_REPO_NAME || "Arlet";
+const { owner: REPO_OWNER, name: REPO_NAME } = RELEASE_REPOSITORY;
 
 /** Installer arch ("x64"/"arm64") for a built or published installer name. */
 function installerArch(fileName) {
@@ -66,18 +72,6 @@ export function platformForInstaller(fileName) {
 export function archForInstaller(fileName) {
   const arch = installerArch(fileName);
   return arch ? UPDATER_ARCH[arch] : null;
-}
-
-// `tauri signer sign` normally writes the minisign envelope as a base64
-// string, but older release VMs can leave the four-line envelope unencoded.
-// Tauri's updater JSON always carries the outer base64 form; normalize at the
-// generator boundary so either sidecar representation produces the same feed.
-export function normalizeUpdaterSignature(value) {
-  const trimmed = String(value || "").trim();
-  if (!trimmed) return "";
-  return trimmed.includes("untrusted comment:")
-    ? Buffer.from(trimmed, "utf8").toString("base64")
-    : trimmed;
 }
 
 export function findSignedInstallers(
@@ -251,13 +245,7 @@ function main() {
     );
   }
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   try {
     main();
   } catch (error) {

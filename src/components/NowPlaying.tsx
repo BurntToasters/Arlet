@@ -1,6 +1,7 @@
 import {
   Maximize,
   Minimize,
+  MoreHorizontal,
   Radio,
   Repeat,
   Repeat1,
@@ -10,31 +11,44 @@ import {
   X,
 } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "preact/hooks";
+import {
+  shallowEqual,
+  speakSongAfter,
   useAppController,
   useAppRouter,
   useAppSelector,
   useAppSlices,
 } from "../app/context.tsx";
 import { ratingKeyOf, trackRatingTarget } from "../app/ratings.ts";
-import type { MusicEntityRef, Track } from "../domain/music.ts";
+import type { MusicEntityRef } from "../domain/music.ts";
 import { useLiveMetadata } from "../musickit/live-metadata.ts";
 import {
   ARTWORK_BACKDROP_BUCKET,
   normalizeArtworkUrl,
 } from "../musickit/normalize.ts";
 import { catalogSongIdOf } from "../musickit/song-info.ts";
-import { setUiState } from "../state.ts";
 import { Artwork } from "./Artwork.tsx";
 import { IconButton } from "./IconButton.tsx";
-import { liveSubtitle, PlayerError } from "./PlayerBar.tsx";
+import {
+  AUTOPLAY_LOCKED_TITLE,
+  liveSubtitle,
+  PlayerError,
+} from "./PlayerBar.tsx";
 import { VirtualList } from "./VirtualList.tsx";
 import { reportActionError } from "./action-errors.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
 import { PlaybackProgress, TransportControls } from "./TransportControls.tsx";
 import { VolumeControl } from "./VolumeControl.tsx";
 import { displayArtistLinks } from "./artist-links.ts";
+import { requestContextMenu } from "./context-menu-events.ts";
+import { trackContextAttributes } from "./track-context.ts";
 import {
   closeNowPlayingLeavingFullscreen,
   isWindowFullscreen,
@@ -43,10 +57,6 @@ import {
 
 /** Matches the `.now-playing` exit transition in 24-now-playing.css. */
 const CLOSE_TRANSITION_MS = 200;
-
-function closeNowPlaying(): void {
-  setUiState({ nowPlayingOpen: false });
-}
 
 function prefersReducedMotion(): boolean {
   return (
@@ -95,7 +105,6 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
   const controller = useAppController();
   const router = useAppRouter();
   const dialogRef = useRef<HTMLDivElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const [fullscreen, setFullscreenState] = useState(false);
   const playback = state.playback;
@@ -117,6 +126,8 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
   // Apple Music locks Shuffle and Repeat while an autoplay song plays.
   const autoplaying = playback.queue[playback.queueIndex]?.autoplay === true;
   const live = useLiveMetadata();
+  // One element for the dialog's life, so its re-renders skip the rows.
+  const upNext = useMemo(() => <UpNext />, []);
   const liveText = current?.isLive
     ? liveSubtitle(live, current.title)
     : undefined;
@@ -151,7 +162,8 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
       const opener = openerRef.current;
       if (opener?.isConnected) opener.focus();
     } else {
-      closeRef.current?.focus();
+      // The dialog itself: on a button, Space would press it, not play or pause.
+      dialogRef.current?.focus();
     }
   }, [closing]);
 
@@ -183,7 +195,8 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
   };
 
   const navigateTo = (kind: "album" | "artist", ref: MusicEntityRef): void => {
-    closeNowPlaying();
+    // Also for the page already open, which changes no route.
+    void closeNowPlayingLeavingFullscreen();
     router.navigate({
       kind,
       id: ref.id,
@@ -258,19 +271,19 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
             label={fullscreen ? "Exit full screen" : "Enter full screen"}
             onClick={onToggleFullscreen}
           />
-          <button
-            ref={closeRef}
-            className="icon-button"
-            type="button"
-            aria-label="Close Now Playing"
-            onClick={closeNowPlaying}
-          >
-            <X aria-hidden="true" size={18} strokeWidth={1.8} />
-          </button>
+          <IconButton
+            icon={X}
+            label="Close Now Playing"
+            onClick={() => void closeNowPlayingLeavingFullscreen()}
+          />
         </div>
       </header>
       <div className="now-playing-body">
-        <section className="now-playing-hero">
+        <section
+          className="now-playing-hero"
+          {...(current ? trackContextAttributes(current) : {})}
+          data-context-current={current ? "" : undefined}
+        >
           <div className="now-playing-artwork-stage">
             {backdropUrl ? (
               <img
@@ -334,17 +347,41 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
               canControl={canControl}
               playing={playing}
               loading={loading}
-              onPrevious={() => run(controller.previous)}
+              onPrevious={() => run(() => speakSongAfter(controller.previous))}
               onTogglePlayback={() => run(controller.togglePlayback)}
-              onNext={() => run(controller.next)}
+              onNext={() => run(() => speakSongAfter(controller.next))}
             />
             <PlaybackProgress
+              trackId={current?.id}
               hasTrack={Boolean(current)}
               seekable={!playback.pendingRestore?.station}
               onSeek={(seconds) => run(() => controller.seek(seconds))}
             />
             <div className="now-playing-actions">
               <div className="now-playing-group">
+                {current ? (
+                  <button
+                    className="icon-button"
+                    type="button"
+                    aria-label={`More actions for ${current.title} by ${current.artistName}`}
+                    title="More actions"
+                    aria-haspopup="menu"
+                    onClick={(event) => {
+                      const target = event.currentTarget.closest<HTMLElement>(
+                        "[data-context-kind]",
+                      );
+                      if (target) {
+                        requestContextMenu(target, event.currentTarget);
+                      }
+                    }}
+                  >
+                    <MoreHorizontal
+                      aria-hidden="true"
+                      size={18}
+                      strokeWidth={1.8}
+                    />
+                  </button>
+                ) : null}
                 {favoriteKey && favoriteTarget ? (
                   <>
                     <IconButton
@@ -377,6 +414,7 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
                   <IconButton
                     icon={Shuffle}
                     label="Toggle shuffle"
+                    title={autoplaying ? AUTOPLAY_LOCKED_TITLE : undefined}
                     disabled={autoplaying}
                     pressed={shuffling}
                     className={shuffling ? "is-active" : ""}
@@ -391,6 +429,7 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
                   <IconButton
                     icon={playback.repeatMode === "one" ? Repeat1 : Repeat}
                     label={`Repeat ${playback.repeatMode ?? "off"}`}
+                    title={autoplaying ? AUTOPLAY_LOCKED_TITLE : undefined}
                     disabled={autoplaying}
                     className={repeating ? "is-active" : ""}
                     onClick={() => run(() => controller.cycleRepeatMode())}
@@ -403,59 +442,90 @@ function NowPlayingDialog({ closing }: { closing: boolean }): JSX.Element {
         </section>
         <section className="now-playing-side">
           <h3 className="now-playing-side-heading">Playing Next</h3>
-          <UpNext
-            queue={state.playback.queue}
-            queueIndex={state.playback.queueIndex}
-            onPlay={(index) =>
-              void controller.playQueueItem(index).catch(reportActionError)
-            }
-          />
+          {upNext}
         </section>
       </div>
     </div>
   );
 }
 
-function UpNext({
-  queue,
-  queueIndex,
-  onPlay,
-}: {
-  queue: readonly Track[];
-  queueIndex: number;
-  onPlay: (index: number) => void;
-}): JSX.Element {
+/**
+ * The rest of the queue. It reads the store itself, so a volume drag, which
+ * replaces `playback`, renders no row.
+ */
+function UpNext(): JSX.Element {
+  const controller = useAppController();
+  const { queue, queueIndex, autoplayStation, stationPlaying } = useAppSelector(
+    ({ playback }) => ({
+      queue: playback.queue,
+      queueIndex: playback.queueIndex,
+      autoplayStation: playback.autoplayStation,
+      stationPlaying: playback.stationPlaying,
+    }),
+    shallowEqual,
+  );
   const upcoming = queue
     .map((track, index) => ({ track, index }))
     .slice(queueIndex + 1);
   if (upcoming.length === 0) {
     return <p className="now-playing-empty">Nothing else is queued.</p>;
   }
-  // The list is its own scroller, so the selector matches the list itself.
+  // Autoplay songs leave the user's list, by the same rule as the drawer.
+  const split = autoplayStation !== false;
+  const listed = upcoming.filter(({ track }) => !split || !track.autoplay);
+  const suggested = upcoming.filter(({ track }) => split && track.autoplay);
+  const renderRow = (
+    { track, index }: (typeof upcoming)[number],
+    editable: boolean,
+  ) => (
+    <li
+      key={`${track.id}-${index}`}
+      {...trackContextAttributes(track)}
+      data-context-queue-index={editable ? String(index) : undefined}
+    >
+      <button
+        type="button"
+        data-row-play
+        onClick={() =>
+          void controller.playQueueItem(index).catch(reportActionError)
+        }
+      >
+        <Artwork track={track} size="sm" alt="" />
+        <span className="now-playing-queue-copy">
+          <strong>{track.title}</strong>
+          <small>{track.artistName}</small>
+        </span>
+      </button>
+    </li>
+  );
+  // The Autoplay heading stays outside VirtualList, which needs equal rows.
   return (
-    <VirtualList
-      className="now-playing-queue"
-      aria-label="Playing Next"
-      items={upcoming}
-      getKey={({ track, index }) => `${track.id}-${index}`}
-      renderRow={({ track, index }) => (
-        <li>
-          <button
-            type="button"
-            data-context-playable={
-              track.playable === false ? "false" : undefined
-            }
-            onClick={() => onPlay(index)}
+    <div className="now-playing-scroll">
+      <VirtualList
+        className="now-playing-queue"
+        aria-label="Playing Next"
+        items={listed}
+        getKey={({ track, index }) => `${track.id}-${index}`}
+        // A station's queue cannot be edited.
+        renderRow={(entry) => renderRow(entry, stationPlaying !== true)}
+        scrollParentSelector=".now-playing-scroll"
+      />
+      {suggested.length > 0 ? (
+        <section aria-labelledby="now-playing-autoplay-heading">
+          <h3
+            id="now-playing-autoplay-heading"
+            className="now-playing-side-heading now-playing-autoplay-heading"
           >
-            <Artwork track={track} size="sm" alt="" />
-            <span className="now-playing-queue-copy">
-              <strong>{track.title}</strong>
-              <small>{track.artistName}</small>
-            </span>
-          </button>
-        </li>
-      )}
-      scrollParentSelector=".now-playing-queue"
-    />
+            Autoplay
+          </h3>
+          <ol
+            className="now-playing-queue now-playing-autoplay-list"
+            aria-label="Autoplay songs"
+          >
+            {suggested.map((entry) => renderRow(entry, false))}
+          </ol>
+        </section>
+      ) : null}
+    </div>
   );
 }

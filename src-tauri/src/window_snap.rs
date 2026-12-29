@@ -447,7 +447,11 @@ mod win {
                     return LRESULT(0);
                 }
                 if let Some(window) = window_for(hwnd) {
-                    let result = if window.is_maximized().unwrap_or(false) {
+                    // Maximizing under full screen leaves a window that
+                    // cannot be resized.
+                    let result = if window.is_fullscreen().unwrap_or(false) {
+                        window.set_fullscreen(false)
+                    } else if window.is_maximized().unwrap_or(false) {
                         window.unmaximize()
                     } else {
                         window.maximize()

@@ -88,7 +88,8 @@
 
 1. Install Node.js (see `engines` in `package.json`), npm 12, and the Rust
    toolchain (`npm run rust:update`).
-2. `npm ci`
+2. `npm ci`, then `npm run prepare` to turn on the Git hooks (`.npmrc` stops
+   npm from running it for you).
 3. Copy `.env.example` to `.env` and set `MUSICKIT_DEVELOPER_TOKEN`
    (`npm run phase0:mint-token` can mint it from your Media Services key).
    Debug builds read it at runtime; release builds download a signed copy

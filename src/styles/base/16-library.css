@@ -291,6 +291,22 @@
   font-size: 12px;
 }
 
+/* On any card: the title is cut with an ellipsis before the "E" mark. */
+.card-title-row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.card-title-row > strong {
+  min-width: 0;
+}
+
+.card-title-row > .explicit-badge {
+  flex: 0 0 auto;
+}
+
 .playlist-tree {
   display: grid;
   gap: 14px;

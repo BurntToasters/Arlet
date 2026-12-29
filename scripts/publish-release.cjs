@@ -19,7 +19,9 @@ const {
   assertExistingTagTargetsCommit,
   selectDraftRelease,
 } = require("./release-draft-metadata.cjs");
+const { expectedReleaseSigner } = require("./release-signer.cjs");
 const {
+  RELEASE_REPOSITORY,
   assertStableReleaseOverridesAllowed,
   newestPublishedBetaAbove,
 } = require("./release-policy.cjs");
@@ -34,8 +36,7 @@ if (require.main === module) {
 }
 
 const REPO_ROOT = path.resolve(__dirname, "..");
-const REPO_OWNER = process.env.GH_REPO_OWNER || "BurntToasters";
-const REPO_NAME = process.env.GH_REPO_NAME || "Arlet";
+const { owner: REPO_OWNER, name: REPO_NAME } = RELEASE_REPOSITORY;
 const REPO = `${REPO_OWNER}/${REPO_NAME}`;
 const packageJson = require("../package.json");
 const VERSION = String(packageJson.version || "").trim();
@@ -227,6 +228,25 @@ function assertNoBetaNeedsSync(github, version, newerBeta = null) {
   }
 }
 
+const PUBLISHER_SETTINGS = [
+  "AZURE_ARTIFACT_SIGNING_PUBLISHER",
+  "AZURE_ARTIFACT_SIGNING_PUBLISHER_DN",
+];
+
+/** What draft verification needs on this machine, checked before it starts. */
+function assertVerificationSettings(env, { unsigned }) {
+  expectedReleaseSigner(env);
+  if (unsigned) return;
+  const missing = PUBLISHER_SETTINGS.filter(
+    (name) => !String(env[name] ?? "").trim(),
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `Set ${missing.join(" and ")} in .env: the installers are checked against them.`,
+    );
+  }
+}
+
 /** Verifies the draft and publishes it; returns only for a confirmed publish. */
 async function publishDraft({
   github,
@@ -349,6 +369,9 @@ async function main({
     assertTagTargetsCommit(github, tag, commit);
     console.log(`[release:publish] ${tag} is already published.`);
   } else {
+    assertVerificationSettings(env, {
+      unsigned: prerelease && allowUnsignedBeta,
+    });
     ({ newerBeta } = await publishDraft({
       github,
       version,
@@ -379,4 +402,9 @@ if (require.main === module) {
   });
 }
 
-module.exports = { assertReleaseTargetsCommit, currentReleaseCommit, main };
+module.exports = {
+  assertAboveLatestStable,
+  assertReleaseTargetsCommit,
+  currentReleaseCommit,
+  main,
+};

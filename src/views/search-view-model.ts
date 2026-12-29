@@ -6,26 +6,14 @@ import type {
   Track,
 } from "../domain/music.ts";
 import type { AppController } from "../app/controller.ts";
+import { trackContextAttributes } from "../components/track-context.ts";
 import type { SearchSuggestionOption } from "../components/SearchSuggestions.tsx";
+import type { AppleDestination } from "../musickit/apple-link.ts";
+import { httpStatusOf, mapErrorToCode } from "../musickit/errors.ts";
 import type { SearchGroupKind, SearchItem } from "../musickit/search.ts";
+import type { LinkedTrack } from "../musickit/song-navigation.ts";
 import { serializeRoute, type Route } from "../routing/router.ts";
-
-export function trackContextData(track: Track): Record<string, string> {
-  return {
-    "data-context-kind": "track",
-    "data-context-id": track.id,
-    "data-context-title": track.title,
-    "data-context-artist": track.artistName,
-    ...(track.albumTitle ? { "data-context-album": track.albumTitle } : {}),
-    ...(track.artwork?.url
-      ? { "data-context-artwork": track.artwork.url }
-      : {}),
-    ...(track.resourceType
-      ? { "data-context-resource-type": track.resourceType }
-      : {}),
-    ...(track.catalogId ? { "data-context-catalog-id": track.catalogId } : {}),
-  };
-}
+import { OFFLINE_MESSAGE } from "../app/library-loader-helpers.ts";
 
 export function itemTrack(item: Album | Artist | Playlist): Track {
   return {
@@ -88,32 +76,85 @@ export function arrivedInOneStep(event: Event): boolean {
   );
 }
 
-/** The page of a link that needs a lookup; undefined when there is none. */
+/** What one input step put into the field, from the text before and after. */
+export function insertedText(before: string, after: string): string {
+  let start = 0;
+  while (start < before.length && before[start] === after[start]) start += 1;
+  let end = 0;
+  while (
+    end < Math.min(before.length, after.length) - start &&
+    before[before.length - 1 - end] === after[after.length - 1 - end]
+  ) {
+    end += 1;
+  }
+  return after.slice(start, after.length - end);
+}
+
+/** A 404 means "not there"; any other failure says nothing about the link. */
+function notFound(error: unknown): false {
+  if (httpStatusOf(error) !== 404) throw error;
+  return false;
+}
+
+/**
+ * The page of a link that needs a lookup; undefined when there is none.
+ * Rejects when Apple Music could not be asked.
+ */
 export async function linkedRoute(
   controller: Pick<AppController, "resolveTrackNavigation" | "loadCurator">,
-  destination: { kind: "song" | "curator"; id: string },
+  destination: Extract<
+    AppleDestination,
+    { kind: "route" | "song" | "curator" }
+  >,
 ): Promise<Route | undefined> {
-  const { id } = destination;
+  if (destination.kind === "curator") {
+    const { id } = destination;
+    // A curator link does not say which kind it is, so both are tried. The
+    // page loaded here is kept for the curator view.
+    for (const curatorKind of ["apple", "curator"] as const) {
+      const found = await controller
+        .loadCurator(id, curatorKind)
+        .then(() => true, notFound);
+      if (found) return { kind: "curator", id, curatorKind };
+    }
+    return undefined;
+  }
+  let lookup: LinkedTrack;
   if (destination.kind === "song") {
-    const { album } = await controller.resolveTrackNavigation({
-      id,
+    lookup = { id: destination.id, title: "", artistName: "" };
+  } else if (destination.route.kind === "album") {
+    lookup = {
+      id: destination.route.id,
       title: "",
       artistName: "",
-    });
+      resourceType: "albums",
+    };
+  } else {
+    return destination.route;
+  }
+  if (destination.storefront) lookup.linkStorefront = destination.storefront;
+  try {
+    const { album } = await controller.resolveTrackNavigation(lookup);
     return album
       ? { kind: "album", id: album.id, source: "catalog" }
       : undefined;
+  } catch (error) {
+    notFound(error);
+    return undefined;
   }
-  // A curator link does not say which kind it is, so both are tried. The page
-  // loaded here is kept for the curator view.
-  for (const curatorKind of ["apple", "curator"] as const) {
-    const found = await controller.loadCurator(id, curatorKind).then(
-      () => true,
-      () => false,
-    );
-    if (found) return { kind: "curator", id, curatorKind };
+}
+
+/** What to say when a link could not be looked up. */
+export function linkFailure(error: unknown): unknown {
+  if (
+    httpStatusOf(error) !== undefined ||
+    mapErrorToCode(error) !== "NETWORK"
+  ) {
+    return error;
   }
-  return undefined;
+  return navigator.onLine === false
+    ? OFFLINE_MESSAGE
+    : "Arlet couldn't reach Apple Music. Check your connection.";
 }
 
 export function routeContextData(
@@ -147,7 +188,7 @@ export function displayFor(item: SearchItem): {
         kindLabel: "Song",
         artwork: item.track.artwork,
         catalogUrl: item.track.catalogUrl,
-        contextData: trackContextData(item.track),
+        contextData: trackContextAttributes(item.track),
       };
     case "albums":
       return {
@@ -156,7 +197,10 @@ export function displayFor(item: SearchItem): {
         kindLabel: "Album",
         artwork: item.album.artwork,
         catalogUrl: item.album.catalogUrl,
-        contextData: routeContextData("album", item.album.id, item.album.title),
+        contextData: {
+          ...routeContextData("album", item.album.id, item.album.title),
+          ...(item.album.explicit ? { "data-context-explicit": "true" } : {}),
+        },
       };
     case "artists":
       return {
@@ -187,7 +231,9 @@ export function displayFor(item: SearchItem): {
     case "stations":
       return {
         title: item.station.name,
-        subtitle: item.station.isLive ? "Live radio" : "Station",
+        subtitle:
+          item.station.description ??
+          (item.station.isLive ? "Live radio" : "Station"),
         kindLabel: item.station.isLive ? "Live radio" : "Station",
         artwork: item.station.artwork,
         contextData: {},

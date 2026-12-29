@@ -37,6 +37,8 @@ fn main() {
         "library_cache_set_meta",
         "library_cache_get_meta",
         "library_cache_clear",
+        "start_window_drag",
+        "is_window_shown",
         "set_window_fx",
         "supports_window_fx",
         "set_snap_overlay_bounds",

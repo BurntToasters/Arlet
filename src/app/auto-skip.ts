@@ -33,8 +33,11 @@ export interface AutoSkipDependencies {
 }
 
 export interface AutoSkip {
-  /** Returns true when the failing song was skipped. */
-  onPlaybackError(error: unknown): boolean;
+  /**
+   * Returns true when the failing song was skipped. `fromStart` marks a start
+   * the user asked for, which is reported after its setup is done.
+   */
+  onPlaybackError(error: unknown, options?: { fromStart?: boolean }): boolean;
   /** Real playback resets the consecutive-failure count. */
   onPlaying(): void;
 }
@@ -43,11 +46,12 @@ export interface AutoSkip {
 export function createAutoSkip(dependencies: AutoSkipDependencies): AutoSkip {
   let consecutive = 0;
   return {
-    onPlaybackError(error: unknown): boolean {
+    onPlaybackError(error, options = {}): boolean {
       const reason = musicKitReasonOf(error);
       if (!reason || !SKIPPABLE_REASONS.has(reason)) return false;
       if (
         reason === "CONTENT_RESTRICTED" &&
+        !options.fromStart &&
         dependencies.isPlaySetupPending()
       ) {
         return false;

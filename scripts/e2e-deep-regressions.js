@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -369,10 +370,11 @@ async function staleQueueEdit(page, check) {
   const initial = await startRow(page, 0, "Track A");
   await fixtureCall(page, "configure", [{ nativeQueueEdit: false }]);
   await openQueueDrawer(page);
+  // MusicKit queues five: it keeps one copy of the repeated ID.
   await required(
     page,
-    'document.querySelectorAll(".queue-drawer .queue-list > li").length === 6',
-    "Six-song queue did not render",
+    'document.querySelectorAll(".queue-drawer .queue-list > li").length === 5',
+    "Five-song queue did not render",
   );
   const beforeEdit = await state(page);
   const removeAccepted = await page.evaluate(`return (() => {
@@ -426,12 +428,11 @@ async function staleQueueEdit(page, check) {
     ),
   );
   const pre = {
-    sixSongPlaylistStarted:
+    playlistStarted:
       initial.clicked &&
       JSON.stringify(beforeEdit.queueIds) ===
         JSON.stringify([
           "song-a",
-          "song-duplicate",
           "song-c",
           "song-duplicate",
           "song-e",
@@ -443,13 +444,7 @@ async function staleQueueEdit(page, check) {
       removeAccepted &&
       heldEdit.held &&
       JSON.stringify(heldEdit.ids) ===
-        JSON.stringify([
-          "song-a",
-          "song-duplicate",
-          "song-c",
-          "song-e",
-          "song-f",
-        ]),
+        JSON.stringify(["song-a", "song-c", "song-duplicate", "song-f"]),
     newerPlayOwnsQueue:
       newerPlay.clicked && beforeFailure.activeId === "album-c",
   };
@@ -667,6 +662,240 @@ async function pinPersistence(page, check, dataDir, logDir, artifactDir) {
   };
 }
 
+const pinsDocument = (...ids) =>
+  JSON.stringify({
+    schemaVersion: 1,
+    pins: ids.map((id) => ({ id, source: "library" })),
+  });
+
+const invokeResult = (page, command, args = {}) =>
+  page.evaluate(`
+    try {
+      return { ok: true, value: await window.__TAURI_INTERNALS__.invoke(${q(command)}, ${q(args)}) };
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    }
+  `);
+
+/**
+ * Holds `file` open in another process, sharing only `share` (a .NET
+ * FileShare name), for `holdMs`. Resolves once it is open.
+ */
+function holdFile(file, share, holdMs) {
+  const script = `$f = [System.IO.File]::Open($env:ARLET_E2E_LOCK, 'Open', 'Read', $env:ARLET_E2E_SHARE); [Console]::Out.WriteLine('locked'); [Console]::Out.Flush(); Start-Sleep -Milliseconds ${holdMs}; $f.Close()`;
+  const child = spawn(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      env: { ...process.env, ARLET_E2E_LOCK: file, ARLET_E2E_SHARE: share },
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    },
+  );
+  const released = new Promise((resolve) => child.once("exit", resolve));
+  return new Promise((resolve, reject) => {
+    child.stdout.once("data", () => resolve({ released }));
+    child.once("error", reject);
+    child.once("exit", (code) =>
+      reject(new Error(`the file lock helper exited early (${code})`)),
+    );
+  });
+}
+
+/**
+ * Failure modes: a briefly locked pins file loads the older backup or fails a
+ * save; a file that stays locked loads the older backup; a damaged file with no
+ * backup blocks pinning for good.
+ */
+async function pinStorage(page, check, dataDir) {
+  await fresh(page);
+  const pinsPath = path.join(dataDir, "pins.json");
+  const backupPath = `${pinsPath}.bak`;
+  const damagedPath = `${pinsPath}.damaged`;
+  const originals = [pinsPath, backupPath].map((file) => [
+    file,
+    fs.existsSync(file) ? fs.readFileSync(file) : null,
+  ]);
+  const current = pinsDocument("locked-kept", "locked-newest");
+  const older = pinsDocument("locked-kept");
+  const seed = () => {
+    fs.writeFileSync(pinsPath, current);
+    fs.writeFileSync(backupPath, older);
+  };
+  const observed = {};
+  try {
+    seed();
+    let lock = await holdFile(pinsPath, "None", 150);
+    const brief = await invokeResult(page, "load_pins");
+    await lock.released;
+    observed.briefRead = {
+      ok: brief.ok,
+      current: brief.value === current,
+      error: brief.error,
+    };
+    check(
+      "a pins file locked for a moment is read, not replaced by its backup",
+      brief.ok && brief.value === current,
+      observed.briefRead,
+    );
+
+    seed();
+    lock = await holdFile(pinsPath, "None", 3000);
+    const lasting = await invokeResult(page, "load_pins");
+    await lock.released;
+    observed.lastingRead = {
+      ok: lasting.ok,
+      olderBackup: lasting.value === older,
+      error: lasting.error,
+    };
+    check(
+      "a pins file that stays locked is an error, not the older backup",
+      !lasting.ok,
+      observed.lastingRead,
+    );
+
+    seed();
+    const next = pinsDocument("locked-kept", "locked-newest", "locked-added");
+    lock = await holdFile(pinsPath, "Read", 150);
+    const saved = await invokeResult(page, "save_pins", { json: next });
+    await lock.released;
+    observed.briefSave = {
+      ok: saved.ok,
+      written: fs.readFileSync(pinsPath, "utf8") === next,
+      error: saved.error,
+    };
+    check(
+      "a pin save waits out a short lock on the pins file",
+      saved.ok && observed.briefSave.written,
+      observed.briefSave,
+    );
+
+    fs.writeFileSync(pinsPath, "{damaged");
+    fs.rmSync(backupPath, { force: true });
+    fs.rmSync(damagedPath, { force: true });
+    await fresh(page);
+    await route(page, "#/playlist/playlist-1", PLAYLIST_TRACK_A_READY);
+    const pinButton =
+      '[...document.querySelectorAll(".library-detail-hero button")].find((button) => button.textContent.trim() === "Pin")';
+    await required(page, pinButton, "Playlist pin control missing");
+    await page.evaluate(`${pinButton}?.click(); return true;`);
+    const deadline = Date.now() + 5000;
+    const pinned = () =>
+      fs.existsSync(pinsPath) &&
+      fs.readFileSync(pinsPath, "utf8").includes('"playlist-1"');
+    while (!pinned() && Date.now() < deadline) await sleep(50);
+    observed.damaged = {
+      pinned: pinned(),
+      damagedCopyKept: fs.existsSync(damagedPath),
+    };
+    check(
+      "a damaged pins file without a backup does not block pinning",
+      observed.damaged.pinned && observed.damaged.damagedCopyKept,
+      observed.damaged,
+    );
+  } finally {
+    for (const [file, bytes] of originals) {
+      if (bytes === null) fs.rmSync(file, { force: true });
+      else fs.writeFileSync(file, bytes);
+    }
+    fs.rmSync(damagedPath, { force: true });
+  }
+  return observed;
+}
+
+/** Failure mode: the page can put text of any size on the clipboard. */
+async function clipboardLimit(page, check) {
+  const written = await page.evaluate(`
+    try {
+      await window.__TAURI_INTERNALS__.invoke("plugin:clipboard-manager|write_text", {
+        text: "x".repeat(256 * 1024 + 1),
+      });
+      return { refused: false };
+    } catch (error) {
+      return { refused: true, error: String(error?.message ?? error) };
+    }
+  `);
+  check(
+    "the clipboard write from the page refuses text over the copy limit",
+    written.refused && /too much text/u.test(written.error),
+    written,
+  );
+  return written;
+}
+
+const CACHE_SCOPE_DEEP = "arlet-e2e-deep-cache";
+// WAL_SIZE_LIMIT in library_cache.rs.
+const WAL_LIMIT_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Failure modes: writing a small section walks every cached item of the
+ * account; the write-ahead log keeps the size of the largest write.
+ */
+async function libraryCacheGrowth(page, check, profileRoot) {
+  const walPath = path.join(profileRoot, "local", "arlet-library.db-wal");
+  const scope = q(CACHE_SCOPE_DEEP);
+  // The fastest of several runs, so one slow disk flush does not decide.
+  const timeSmallSection = () =>
+    page.evaluate(`
+      const items = Array.from({ length: 12 }, (_, index) => ({
+        id: "small-" + index,
+        type: "library-songs",
+      }));
+      const times = [];
+      for (let run = 0; run < 9; run += 1) {
+        const started = performance.now();
+        await window.__TAURI_INTERNALS__.invoke("library_cache_replace_section", {
+          scope: ${scope},
+          section: "small",
+          pages: [{ items, updatedAt: Date.now() }],
+        });
+        times.push(performance.now() - started);
+      }
+      return Math.min(...times);
+    `);
+  try {
+    const emptyMs = await timeSmallSection();
+    await page.evaluate(`
+      const pages = Array.from({ length: 5 }, (_, page) => ({
+        cursor: String(page),
+        updatedAt: Date.now(),
+        items: Array.from({ length: 10_000 }, (_, index) => ({
+          id: "big-" + page + "-" + index,
+          type: "library-songs",
+          name: "x".repeat(150),
+        })),
+      }));
+      await window.__TAURI_INTERNALS__.invoke("library_cache_replace_section", {
+        scope: ${scope},
+        section: "big",
+        pages,
+      });
+      return true;
+    `);
+    const walAfterLargeWrite = fs.statSync(walPath).size;
+    const grownMs = await timeSmallSection();
+    const walBytes = fs.statSync(walPath).size;
+    check(
+      "a small section write does not slow down as the library cache grows",
+      grownMs - emptyMs < 6,
+      { emptyMs, grownMs },
+    );
+    check(
+      "the library cache log is cut back after a large write",
+      walBytes <= WAL_LIMIT_BYTES,
+      { walAfterLargeWrite, walBytes, limit: WAL_LIMIT_BYTES },
+    );
+    return { emptyMs, grownMs, walAfterLargeWrite, walBytes };
+  } finally {
+    for (const section of ["big", "small"]) {
+      await invokeResult(page, "library_cache_clear_section", {
+        scope: CACHE_SCOPE_DEEP,
+        section,
+      });
+    }
+  }
+}
+
 function writeObservations(artifactDir, results) {
   fs.writeFileSync(
     path.join(artifactDir, "deep-regressions-observations.json"),
@@ -760,7 +989,8 @@ async function commandsDuringSlowPlay(page, check) {
       "next",
       "Next during a slow Play moves on in the new queue",
       button("Next song"),
-      (after) => after.activeId === "song-duplicate" && after.queueIndex === 1,
+      // MusicKit keeps the later copy of the repeated song, after Track C.
+      (after) => after.activeId === "song-c" && after.queueIndex === 1,
     ],
     [
       "clear",
@@ -802,7 +1032,54 @@ async function commandsDuringSlowPlay(page, check) {
     results[name] = { accepted, after };
     check(label, accepted && expected(after), results[name]);
   }
+  results.heldPlay = await nextWhilePlayIsHeld(page, check);
   return results;
+}
+
+/** MusicKit's play() can wait on the network long after the song is chosen. */
+async function nextWhilePlayIsHeld(page, check) {
+  await fresh(page);
+  await route(page, "#/album/album-1", ALBUM_TRACK_A_READY);
+  await startRow(page, 0, "Album Track A");
+  await route(page, "#/playlist/playlist-1", PLAYLIST_TRACK_A_READY);
+  await openQueueDrawer(page);
+  await page.evaluate(`
+    const music = window.MusicKit.getInstance();
+    const play = music.play.bind(music);
+    music.play = () =>
+      new Promise((resolve) => {
+        window.__DEEP_RELEASE_PLAY__ = () => {
+          music.play = play;
+          resolve(play());
+        };
+      });
+    return true;
+  `);
+  await clickTrackRow(page, 0);
+  const held = await waitFor(
+    page,
+    "typeof window.__DEEP_RELEASE_PLAY__ === 'function'",
+  );
+  const accepted = await page.evaluate(`
+    const target = document.querySelector('button[aria-label="Next song"]');
+    if (!target || target.disabled) return false;
+    target.click();
+    return true;
+  `);
+  await sleep(1500);
+  const after = await state(page);
+  await page.evaluate(`
+    window.__DEEP_RELEASE_PLAY__?.();
+    delete window.__DEEP_RELEASE_PLAY__;
+    return true;
+  `);
+  const result = { held, accepted, after };
+  check(
+    "Next does not wait for the chosen song's play() to settle",
+    held && accepted && after.activeId === "song-c" && after.queueIndex === 1,
+    result,
+  );
+  return result;
 }
 
 /** Failure mode: a seek made while the queue is rebuilt is undone by it. */
@@ -888,6 +1165,7 @@ export async function runDeepRegressions({
   artifactDir,
   dataDir,
   logDir,
+  profileRoot,
 }) {
   fs.mkdirSync(artifactDir, { recursive: true });
   const results = {};
@@ -900,6 +1178,9 @@ export async function runDeepRegressions({
     ["commands-during-slow-play", (p, c) => commandsDuringSlowPlay(p, c)],
     ["seek-during-rebuild", (p, c) => seekDuringRebuild(p, c)],
     ["sleep-timer-scrub", (p, c) => sleepTimerScrubBack(p, c)],
+    ["pin-storage", (p, c) => pinStorage(p, c, dataDir)],
+    ["clipboard-limit", (p, c) => clipboardLimit(p, c)],
+    ["library-cache-growth", (p, c) => libraryCacheGrowth(p, c, profileRoot)],
     [
       "pin-persistence",
       (p, c) => pinPersistence(p, c, dataDir, logDir, artifactDir),

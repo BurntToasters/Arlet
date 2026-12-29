@@ -91,6 +91,106 @@ pub fn usable_state_scaled(
         .map(|(_, clamped)| clamped)
 }
 
+/// The same size, limited to `area` and centred on it.
+fn centred(geometry: WindowState, area: Rect) -> WindowState {
+    let width = geometry.width.min(area.width);
+    let height = geometry.height.min(area.height);
+    WindowState {
+        x: area.x + ((area.width - width) / 2) as i32,
+        y: area.y + ((area.height - height) / 2) as i32,
+        width,
+        height,
+        ..geometry
+    }
+}
+
+/// `geometry` while a monitor shows enough of it. Its monitor may be gone, so
+/// otherwise the same size centred on the window's monitor, or the primary.
+pub fn reachable(window: &WebviewWindow, geometry: WindowState) -> WindowState {
+    let (monitors, scales) = monitor_rects(window);
+    if usable_state_scaled(geometry, &monitors, &scales).is_some() {
+        return geometry;
+    }
+    current_area(window).map_or(geometry, |area| centred(geometry, area))
+}
+
+/// The work area of the window's monitor, or of the primary one.
+pub fn current_area(window: &WebviewWindow) -> Option<Rect> {
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .map(|monitor| work_area_rect(&monitor))
+}
+
+/// The start nearest to `start` at which `length` lies within the area's side.
+fn start_inside(start: i32, length: u32, area_start: i32, area_length: u32) -> i32 {
+    let room = i32::try_from(area_length.saturating_sub(length)).unwrap_or(0);
+    start.min(area_start.saturating_add(room)).max(area_start)
+}
+
+/// Moves the window so its frame lies inside `area`.
+pub fn keep_inside(window: &WebviewWindow, area: Rect) -> tauri::Result<()> {
+    let position = window.outer_position()?;
+    let size = window.outer_size()?;
+    let inside = PhysicalPosition::new(
+        start_inside(position.x, size.width, area.x, area.width),
+        start_inside(position.y, size.height, area.y, area.height),
+    );
+    if inside != position {
+        window.set_position(inside)?;
+    }
+    Ok(())
+}
+
+/// Brings a window about to be shown back from a monitor that went away.
+pub fn keep_reachable(window: &WebviewWindow) {
+    let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+        return;
+    };
+    let current = WindowState {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+        maximized: false,
+    };
+    let target = reachable(window, current);
+    if target != current {
+        // Position first, as in `restore`.
+        let _ = window.set_position(PhysicalPosition::new(target.x, target.y));
+        let _ = window.set_size(PhysicalSize::new(target.width, target.height));
+    }
+}
+
+/// Keeps a first launch off the taskbar: Windows adds a caption height to the
+/// configured size when the window is first shown.
+pub fn fit_work_area(window: &WebviewWindow) {
+    let Some(area) = current_area(window) else {
+        return;
+    };
+    let (Ok(size), Ok(origin), Ok(position)) = (
+        window.inner_size(),
+        window.inner_position(),
+        window.outer_position(),
+    ) else {
+        return;
+    };
+    let fitted = PhysicalSize::new(size.width.min(area.width), size.height.min(area.height));
+    if fitted != size {
+        let _ = window.set_size(fitted);
+    }
+    let x = start_inside(origin.x, fitted.width, area.x, area.width);
+    let y = start_inside(origin.y, fitted.height, area.y, area.height);
+    if (x, y) != (origin.x, origin.y) {
+        let _ = window.set_position(PhysicalPosition::new(
+            position.x + x - origin.x,
+            position.y + y - origin.y,
+        ));
+    }
+}
+
 /// Moves a normal rectangle to `monitors[target]`, keeping its place on the
 /// work area and its logical size. Unchanged when it is mostly there already.
 pub fn on_monitor(
@@ -214,8 +314,22 @@ pub fn restore(window: &WebviewWindow) -> Option<WindowState> {
         return None;
     }
     let saved = parse_state(&std::fs::read_to_string(&path).ok()?)?;
+    if saved.width == 0 || saved.height == 0 {
+        return None;
+    }
     let (monitors, scales) = monitor_rects(window);
-    let state = usable_state_scaled(saved, &monitors, &scales)?;
+    // Its monitor is gone: the size and maximized state are still wanted.
+    let state = usable_state_scaled(saved, &monitors, &scales).or_else(|| {
+        let primary = window.primary_monitor().ok().flatten()?;
+        let area = work_area_rect(&primary);
+        let at_home = WindowState {
+            x: area.x,
+            y: area.y,
+            ..saved
+        };
+        let sized = usable_state_scaled(at_home, &[area], &[primary.scale_factor()])?;
+        Some(centred(sized, area))
+    })?;
     // Position first: moving onto a monitor with another DPI rescales the
     // window, which would undo a size set before the move.
     let _ = window.set_position(PhysicalPosition::new(state.x, state.y));

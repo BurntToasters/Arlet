@@ -11,6 +11,15 @@ const SLIDER = `.player-bar input[aria-label="Playback position"]`;
 const TITLE = `document.querySelector(".player-bar .player-track-copy strong")?.textContent`;
 const PLAY_LABEL = `document.querySelector(".play-button")?.getAttribute("aria-label")`;
 const VALUE = `document.querySelector(${JSON.stringify(SLIDER)})?.value`;
+const SLIDER_FOCUSED = `document.activeElement === document.querySelector(${JSON.stringify(SLIDER)})`;
+const SPOKEN = `document.querySelector(${JSON.stringify(SLIDER)})?.getAttribute("aria-valuetext")`;
+const SEEK_HELD = `window.__ARLET_E2E_MUSIC__.snapshot().seekHeld`;
+const CTRL = 2;
+const KEY = {
+  space: { key: " ", code: "Space", keyCode: 32, text: " " },
+  left: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  right: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+};
 
 const waitFor = (page, expression, timeoutMs = 5_000) =>
   pollFor(page, expression, timeoutMs, 50);
@@ -85,6 +94,177 @@ async function seekedTo(page, before, seconds) {
     page,
     `window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${before.transitions.length}).some((item) => item.type === "seekToTime" && item.seconds === ${seconds})`,
   );
+}
+
+async function press(page, key, modifiers = 0) {
+  const base = {
+    key: key.key,
+    code: key.code,
+    windowsVirtualKeyCode: key.keyCode,
+    modifiers,
+  };
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    ...base,
+    ...(key.text ? { text: key.text, unmodifiedText: key.text } : {}),
+  });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  await sleep(150);
+}
+
+const countSince = (before, after, type) =>
+  after.transitions
+    .slice(before.transitions.length)
+    .filter((item) => item.type === type).length;
+
+/*
+ * Keys and presses on a slider that has focus. Failure modes: Space or Ctrl+
+ * arrows die on the slider; its own arrows stop working; a screen reader is
+ * given a new time on every tick; a press just off the line misses; a press
+ * held across a song change seeks in the next song.
+ */
+async function checkSliderInput(page, check) {
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  await tick(page, 100);
+  await waitFor(page, `${VALUE} === "100"`);
+  await clickAt(page, 0.5);
+  const focused = await page.evaluate(`return ${SLIDER_FOCUSED};`);
+  await sleep(350);
+  let before = await snapshot(page);
+  await press(page, KEY.space);
+  const paused = await waitFor(page, `${PLAY_LABEL} === "Play"`, 2_000);
+  await sleep(350);
+  await press(page, KEY.space);
+  const resumed = await waitFor(page, `${PLAY_LABEL} === "Pause"`, 2_000);
+  let after = await snapshot(page);
+  check(
+    "after a click on the position slider, Space pauses and Space again resumes",
+    focused &&
+      paused &&
+      resumed &&
+      countSince(before, after, "pause") === 1 &&
+      countSince(before, after, "play") === 1,
+    { focused, paused, resumed },
+  );
+
+  await clickAt(page, 0.5);
+  before = await snapshot(page);
+  await press(page, KEY.right, CTRL);
+  const skipped = await waitFor(page, `${TITLE} === "Album Track B"`, 3_000);
+  after = await snapshot(page);
+  check(
+    "after a click on the position slider, Ctrl+Right plays the next song",
+    skipped && countSince(before, after, "next") === 1,
+    { skipped, seeks: seeksSince(before, after) },
+  );
+  if (skipped) {
+    await sleep(350);
+    await press(page, KEY.left, CTRL);
+    await waitFor(page, `${TITLE} === "Album Track A"`, 3_000);
+  }
+
+  await tick(page, 60);
+  await clickAt(page, 0.5);
+  const at = (await slider(page)).value;
+  await waitFor(page, `${VALUE} === "${at}"`);
+  before = await snapshot(page);
+  await press(page, KEY.right);
+  check(
+    "the focused position slider still takes a bare arrow itself",
+    await seekedTo(page, before, at + 1),
+    { at, seeks: seeksSince(before, await snapshot(page)) },
+  );
+
+  // Refocused, so the spoken text is the one a screen reader hears on arrival.
+  await waitFor(page, `${VALUE} === "${at + 1}"`);
+  // The fixture seeks after 250 ms, as live MusicKit does, and until then the
+  // app holds the target against ticks.
+  await sleep(500);
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
+  // The blur reaches the page first, so the watch starts on settled text.
+  await waitFor(page, `${SPOKEN} === "${formatTime(at + 1)} of 3:00"`);
+  await page.evaluate(`
+    const input = document.querySelector(${JSON.stringify(SLIDER)});
+    input.focus();
+    window.__ARLET_E2E_SPOKEN__ = [];
+    window.__ARLET_E2E_SPOKEN_WATCH__ = new MutationObserver(() => {
+      window.__ARLET_E2E_SPOKEN__.push(input.getAttribute("aria-valuetext"));
+    });
+    window.__ARLET_E2E_SPOKEN_WATCH__.observe(input, {
+      attributes: true,
+      attributeFilter: ["aria-valuetext"],
+    });
+    return true;`);
+  const spoken = () =>
+    page.evaluate(`return window.__ARLET_E2E_SPOKEN__.slice();`);
+  try {
+    for (const step of [2, 3, 4]) await tick(page, at + step);
+    const moved = await waitFor(page, `${VALUE} === "${at + 4}"`, 2_000);
+    const onTicks = await spoken();
+    check(
+      "a focused position slider keeps its spoken time through playback ticks",
+      moved && onTicks.length === 0,
+      { at, onTicks },
+    );
+    await press(page, KEY.right);
+    await sleep(300);
+    const onArrow = (await spoken()).slice(onTicks.length);
+    check(
+      "an arrow key on the position slider speaks the new time once, without the total",
+      JSON.stringify(onArrow) === JSON.stringify([formatTime(at + 5)]),
+      { at, onArrow },
+    );
+  } finally {
+    await page.evaluate(`
+      window.__ARLET_E2E_SPOKEN_WATCH__?.disconnect();
+      delete window.__ARLET_E2E_SPOKEN_WATCH__;
+      delete window.__ARLET_E2E_SPOKEN__;
+      document.activeElement?.blur();
+      return true;`);
+  }
+
+  await tick(page, 100);
+  await waitFor(page, `${VALUE} === "100"`);
+  const line = await pointAt(page, 0.3);
+  const above = { x: line.x, y: line.y - 7 };
+  before = await snapshot(page);
+  await mouse(page, "mousePressed", above);
+  await mouse(page, "mouseReleased", above);
+  await sleep(300);
+  after = await snapshot(page);
+  check(
+    "a click 7px above the position line still seeks",
+    seeksSince(before, after).length === 1,
+    { above, seeks: seeksSince(before, after) },
+  );
+
+  await tick(page, 50);
+  before = await snapshot(page);
+  await mouse(page, "mousePressed", await pointAt(page, 0.6));
+  await fixtureCall(page, "setCurrentTrack", ["song-a"]);
+  const changed = await waitFor(page, `${TITLE} === "Track A"`, 3_000);
+  // The new song's length arrives, so the slider stays usable under the press.
+  await tick(page, 5);
+  const to = await pointAt(page, 0.8);
+  await mouse(page, "mouseMoved", to);
+  await mouse(page, "mouseReleased", to);
+  await sleep(400);
+  after = await snapshot(page);
+  check(
+    "a position slider press held across a song change seeks nothing",
+    changed && seeksSince(before, after).length === 0,
+    { changed, seeks: seeksSince(before, after) },
+  );
+  await tick(page, 20);
+  await waitFor(page, `${VALUE} === "20"`);
+  before = await snapshot(page);
+  const next = await clickAt(page, 0.4);
+  check(
+    "the next press on the position slider after a song change seeks",
+    await seekedTo(page, before, next),
+    { next, seeks: seeksSince(before, await snapshot(page)) },
+  );
+  await page.evaluate(`document.activeElement?.blur(); return true;`);
 }
 
 /** Clicks, drags, and seeks against playback ticks and slow seeks. */
@@ -225,11 +405,10 @@ export async function runSeek({ page, check }) {
     // 4. Two seeks in flight; the older one finishes first.
     before = await snapshot(page);
     const older = await clickAt(page, 0.3);
+    // Live MusicKit drops a seek that another follows within 250 ms.
+    await waitFor(page, `${SEEK_HELD} === 1`);
     const newer = await clickAt(page, 0.6);
-    const bothHeld = await waitFor(
-      page,
-      `window.__ARLET_E2E_MUSIC__.snapshot().seekHeld === 2`,
-    );
+    const bothHeld = await waitFor(page, `${SEEK_HELD} === 2`);
     await fixtureCall(page, "releaseSeek", [1]);
     await sleep(100);
     const afterOlder = await slider(page);
@@ -338,4 +517,5 @@ export async function runSeek({ page, check }) {
     await fixtureCall(page, "configure", [{ holdSeek: false }]);
     await fixtureCall(page, "releaseSeek");
   }
+  await checkSliderInput(page, check);
 }

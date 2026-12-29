@@ -130,6 +130,11 @@
   color: var(--text-muted);
 }
 
+/* Windows draws the front square at the lower left. */
+.window-control .restore-icon {
+  transform: scaleX(-1);
+}
+
 .window-control:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--text);

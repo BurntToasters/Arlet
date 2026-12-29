@@ -217,6 +217,11 @@
     grid-column: 1 / -1;
     grid-row: 2;
   }
+  /* The row is 18px tall here. */
+  .player-bar .player-progress input {
+    height: 18px;
+    margin: -7px 0;
+  }
   .player-actions {
     grid-column: 1 / -1;
     grid-row: 3;

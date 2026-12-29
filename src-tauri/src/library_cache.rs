@@ -128,6 +128,11 @@ const DELETE_IF_ORPHAN: &str = "DELETE FROM music_resources
     AND NOT EXISTS (SELECT 1 FROM music_page_items
       WHERE scope = ?1 AND resource_type = ?2 AND resource_id = ?3)";
 
+const OWN_ROW_SECTIONS: [&str; 4] = ["album:", "artist:", "playlist:", "playlist-folder:"];
+
+/// A write-ahead log past this is truncated when SQLite next restarts it.
+const WAL_SIZE_LIMIT: i64 = 4 * 1024 * 1024;
+
 /// Free pages above this share of the file trigger a VACUUM on open.
 const VACUUM_FREE_RATIO: f64 = 0.25;
 
@@ -142,6 +147,21 @@ fn sql_error(error: rusqlite::Error) -> String {
         CORRUPTION_SEEN.set(true);
     }
     format!("Library cache error: {error}")
+}
+
+/// Release builds have no console, so failures go to arlet.log. Messages carry
+/// error codes only: SQLite error text can hold a profile path.
+fn log_failure(message: &str) {
+    // Unit tests damage files on purpose; they must not write to the real log.
+    if !cfg!(test) {
+        crate::logging::write_native_log(message);
+    }
+}
+
+fn error_code(error: &rusqlite::Error) -> String {
+    error
+        .sqlite_error_code()
+        .map_or_else(|| "unknown error".to_string(), |code| format!("{code:?}"))
 }
 
 fn check_key(name: &str, value: &str) -> Result<(), String> {
@@ -254,14 +274,32 @@ fn tune_journal(conn: &Connection) {
         row.get::<_, String>(0)
     }) {
         Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
-        Ok(mode) => eprintln!("Library cache WAL unavailable, journal mode is {mode}"),
-        Err(error) => eprintln!("Library cache WAL unavailable: {error}"),
+        Ok(mode) => log_failure(&format!(
+            "Library cache WAL unavailable, journal mode is {mode}"
+        )),
+        Err(error) => log_failure(&format!(
+            "Library cache WAL unavailable: {}",
+            error_code(&error)
+        )),
     }
     if let Err(error) = conn.pragma_update(None, "synchronous", "NORMAL") {
-        eprintln!("Library cache synchronous setting failed: {error}");
+        log_failure(&format!(
+            "Library cache synchronous setting failed: {}",
+            error_code(&error)
+        ));
     }
     if let Err(error) = conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(())) {
-        eprintln!("Library cache secure delete setting failed: {error}");
+        log_failure(&format!(
+            "Library cache secure delete setting failed: {}",
+            error_code(&error)
+        ));
+    }
+    let limit = format!("PRAGMA journal_size_limit = {WAL_SIZE_LIMIT}");
+    if let Err(error) = conn.query_row(&limit, [], |_| Ok(())) {
+        log_failure(&format!(
+            "Library cache log size limit failed: {}",
+            error_code(&error)
+        ));
     }
 }
 
@@ -271,8 +309,11 @@ fn truncate_wal(conn: &Connection) {
         row.get::<_, i64>(0)
     }) {
         Ok(0) => {}
-        Ok(_) => eprintln!("Library cache checkpoint was blocked"),
-        Err(error) => eprintln!("Library cache checkpoint failed: {error}"),
+        Ok(_) => log_failure("Library cache checkpoint was blocked"),
+        Err(error) => log_failure(&format!(
+            "Library cache checkpoint failed: {}",
+            error_code(&error)
+        )),
     }
 }
 
@@ -289,8 +330,14 @@ fn compact_if_sparse(path: &std::path::Path) {
         |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0));
     if let (Ok(pages), Ok(free)) = (pragma("page_count"), pragma("freelist_count")) {
         if pages > 0 && free as f64 / pages as f64 > VACUUM_FREE_RATIO {
-            if let Err(error) = conn.execute_batch("VACUUM") {
-                eprintln!("Library cache VACUUM failed: {error}");
+            match conn.execute_batch("VACUUM") {
+                // The compacted database went through the log, which would
+                // otherwise keep that size.
+                Ok(()) => truncate_wal(&conn),
+                Err(error) => log_failure(&format!(
+                    "Library cache VACUUM failed: {}",
+                    error_code(&error)
+                )),
             }
         }
     }
@@ -332,9 +379,19 @@ pub fn open_at(path: &std::path::Path) -> Result<Connection, String> {
         Ok(conn) => Ok(conn),
         Err(first) if first.disposable => {
             // A file that could not be deleted fails the reopen below.
-            let _ = delete_database_files(path);
-            open_and_migrate(path)
-                .map_err(|second| format!("{}; reset failed: {}", first.message, second.message))
+            match delete_database_files(path) {
+                Ok(()) => log_failure(
+                    "Library cache was damaged or from a newer Arlet and was deleted; it is rebuilt.",
+                ),
+                // std::io error text carries no path.
+                Err(error) => log_failure(&format!(
+                    "Unable to delete the unusable library cache: {error}"
+                )),
+            }
+            open_and_migrate(path).map_err(|second| {
+                log_failure("Library cache could not be rebuilt.");
+                format!("{}; reset failed: {}", first.message, second.message)
+            })
         }
         Err(first) => Err(first.message),
     }
@@ -584,7 +641,7 @@ fn evict_section_overflow(
         };
         let previous = linked_resources(
             tx,
-            "SELECT DISTINCT resource_type, resource_id FROM music_page_items
+            "SELECT resource_type, resource_id FROM music_page_items
              WHERE scope = ?1 AND section = ?2 AND cursor = ?3",
             &[scope, section, &oldest],
         )?;
@@ -661,7 +718,7 @@ fn evict_database_overflow(
         let previous = {
             let mut statement = tx
                 .prepare_cached(
-                    "SELECT DISTINCT resource_type, resource_id FROM music_page_items
+                    "SELECT resource_type, resource_id FROM music_page_items
                      WHERE scope = ?1 AND section = ?2 AND cursor IN (
                        SELECT cursor FROM music_pages
                        WHERE scope = ?1 AND section = ?2 AND updated_at = ?3
@@ -765,6 +822,11 @@ fn write_page_rows(
     .map_err(sql_error)?
     .execute([scope, section, cursor])
     .map_err(sql_error)?;
+    // Detail and folder lists save less of an item than the library lists do,
+    // so their rows are not shared.
+    let own_rows = OWN_ROW_SECTIONS
+        .iter()
+        .any(|prefix| section.starts_with(prefix));
     let mut payload_bytes = 0usize;
     // Keys take space in the rows and indexes too, so the section cap counts them.
     let key_bytes = scope.len() + section.len() + cursor.len();
@@ -775,7 +837,8 @@ fn write_page_rows(
                 "INSERT INTO music_resources(scope, resource_type, resource_id, payload, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(scope, resource_type, resource_id) DO UPDATE SET
-                   payload = excluded.payload, updated_at = excluded.updated_at",
+                   payload = excluded.payload, updated_at = excluded.updated_at
+                 WHERE payload <> excluded.payload",
             )
             .map_err(sql_error)?;
         let mut link = tx
@@ -788,9 +851,17 @@ fn write_page_rows(
             let kind = resource_type(item);
             check_key("item type", &kind)?;
             // Id-less items get a slot-scoped key so they cannot collide.
-            let id =
-                resource_id(item).unwrap_or_else(|| format!("slot:{section}:{cursor}:{position}"));
-            check_key("item id", &id)?;
+            let id = match resource_id(item) {
+                Some(id) => {
+                    check_key("item id", &id)?;
+                    if own_rows {
+                        format!("{section}:{id}")
+                    } else {
+                        id
+                    }
+                }
+                None => format!("slot:{section}:{cursor}:{position}"),
+            };
             let payload = item.to_string();
             payload_bytes = payload_bytes.saturating_add(payload.len());
             if payload_bytes > MAX_PAGE_BYTES {
@@ -888,7 +959,8 @@ pub fn replace_section(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
-    clear_section_rows(&tx, scope, section)?;
+    // Orphans are dropped last, so an item the new list keeps is not rewritten.
+    let mut previous = unlink_section_rows(&tx, scope, section)?;
     // Both caps are checked after every page, so a refused replacement never
     // grows the write-ahead log far past them.
     for page in pages {
@@ -899,9 +971,14 @@ pub fn replace_section(
                 "Library cache section exceeds its caps ({page_count} pages, {bytes} bytes)"
             ));
         }
+        // The old items must not count against the cap when it is nearly full.
+        if database_used_bytes(&tx)? > MAX_DATABASE_BYTES {
+            delete_orphans(&tx, scope, &std::mem::take(&mut previous))?;
+        }
         evict_database_overflow(&tx, scope, section, None, MAX_DATABASE_BYTES)?;
         check_database_cap(&tx, MAX_DATABASE_BYTES)?;
     }
+    delete_orphans(&tx, scope, &previous)?;
     tx.commit().map_err(sql_error)
 }
 
@@ -937,16 +1014,18 @@ fn delete_orphans(
     Ok(())
 }
 
-/// Empties one section inside an open transaction, deleting resources that
-/// lost their last page link.
-fn clear_section_rows(
+/// Removes a section's pages inside an open transaction and returns what they
+/// linked to. The caller drops the resources that stay without a link.
+fn unlink_section_rows(
     tx: &rusqlite::Transaction<'_>,
     scope: &str,
     section: &str,
-) -> Result<(), String> {
+) -> Result<Vec<(String, String)>, String> {
+    // No DISTINCT: it makes SQLite walk every cached item of the account. A
+    // repeated id only repeats a delete that does nothing.
     let previous = linked_resources(
         tx,
-        "SELECT DISTINCT resource_type, resource_id FROM music_page_items
+        "SELECT resource_type, resource_id FROM music_page_items
          WHERE scope = ?1 AND section = ?2",
         &[scope, section],
     )?;
@@ -958,7 +1037,7 @@ fn clear_section_rows(
         .execute([scope, section])
         .map_err(sql_error)?;
     }
-    delete_orphans(tx, scope, &previous)
+    Ok(previous)
 }
 
 pub fn clear_section(conn: &mut Connection, scope: &str, section: &str) -> Result<(), String> {
@@ -967,7 +1046,8 @@ pub fn clear_section(conn: &mut Connection, scope: &str, section: &str) -> Resul
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
-    clear_section_rows(&tx, scope, section)?;
+    let previous = unlink_section_rows(&tx, scope, section)?;
+    delete_orphans(&tx, scope, &previous)?;
     tx.commit().map_err(sql_error)
 }
 
@@ -1082,7 +1162,15 @@ fn discard_database(app: &tauri::AppHandle, damaged: Option<u64>) -> Result<(), 
     state.ready.store(false, Ordering::Release);
     *reader = None;
     *connection = None;
-    delete_database_files(&database_path(app)?)?;
+    let path = database_path(app)?;
+    delete_database_files(&path).inspect_err(|error| {
+        log_failure(&format!("Unable to delete the library cache: {error}"));
+    })?;
+    log_failure(if damaged.is_some() {
+        "Library cache was damaged and was deleted; it is rebuilt."
+    } else {
+        "Library cache could not be cleared, so its file was deleted."
+    });
     state.generation.fetch_add(1, Ordering::AcqRel);
     Ok(())
 }
@@ -1102,10 +1190,8 @@ fn recovering<T>(app: &tauri::AppHandle, run: impl Fn() -> Result<T, String>) ->
     }
     match discard_database(app, Some(generation)) {
         Ok(()) => run(),
-        Err(error) => {
-            eprintln!("Unable to delete the damaged library cache: {error}");
-            result
-        }
+        // discard_database logged it.
+        Err(_) => result,
     }
 }
 
@@ -1743,5 +1829,108 @@ mod tests {
             )
             .unwrap();
         assert_eq!(orphans, 0);
+    }
+
+    // Failure modes of replacing a section: a page the new list no longer has
+    // stays and its items come back; a dropped item stays stored; an item moved
+    // to another page is lost; a changed item or order is not saved; an item
+    // another section holds is deleted; an unchanged list rewrites its rows.
+    #[test]
+    fn replacement_writes_only_what_changed() {
+        let mut conn = memory();
+        let pages = |first: Vec<Value>, second: Vec<Value>, at: i64| {
+            vec![
+                page(None, first, Some("p2"), at),
+                page(Some("p2"), second, None, at),
+            ]
+        };
+        let stored = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM music_resources", [], |row| row.get(0))
+                .unwrap()
+        };
+        let written = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT n FROM written", [], |row| row.get(0))
+                .unwrap()
+        };
+        let list = pages(songs("a", 50), songs("b", 50), 1);
+        replace_section(&mut conn, "s", "songs", &list).unwrap();
+        write_page(&mut conn, "s", "other", &page(None, songs("b", 1), None, 1)).unwrap();
+
+        conn.execute_batch(
+            "CREATE TEMP TABLE written(n INTEGER); INSERT INTO written VALUES (0);
+             CREATE TEMP TRIGGER added AFTER INSERT ON main.music_resources
+               BEGIN UPDATE written SET n = n + 1; END;
+             CREATE TEMP TRIGGER changed AFTER UPDATE ON main.music_resources
+               BEGIN UPDATE written SET n = n + 1; END;
+             CREATE TEMP TRIGGER removed AFTER DELETE ON main.music_resources
+               BEGIN UPDATE written SET n = n + 1; END;",
+        )
+        .unwrap();
+        replace_section(
+            &mut conn,
+            "s",
+            "songs",
+            &pages(songs("a", 50), songs("b", 50), 2),
+        )
+        .unwrap();
+        assert_eq!(written(&conn), 0);
+
+        // Reversed, one song renamed, and one moved from the second page.
+        let mut first = songs("a", 50);
+        first.reverse();
+        first[0]["title"] = json!("renamed");
+        first.push(songs("b", 50).remove(10));
+        replace_section(&mut conn, "s", "songs", &pages(first, songs("b", 10), 3)).unwrap();
+        let section = read_section(&conn, "s", "songs").unwrap().unwrap();
+        let ids = read_ids(&section.items);
+        assert_eq!(ids.len(), 61);
+        assert_eq!(ids[0], "a-49");
+        assert_eq!(ids[50], "b-10");
+        assert_eq!(parsed(&section.items[0])["title"], "renamed");
+        assert_eq!(stored(&conn), 61);
+
+        replace_section(
+            &mut conn,
+            "s",
+            "songs",
+            &[page(None, songs("a", 2), None, 4)],
+        )
+        .unwrap();
+        let section = read_section(&conn, "s", "songs").unwrap().unwrap();
+        assert_eq!(read_ids(&section.items), ["a-0", "a-1"]);
+        assert!(read_page(&conn, "s", "songs", Some("p2"))
+            .unwrap()
+            .is_none());
+        // Two songs here and one the other section holds.
+        assert_eq!(stored(&conn), 3);
+        assert_eq!(
+            read_ids(&read_section(&conn, "s", "other").unwrap().unwrap().items),
+            ["b-0"]
+        );
+    }
+
+    // Failure modes of detail and folder rows: a detail header or a folder's
+    // playlist replaces the fuller item the library list saved, or the list
+    // replaces theirs; a replaced detail list leaves its own rows behind.
+    #[test]
+    fn detail_and_folder_lists_keep_their_own_rows() {
+        let mut conn = memory();
+        let item = |mark: &str| vec![json!({"type": "library-playlists", "id": "p.1", "m": mark})];
+        let sections = ["playlists", "playlist:p.1", "playlist-folder:root"];
+        for section in sections {
+            write_page(&mut conn, "s", section, &page(None, item(section), None, 1)).unwrap();
+        }
+        for section in sections {
+            let stored = read_section(&conn, "s", section).unwrap().unwrap();
+            assert_eq!(parsed(&stored.items[0])["m"], section);
+            assert_eq!(parsed(&stored.items[0])["id"], "p.1");
+        }
+        for section in sections {
+            clear_section(&mut conn, "s", section).unwrap();
+        }
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM music_resources", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

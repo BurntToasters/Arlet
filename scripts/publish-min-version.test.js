@@ -21,6 +21,12 @@ import {
   CDN_POLL_ATTEMPTS,
   CDN_POLL_INTERVAL_MS,
 } from "./publish-musickit-token.js";
+import {
+  pinnedRoot,
+  publicKeyText,
+  signMinisign,
+  throwawayKey,
+} from "./minisign-fixture.js";
 
 // Failure modes this file guards, written before scripts/publish-min-version.js.
 // Live read (min-version.json on the CDN):
@@ -48,7 +54,7 @@ import {
 
 // Secrets and arguments:
 // - Secrets never reach logs or errors; the signer gets only the signing key, and
-//   cargo and doctl get no release secret at all.
+//   doctl gets no release secret at all.
 // - Missing --stable or --beta, a non-integer --issued-at, and unknown flags are refused.
 
 // Helpers:
@@ -81,9 +87,10 @@ const SECRET_VALUES = [
   SIGNING_KEY,
   SIGNING_PASSWORD,
 ];
-const FAKE_SIGNATURE = Buffer.from(
-  "untrusted comment: signature from minisign secret key\nRUQfixture\ntrusted comment: timestamp:1\tfile:policy\nAAAA\n",
-).toString("base64");
+const KEY = throwawayKey();
+const OTHER_KEY = throwawayKey();
+const verifyRoot = pinnedRoot(publicKeyText(KEY));
+test.after(() => rmSync(verifyRoot, { recursive: true, force: true }));
 const ENV = {
   ARLET_TOKEN_SPACES_KEY: SPACES_KEY,
   ARLET_TOKEN_SPACES_SECRET: SPACES_SECRET,
@@ -102,18 +109,20 @@ const DEFAULT_FEED = {
   "latest-windows-beta-aarch64-nsis.json": "0.9.1-beta.2",
 };
 
-const liveBody = (overrides = {}) =>
-  `${JSON.stringify(
-    {
-      issuedAt: NOW - 3600,
-      stable: "0.8.0",
-      beta: "0.8.1-beta.1",
-      signature: FAKE_SIGNATURE,
-      ...overrides,
-    },
+function liveBody({ key = KEY, ...overrides } = {}) {
+  const policy = {
+    issuedAt: NOW - 3600,
+    stable: "0.8.0",
+    beta: "0.8.1-beta.1",
+    ...overrides,
+  };
+  const payload = `arlet-minimum-version-v1\n${policy.issuedAt}\n${policy.stable}\n${policy.beta}`;
+  return `${JSON.stringify(
+    { ...policy, signature: signMinisign(key, payload) },
     null,
     2,
   )}\n`;
+}
 
 function makeWorld(initial = {}) {
   const world = {
@@ -128,7 +137,7 @@ function makeWorld(initial = {}) {
     readback: null,
     cdnStalePolls: 0,
     flushed: false,
-    cargoFail: () => false,
+    signerKey: KEY,
     signerStatus: 0,
     doctlGetOrigin: HOST,
     doctlFlushStatus: 0,
@@ -198,18 +207,11 @@ function makeWorld(initial = {}) {
         return { status, stdout: "", stderr: "" };
       }
     }
-    if (cmd === "cargo") {
-      const payload = readFileSync(args[args.length - 2], "utf8");
-      return {
-        status: world.cargoFail(payload) ? 1 : 0,
-        stdout: "",
-        stderr: "",
-      };
-    }
     if (cmd === process.execPath && args.includes("signer")) {
       const file = args[args.length - 1];
       if (world.signerStatus === 0) {
-        writeFileSync(`${file}.sig`, `${FAKE_SIGNATURE}\n`);
+        world.signature = signMinisign(world.signerKey, readFileSync(file));
+        writeFileSync(`${file}.sig`, `${world.signature}\n`);
       }
       return {
         status: world.signerStatus,
@@ -232,7 +234,7 @@ function fixture({ world: worldInit = {}, env = {}, options = {} } = {}) {
   const tempRoot = mkdtempSync(path.join(tmpdir(), "arlet-min-publish-temp-"));
   const world = makeWorld(worldInit);
   const publishOptions = {
-    root: testRoot,
+    root: verifyRoot,
     tempRoot,
     env: { ...ENV, ...env },
     fetchFn: world.fetchFn,
@@ -340,10 +342,7 @@ test("an unreachable live policy, a server error, or a body that is not a policy
 test("a live policy whose signature does not verify refuses before upload", async () => {
   await withFixture(
     {
-      world: {
-        live: { status: 200, body: liveBody() },
-        cargoFail: (payload) => payload.includes("\n0.8.0\n"),
-      },
+      world: { live: { status: 200, body: liveBody({ key: OTHER_KEY }) } },
     },
     async (fx) => {
       await assert.rejects(
@@ -521,16 +520,13 @@ test("a failing signer or a candidate that does not verify uploads nothing", asy
     assertNoUploadOrFlush(fx.world);
     assert.deepEqual(readdirSync(fx.tempRoot), []);
   });
-  await withFixture(
-    { world: { cargoFail: (payload) => payload.includes("\n0.9.0\n") } },
-    async (fx) => {
-      await assert.rejects(
-        publishMinimumVersion(fx.publishOptions),
-        /does not verify against plugins\.updater\.pubkey/,
-      );
-      assertNoUploadOrFlush(fx.world);
-    },
-  );
+  await withFixture({ world: { signerKey: OTHER_KEY } }, async (fx) => {
+    await assert.rejects(
+      publishMinimumVersion(fx.publishOptions),
+      /does not verify against plugins\.updater\.pubkey/,
+    );
+    assertNoUploadOrFlush(fx.world);
+  });
 });
 
 test("a CDN endpoint whose origin is another Space refuses before upload", async () => {
@@ -564,7 +560,7 @@ test("dry run signs and checks, prints only non-secret fields, and never uploads
     assert.match(printed, new RegExp(String(NOW)));
     assert.match(printed, /0\.9\.0/);
     assert.match(printed, /0\.9\.1-beta\.2/);
-    assert.equal(printed.includes(FAKE_SIGNATURE), false);
+    assert.equal(printed.includes(fx.world.signature), false);
   });
 });
 
@@ -668,7 +664,7 @@ test("secrets never reach logs or errors, and each child gets only the env it ne
       fetchFn: fx.publishOptions.fetchFn,
       runner: fx.publishOptions.runner,
       sleep: fx.publishOptions.sleep,
-      root: testRoot,
+      root: verifyRoot,
       tempRoot: fx.tempRoot,
       nowMs: NOW_MS,
       log: (line) => fx.world.logs.push(line),
@@ -687,11 +683,8 @@ test("secrets never reach logs or errors, and each child gets only the env it ne
     assert.equal(signer.env.TAURI_SIGNING_PRIVATE_KEY, SIGNING_KEY);
     assert.equal(signer.env.ARLET_TOKEN_SPACES_SECRET, undefined);
     assert.equal(signer.env.GPG_PASSPHRASE, undefined);
-    const children = [
-      ...runsOf(fx.world, "cargo"),
-      ...runsOf(fx.world, "doctl"),
-    ];
-    assert.ok(children.length >= 3);
+    const children = runsOf(fx.world, "doctl");
+    assert.ok(children.length >= 2);
     for (const child of children) {
       assert.equal(child.env.TAURI_SIGNING_PRIVATE_KEY, undefined);
       assert.equal(child.env.ARLET_TOKEN_SPACES_SECRET, undefined);
@@ -772,7 +765,7 @@ test("the uploaded policy keeps the fixed key order, ends with a newline, and st
     beta: "0.9.1-beta.2",
     stable: "0.9.0",
     issuedAt: NOW,
-    signature: FAKE_SIGNATURE,
+    signature: signMinisign(KEY, "policy"),
   });
   const text = body.toString("utf8");
   assert.equal(text.endsWith("\n"), true);

@@ -56,6 +56,9 @@ export function createTimelineSync(
     | { at: number; position: number; duration: number; playing: boolean }
     | undefined;
   return ({ positionSeconds, durationSeconds, playing }) => {
+    // Without a session every send is dropped. The session update sends the
+    // timeline itself, so nothing is lost.
+    if (!sessionExists) return;
     const at = now();
     if (last) {
       const elapsed = last.playing ? (at - last.at) / 1000 : 0;
@@ -69,15 +72,12 @@ export function createTimelineSync(
         return;
       }
     }
-    // A dropped timeline is not recorded, so the next tick sends it again.
-    if (sessionExists) {
-      last = {
-        at,
-        position: positionSeconds,
-        duration: durationSeconds,
-        playing,
-      };
-    }
+    last = {
+      at,
+      position: positionSeconds,
+      duration: durationSeconds,
+      playing,
+    };
     send({ positionSeconds, durationSeconds });
   };
 }

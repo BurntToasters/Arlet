@@ -24,6 +24,18 @@ import { createPlaylistFolderLoader } from "./library-loader-folders.ts";
 
 export type { DetailLoadOptions } from "./library-loader-helpers.ts";
 
+/** Lists an added song, album or playlist can appear in. */
+const CHANGED_BY_ADD: readonly LibrarySection[] = [
+  "recent",
+  "songs",
+  "albums",
+  "artists",
+  "playlists",
+];
+
+/** Apple accepts a change before it has finished it. */
+const CHANGE_SETTLE_MS = 2_000;
+
 /**
  * Library, Home, and detail loading with stale-while-revalidate caching.
  * Owns the library client, the request generations, and the SQLite cache.
@@ -115,11 +127,35 @@ export function createLibraryLoader(
     }
     const results = await Promise.allSettled([
       sections.refreshLibrarySection(section),
-      folders.loadPlaylistFolder(),
+      folders.loadPlaylistFolder(undefined, { refresh: true }),
     ]);
     for (const result of results) {
       if (result.status === "rejected") throw result.reason;
     }
+  };
+
+  /**
+   * Marks the changed lists to be read on their next visit, and reads the one
+   * on screen after a short wait.
+   */
+  const noteLibraryChange = (changed: readonly LibrarySection[]): void => {
+    sections.expire(changed);
+    if (changed.includes("playlists")) folders.expire();
+    const generation = cache.currentGeneration();
+    setTimeout(() => {
+      const route = getState().navigation;
+      if (route.kind !== "library" || !changed.includes(route.section)) return;
+      if (!isAccountGenerationCurrent(generation)) return;
+      const { section } = route;
+      const loads = [sections.loadLibrarySection(section)];
+      if (section === "playlists") loads.push(folders.loadPlaylistFolder());
+      void Promise.all(loads)
+        .catch((error: unknown) => {
+          log(`Library refresh after a change: ${safeErrorMessage(error)}`);
+        })
+        // Apple may still not list it, so the next visit looks again.
+        .then(() => sections.expire([section]));
+    }, CHANGE_SETTLE_MS);
   };
 
   const clearLibraryCache = (): Promise<void> =>
@@ -149,7 +185,13 @@ export function createLibraryLoader(
     loadDetail: details.loadDetail,
     loadPlaylist: details.loadPlaylist,
     loadPlaylistFolder: folders.loadPlaylistFolder,
-    refreshPlaylistsAfterMutation: folders.refreshPlaylistsAfterMutation,
+    refreshPlaylistsAfterMutation(failureLabel: string): Promise<void> {
+      noteLibraryChange(["recent"]);
+      return folders.refreshPlaylistsAfterMutation(failureLabel);
+    },
+    noteLibraryAdd(): void {
+      noteLibraryChange(CHANGED_BY_ADD);
+    },
   };
 }
 

@@ -253,6 +253,25 @@ pub async fn status(app: &AppHandle) -> MinVersionStatus {
     status_for(&current, state.latest.as_ref())
 }
 
+/// The floor from the last verified policy, without waiting for a download.
+/// `None` without one.
+pub fn cached_status(app: &AppHandle) -> Option<MinVersionStatus> {
+    let source = hosted_token::source_for_app(app).ok()?;
+    let disk = cache_path(app).and_then(|path| read_cache(&path, &source.public_key));
+    // A download in flight holds the lock; the disk copy is current then.
+    let held = app
+        .state::<MinVersionState>()
+        .inner
+        .try_lock()
+        .ok()
+        .and_then(|state| state.latest.clone());
+    let newest = [disk, held]
+        .into_iter()
+        .flatten()
+        .max_by_key(|policy| policy.issued_at)?;
+    Some(status_for(&app.package_info().version, Some(&newest)))
+}
+
 #[tauri::command]
 pub async fn min_version_status(app: AppHandle) -> MinVersionStatus {
     status(&app).await

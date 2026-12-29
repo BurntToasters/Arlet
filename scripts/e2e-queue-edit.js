@@ -119,14 +119,15 @@ export async function runQueueEdit({ page, check, dataDir }) {
   check("queue-edit playlist renders its first page", rowsReady);
   if (!rowsReady) return;
 
-  // Starting at the first song leaves both duplicates upcoming.
+  // Starting at the first song leaves the rest upcoming. MusicKit keeps one
+  // copy of a repeated song, at its last place, so the six rows queue as five.
   await page.evaluate(`
     document.querySelectorAll(".library-track-row")[0]?.click();
     return true;
   `);
   const started = await waitFor(page, `${PLAYER_TITLE} === "Track A"`);
   await openQueueDrawer(page);
-  const drawerReady = await waitFor(page, `${DRAWER_ROWS}.length === 6`);
+  const drawerReady = await waitFor(page, `${DRAWER_ROWS}.length === 5`);
   check(
     "queue-edit drawer shows the full playlist queue",
     started && drawerReady,
@@ -134,26 +135,40 @@ export async function runQueueEdit({ page, check, dataDir }) {
   if (!started || !drawerReady) return;
 
   // Phase 1, rebuild tier: removing the second duplicate must not remove the first.
+  // Play later adds that second copy at the end.
+  const addedCopy =
+    (await addByMenu(page, "song-duplicate", "play-later")) &&
+    (await showDrawerRows(page, 6));
+  const twoCopies = sameIds(ids(await snapshotOf(page)), [
+    "song-a",
+    "song-c",
+    "song-duplicate",
+    "song-e",
+    "song-f",
+    "song-duplicate",
+  ]);
   await page.evaluate(
     `window.__ARLET_E2E_MUSIC__.emitPlaybackTime(42); return true;`,
   );
   const mark1 = (await snapshotOf(page)).transitions.length;
   const removed1 = await page.evaluate(
-    `return ${clickRowControl(3, '[data-queue-action="remove"]')};`,
+    `return ${clickRowControl(5, '[data-queue-action="remove"]')};`,
   );
   const settled1 = await waitFor(page, rebuildSettled(mark1));
   const afterRemove = await snapshotOf(page);
   const rebuild = afterRemove.transitions.slice(mark1);
   const expectedAfterRemove = [
     "song-a",
-    "song-duplicate",
     "song-c",
+    "song-duplicate",
     "song-e",
     "song-f",
   ];
   check(
     "removing an upcoming duplicate removes only the selected occurrence",
-    removed1 &&
+    addedCopy &&
+      twoCopies &&
+      removed1 &&
       settled1 &&
       sameIds(ids(afterRemove), expectedAfterRemove) &&
       afterRemove.queue.index === 0,
@@ -773,6 +788,8 @@ export async function runQueueEdit({ page, check, dataDir }) {
   await checkKeepLargeCollection(page, check);
   await checkRefusedCommandKeepsAnswer(page, check);
   await checkHistory(page, check);
+  await checkRowMenus(page, check);
+  await checkRowTools(page, check);
   // Reloads the page, which also empties History for the later scenarios.
   await checkUnplayableRows(page, check, dataDir);
 }
@@ -801,6 +818,8 @@ async function checkRemoveFocus(page, check) {
   await fixtureCall(page, "reset");
   await dismissToasts(page);
   const playing = await playFirstRow(page);
+  // A sixth row, so five upcoming ones cover each case.
+  const added = await addByMenu(page, "extra-1", "play-later");
   const opened = await showDrawerRows(page, 6);
   const steps = [];
   // Rows 1 to 5 are upcoming: a middle one, the last one, then the rest.
@@ -828,6 +847,7 @@ async function checkRemoveFocus(page, check) {
   check(
     "Remove moves focus to the next row, else the previous one, else the drawer",
     playing &&
+      added &&
       opened &&
       steps.length === 5 &&
       steps.every((step) => step.pressed && step.focused),
@@ -1232,7 +1252,7 @@ async function checkKeepLargeCollection(page, check) {
   await waitFor(page, later);
   await page.evaluate(`${later}?.click(); return true;`);
   await openQueueDrawer(page);
-  // Six playlist songs and the first 500, less big-0001; the rest waits.
+  // Five playlist songs and the first 500, less big-0001; the rest waits.
   const added = await pollFor(
     page,
     `${REST_NOTE}.includes("700 more songs")`,
@@ -1348,7 +1368,6 @@ async function checkRefusedCommandKeepsAnswer(page, check) {
     const added = await waitForIds(page, [
       "song-a",
       "song-f",
-      "song-duplicate",
       "song-c",
       "song-duplicate",
       "song-e",
@@ -1489,14 +1508,11 @@ async function checkHistory(page, check) {
   await openQueueDrawer(page);
   const noneYet = await page.evaluate(`return !${HISTORY};`);
   await pressNext(page);
-  const second = await playing(page, "Duplicate Occurrence");
+  const second = await playing(page, "Track C");
   await openAlbum(page);
   await clickAlbumRow(page, 0);
   await playing(page, "Album Track A");
-  const afterReplace = await waitForHistory(page, [
-    "Track A",
-    "Duplicate Occurrence",
-  ]);
+  const afterReplace = await waitForHistory(page, ["Track A", "Track C"]);
   const layout = await page.evaluate(`
     const section = ${HISTORY};
     const list = document.querySelector(".queue-drawer .queue-list");
@@ -1512,19 +1528,14 @@ async function checkHistory(page, check) {
   await playing(page, "Album Track B");
   await playFirstRow(page);
   const replayed = await waitForHistory(page, [
-    "Duplicate Occurrence",
+    "Track C",
     "Album Track A",
     "Album Track B",
   ]);
   await openAlbum(page);
   await clickAlbumRow(page, 2);
   await playing(page, "Album Track C");
-  const order = [
-    "Duplicate Occurrence",
-    "Album Track A",
-    "Album Track B",
-    "Track A",
-  ];
+  const order = ["Track C", "Album Track A", "Album Track B", "Track A"];
   const onceOnly = await waitForHistory(page, order);
   await fixtureCall(page, "configure", [{ rejectSetQueue: true }]);
   const failureMark = await transitionMark(page);
@@ -1661,6 +1672,387 @@ async function checkHistory(page, check) {
   `);
 }
 
+const ROW_MENU = `document.querySelector(".context-menu")`;
+const UPCOMING_SHELL = (index) =>
+  `document.querySelectorAll(".queue-drawer .queue-list > li")[${index}]?.querySelector(".queue-row-shell")`;
+
+/** Right-clicks a row and returns the ids of the menu's items. */
+async function openRowMenu(page, expression) {
+  await page.evaluate(`
+    const node = ${expression};
+    const box = node?.getBoundingClientRect();
+    node?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.left + 8, clientY: box.top + 8 }));
+    return true;`);
+  await waitFor(page, ROW_MENU);
+  return page.evaluate(
+    `return [...document.querySelectorAll(".context-menu [data-menu-item]")].map((node) => node.dataset.menuItem);`,
+  );
+}
+
+async function chooseRowItem(page, id) {
+  const chosen = await page.evaluate(`
+    const item = document.querySelector('.context-menu [data-menu-item="${id}"]:not(:disabled)');
+    item?.click();
+    return Boolean(item);`);
+  if (chosen) await waitFor(page, `!${ROW_MENU}`);
+  return chosen;
+}
+
+async function closeRowMenu(page) {
+  await page.evaluate(`
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    return true;`);
+  return waitFor(page, `!${ROW_MENU}`);
+}
+
+const queueNow = async (page) => {
+  const { queue } = await snapshotOf(page);
+  return { ids: queue.items.map((item) => item.id), index: queue.index };
+};
+
+const rebuiltSince = async (page, mark) =>
+  (await playerCallsSince(page, mark)).some((item) => item.type === "setQueue");
+
+/**
+ * "Play now" in a row's menu, and Move to top. Failure modes: Play now replaces
+ * the queue with that one song, from a Playing Next, Autoplay, History or
+ * Library Songs row; Move to top is missing, offered for the song already next,
+ * or moves another song.
+ */
+async function checkRowMenus(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  const started = await playFirstRow(page);
+  const opened = await showDrawerRows(page, 5);
+
+  let mark = await transitionMark(page);
+  const before = await queueNow(page);
+  await openRowMenu(page, UPCOMING_SHELL(1));
+  await chooseRowItem(page, "play-now");
+  const jumped = await playing(page, "Track C");
+  const after = await queueNow(page);
+  check(
+    "Play now on a Playing Next row keeps the queue",
+    started &&
+      opened &&
+      jumped &&
+      after.index === 1 &&
+      sameIds(after.ids, before.ids) &&
+      !(await rebuiltSince(page, mark)),
+    { before, after },
+  );
+
+  // Track C (row 1) now plays, so row 2 is already next and row 4 is not.
+  const nextItems = await openRowMenu(page, UPCOMING_SHELL(2));
+  await closeRowMenu(page);
+  const currentItems = await openRowMenu(page, UPCOMING_SHELL(1));
+  await closeRowMenu(page);
+  // Through the row's More button, the keyboard's way to the menu.
+  await page.evaluate(`
+    const more = document.querySelectorAll(".queue-drawer .queue-list > li")[4]?.querySelector(".queue-row-more");
+    more?.focus();
+    more?.click();
+    return true;`);
+  await waitFor(page, ROW_MENU);
+  const chosen = await chooseRowItem(page, "move-to-top");
+  const expected = [...after.ids];
+  expected.splice(2, 0, ...expected.splice(4, 1));
+  const moved = await waitForIds(page, expected);
+  check(
+    "Move to top puts a row next, and is not offered for the song already next",
+    chosen &&
+      moved &&
+      !nextItems.includes("move-to-top") &&
+      !currentItems.includes("move-to-top"),
+    { chosen, expected, queue: await queueNow(page), nextItems, currentItems },
+  );
+  await dismissToasts(page);
+
+  // Another queue, so the songs heard above are in History.
+  await openAlbum(page);
+  await clickAlbumRow(page, 0);
+  await playing(page, "Album Track A");
+  await openQueueDrawer(page);
+  const historyRow = `document.querySelector('.queue-drawer .queue-history-shell[data-context-id="song-c"]')`;
+  const listed = await waitFor(page, historyRow);
+  mark = await transitionMark(page);
+  const albumQueue = await queueNow(page);
+  await openRowMenu(page, historyRow);
+  await chooseRowItem(page, "play-now");
+  const heard = await playing(page, "Track C");
+  const withHistory = await queueNow(page);
+  check(
+    "Play now on a History row plays it and keeps the queue",
+    listed &&
+      heard &&
+      sameIds(
+        withHistory.ids.filter((id) => id !== "song-c"),
+        albumQueue.ids,
+      ) &&
+      !(await rebuiltSince(page, mark)),
+    { albumQueue, withHistory },
+  );
+  await dismissToasts(page);
+
+  await page.evaluate(`
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    location.hash = "#/library/songs";
+    return true;`);
+  const songRow = `document.querySelectorAll(".song-row-shell")[1]`;
+  await fixtureCall(page, "reset");
+  const rows = await waitFor(
+    page,
+    `${songRow}?.querySelector("[data-row-play]")`,
+  );
+  const title = await page.evaluate(`return ${songRow}?.dataset.contextTitle;`);
+  await page.evaluate(
+    `${songRow}?.querySelector("[data-row-play]")?.click(); return true;`,
+  );
+  await answerQueueQuestion(page, "Clear");
+  const byClick = await playing(page, title);
+  await sleep(500);
+  const clicked = await queueNow(page);
+  await fixtureCall(page, "reset");
+  await openAlbum(page);
+  await clickAlbumRow(page, 0);
+  await playing(page, "Album Track A");
+  await page.evaluate(`location.hash = "#/library/songs"; return true;`);
+  await waitFor(
+    page,
+    `${songRow}?.dataset.contextTitle === ${JSON.stringify(title)}`,
+  );
+  await openRowMenu(page, songRow);
+  await chooseRowItem(page, "play-now");
+  await answerQueueQuestion(page, "Clear");
+  const byMenu = await playing(page, title);
+  await sleep(500);
+  const chosenQueue = await queueNow(page);
+  check(
+    "Play now on a Library Songs row queues what a click on the row queues",
+    rows &&
+      byClick &&
+      byMenu &&
+      clicked.ids.length > 1 &&
+      chosenQueue.index === clicked.index &&
+      sameIds(chosenQueue.ids, clicked.ids),
+    { title, clicked, chosenQueue },
+  );
+
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [{ autoplayStation: "ok" }]);
+  const autoplayBefore = await page.evaluate(`
+    const instance = window.MusicKit.getInstance();
+    const before = instance.autoplayEnabled === true;
+    instance.autoplayEnabled = true;
+    return before;`);
+  await playFirstRow(page);
+  await openQueueDrawer(page);
+  const autoplayRow = `document.querySelectorAll(".queue-drawer .queue-autoplay-list .queue-row-shell")[1]`;
+  const suggested = await waitFor(page, autoplayRow);
+  mark = await transitionMark(page);
+  const withAutoplay = await queueNow(page);
+  const songId = await page.evaluate(
+    `return ${autoplayRow}?.dataset.contextId;`,
+  );
+  const autoplayItems = await openRowMenu(page, autoplayRow);
+  await chooseRowItem(page, "play-now");
+  const picked = await waitFor(
+    page,
+    `document.querySelector(".player-bar .player-track")?.dataset.contextId === ${JSON.stringify(songId)}`,
+  );
+  const inPlace = await queueNow(page);
+  check(
+    "Play now on an Autoplay row selects it in the queue",
+    suggested &&
+      picked &&
+      !autoplayItems.includes("move-to-top") &&
+      sameIds(
+        inPlace.ids.slice(0, withAutoplay.ids.length),
+        withAutoplay.ids,
+      ) &&
+      !(await rebuiltSince(page, mark)),
+    { songId, withAutoplay, inPlace, autoplayItems },
+  );
+  await page.evaluate(`
+    window.MusicKit.getInstance().autoplayEnabled = ${autoplayBefore};
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    location.hash = "#/home";
+    return true;`);
+  await fixtureCall(page, "configure", [{ autoplayStation: "refused" }]);
+  await fixtureCall(page, "reset");
+}
+
+/* Preact keeps a row's listener on its button, and every render of the row
+ * makes a new one, so the same function means the row was not rendered. */
+const DRAWER_ROW_LISTENER = `(() => {
+  const node = document.querySelectorAll(".queue-drawer .queue-list .queue-row")[1];
+  for (const value of Object.values(node ?? {})) {
+    if (!value || typeof value !== "object") continue;
+    const found = Object.entries(value).find(([key, item]) => /click/i.test(key) && typeof item === "function");
+    if (found) return found[1];
+  }
+  return null;
+})()`;
+
+const toolsOpacity = (page, index) =>
+  page.evaluate(
+    `return getComputedStyle(${UPCOMING_SHELL(index)}.querySelector(".queue-row-tools")).opacity;`,
+  );
+
+/** Fires one drag event, on a row's shell or its list item. */
+const drag = (page, type, expression, outside = false) =>
+  page.evaluate(`
+    const node = ${expression};
+    node?.dispatchEvent(new DragEvent(${JSON.stringify(type)}, {
+      bubbles: true,
+      cancelable: true,
+      dataTransfer: new DataTransfer(),
+      relatedTarget: ${outside} ? document.body : null,
+    }));
+    return true;`);
+
+const DROP_MARKS = `[...document.querySelectorAll(".queue-drawer .queue-list .queue-row-shell")].flatMap((node, index) =>
+  node.classList.contains("is-drop-above") ? ["above " + index] : node.classList.contains("is-drop-below") ? ["below " + index] : [])`;
+
+const marksAre = (page, expected) =>
+  waitFor(
+    page,
+    `JSON.stringify(${DROP_MARKS}) === ${JSON.stringify(JSON.stringify(expected))}`,
+    3000,
+  );
+
+/**
+ * A row's title, tools and drag target. Failure modes: the tools squeeze the
+ * title; they never appear for the pointer or the keyboard; a drag shows no
+ * landing place, the wrong edge, or leaves the line behind; a volume drag
+ * renders every row again.
+ */
+async function checkRowTools(page, check) {
+  await fixtureCall(page, "reset");
+  await dismissToasts(page);
+  await playFirstRow(page);
+  const opened = await showDrawerRows(page, 5);
+  await page.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: 2,
+    y: 2,
+  });
+  await page.evaluate("document.activeElement?.blur(); return true;");
+
+  const titleWidth = await page.evaluate(
+    `return ${UPCOMING_SHELL(2)}.querySelector(".queue-copy").getBoundingClientRect().width;`,
+  );
+  const idle = await toolsOpacity(page, 2);
+  const point = await page.evaluate(`
+    const box = ${UPCOMING_SHELL(2)}.getBoundingClientRect();
+    return { x: box.left + 40, y: box.top + box.height / 2 };`);
+  await page.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    ...point,
+  });
+  const hovered = await toolsOpacity(page, 2);
+  await page.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: 2,
+    y: 2,
+  });
+  await page.evaluate(
+    `${UPCOMING_SHELL(2)}.querySelector(".queue-row").focus(); return true;`,
+  );
+  for (const type of ["keyDown", "keyUp"]) {
+    await page.send("Input.dispatchKeyEvent", {
+      type,
+      key: "Tab",
+      code: "Tab",
+      windowsVirtualKeyCode: 9,
+    });
+  }
+  const tabbed = await toolsOpacity(page, 2);
+  const onTool = await page.evaluate(
+    `return Boolean(document.activeElement?.closest(".queue-row-tools"));`,
+  );
+  check(
+    "a queue row keeps its title wide and shows its tools on hover and focus",
+    opened &&
+      titleWidth >= 180 &&
+      idle === "0" &&
+      hovered === "1" &&
+      tabbed === "1" &&
+      onTool,
+    { titleWidth, idle, hovered, tabbed, onTool },
+  );
+  await page.evaluate("document.activeElement?.blur(); return true;");
+
+  const item = (index) => `${UPCOMING_SHELL(index)}.closest("li")`;
+  await drag(page, "dragstart", UPCOMING_SHELL(1));
+  await drag(page, "dragover", item(3));
+  const below = await marksAre(page, ["below 3"]);
+  const line = await page.evaluate(
+    `return getComputedStyle(${UPCOMING_SHELL(3)}, "::after").height;`,
+  );
+  await drag(page, "dragover", item(1));
+  const onItself = await marksAre(page, []);
+  await drag(page, "dragover", item(3));
+  await drag(page, "dragleave", item(3), true);
+  const leftRow = await marksAre(page, []);
+  await drag(page, "dragend", UPCOMING_SHELL(1));
+  await drag(page, "dragstart", UPCOMING_SHELL(4));
+  await drag(page, "dragover", item(2));
+  const above = await marksAre(page, ["above 2"]);
+  await drag(page, "dragend", UPCOMING_SHELL(4));
+  const cleared = await marksAre(page, []);
+  check(
+    "a dragged queue row shows where it will land, and the line goes with it",
+    below && line === "2px" && onItself && leftRow && above && cleared,
+    { below, line, onItself, leftRow, above, cleared },
+  );
+
+  const found = await page.evaluate(
+    `window.__ARLET_E2E_ROW__ = ${DRAWER_ROW_LISTENER}; return Boolean(window.__ARLET_E2E_ROW__);`,
+  );
+  const volume = await page.evaluate(
+    `return Number(document.querySelector('.player-bar input[aria-label="Volume"]').value);`,
+  );
+  const setVolume = (value) =>
+    page.evaluate(`
+      const input = document.querySelector('.player-bar input[aria-label="Volume"]');
+      input.value = String(${value});
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;`);
+  for (const value of [0.2, 0.35, 0.5, 0.65]) {
+    await setVolume(value);
+    await sleep(60);
+  }
+  // Past the delay before the dragged level is saved.
+  await sleep(1500);
+  const heldStill = await page.evaluate(
+    `return ${DRAWER_ROW_LISTENER} === window.__ARLET_E2E_ROW__;`,
+  );
+  // The probe does see a render when the rows change.
+  await page.evaluate(
+    `await window.MusicKit.getInstance().skipToNextItem(); return true;`,
+  );
+  const rendered = await waitFor(
+    page,
+    `${DRAWER_ROW_LISTENER} !== window.__ARLET_E2E_ROW__`,
+    3000,
+  );
+  check(
+    "a volume drag does not render the Playing Next rows again",
+    found && heldStill && rendered,
+    { found, heldStill, rendered },
+  );
+  await setVolume(volume);
+  await page.evaluate(`
+    delete window.__ARLET_E2E_ROW__;
+    document.querySelector('button[aria-label="Close Playing Next"]')?.click();
+    return true;`);
+  await fixtureCall(page, "reset");
+}
+
 /** Failure mode: a row for a song that cannot play is not marked as such. */
 async function checkUnplayableRows(page, check, dataDir) {
   const file = path.join(dataDir, "playback-session.json");
@@ -1793,14 +2185,14 @@ async function checkAutoplayEdits(page, check) {
   await openQueueDrawer(page);
   const autoplayShown = await waitFor(
     page,
-    `document.querySelectorAll(".queue-autoplay-list > li").length > 0 && ${DRAWER_ROWS}.length === 6`,
+    `document.querySelectorAll(".queue-autoplay-list > li").length > 0 && ${DRAWER_ROWS}.length === 5`,
   );
   const disabledAt = (index, action) =>
     page.evaluate(
       `return document.querySelectorAll(".queue-drawer .queue-list > li")[${index}]?.querySelector('[data-queue-action="${action}"]')?.disabled ?? null;`,
     );
-  const lastDown = await disabledAt(5, "down");
-  const beforeLastDown = await disabledAt(4, "down");
+  const lastDown = await disabledAt(4, "down");
+  const beforeLastDown = await disabledAt(3, "down");
   check(
     "Move down is disabled on the last user song before the Autoplay songs",
     playing && autoplayShown && lastDown === true && beforeLastDown === false,
@@ -1816,9 +2208,9 @@ async function checkAutoplayEdits(page, check) {
   `);
   const movedRow = await waitFor(
     page,
-    `Number(document.querySelectorAll(".queue-drawer .queue-list > li")[5]?.querySelector(".queue-row-shell")?.getAttribute("data-context-queue-index")) > 6`,
+    `Number(document.querySelectorAll(".queue-drawer .queue-list > li")[4]?.querySelector(".queue-row-shell")?.getAttribute("data-context-queue-index")) > 5`,
   );
-  const afterAutoplayUp = await disabledAt(5, "up");
+  const afterAutoplayUp = await disabledAt(4, "up");
   check(
     "Move up is disabled on a song that follows an upcoming Autoplay song",
     movedRow && afterAutoplayUp === true,
@@ -1892,7 +2284,7 @@ async function checkClearAfterHandoff(page, check) {
     return true;
   `);
   await dismissToasts(page);
-  const opened = await showDrawerRows(page, 6);
+  const opened = await showDrawerRows(page, 5);
   const clicked = await clickClear(page);
   const cleared = await waitFor(page, `${DRAWER_ROWS}.length === 1`);
   const resumeMark = (await snapshotOf(page)).transitions.length;

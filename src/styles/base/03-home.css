@@ -120,7 +120,10 @@
 
 /* Busy buttons stay focusable, so they take the disabled look this way. */
 .icon-button[aria-disabled="true"],
-.secondary-button[aria-disabled="true"] {
+.primary-button[aria-disabled="true"],
+.secondary-button[aria-disabled="true"],
+.play-button[aria-disabled="true"],
+.mini-player .mini-player-play[aria-disabled="true"] {
   cursor: not-allowed;
   opacity: 0.52;
 }
@@ -130,6 +133,16 @@
   color: var(--text-muted);
 }
 
+/* The mini player dims further, as its disabled buttons do. */
+.mini-player .mini-player-play[aria-disabled="true"] {
+  opacity: 0.4;
+}
+
+.primary-button[aria-disabled="true"]:hover {
+  background: var(--accent-fill);
+  transform: none;
+}
+
 .secondary-button[aria-disabled="true"]:hover {
   border-color: var(--border-strong);
   background: var(--surface-subtle);
@@ -137,7 +150,10 @@
 
 @media (forced-colors: active) {
   .icon-button[aria-disabled="true"],
-  .secondary-button[aria-disabled="true"] {
+  .primary-button[aria-disabled="true"],
+  .secondary-button[aria-disabled="true"],
+  .play-button[aria-disabled="true"],
+  .mini-player .mini-player-play[aria-disabled="true"] {
     border-color: GrayText;
     color: GrayText;
     opacity: 1;
@@ -202,7 +218,8 @@
   padding-bottom: 1px;
 }
 
-.home-feed {
+.home-feed,
+.browse-feed {
   display: grid;
   gap: 42px;
 }

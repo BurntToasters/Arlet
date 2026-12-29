@@ -1,10 +1,11 @@
 import { Timer } from "lucide-preact";
 import type { JSX } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { useAppController, useAppSlices } from "../app/context.tsx";
 import type { SleepTimerOption } from "../app/sleep-timer.ts";
 import type { SleepTimerState } from "../domain/music.ts";
 import { reportActionError } from "./action-errors.ts";
+import { useMenuKeys } from "./use-menu-keys.ts";
 
 const MINUTE_OPTIONS = [15, 30, 45, 60];
 const REFRESH_MS = 15_000;
@@ -44,55 +45,7 @@ export function SleepTimerButton(): JSX.Element {
     return () => window.clearInterval(id);
   }, [endsAt]);
 
-  // A layout effect: a late passive one could take focus back into the menu.
-  useLayoutEffect(() => {
-    if (!open) return undefined;
-    const onPointerDown = (event: PointerEvent): void => {
-      const target = event.target as Node;
-      if (
-        !buttonRef.current?.contains(target) &&
-        !menuRef.current?.contains(target)
-      ) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") {
-        setOpen(false);
-        buttonRef.current?.focus();
-        return;
-      }
-      if (event.key === "Tab") {
-        setOpen(false);
-        return;
-      }
-      const items = Array.from(
-        menuRef.current?.querySelectorAll<HTMLButtonElement>(
-          "button[role='menuitemradio']",
-        ) ?? [],
-      );
-      if (!items.length) return;
-      const index = items.indexOf(document.activeElement as HTMLButtonElement);
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        const delta = event.key === "ArrowDown" ? 1 : -1;
-        items[(index + delta + items.length) % items.length]?.focus();
-      } else if (event.key === "Home" || event.key === "End") {
-        event.preventDefault();
-        (event.key === "Home" ? items[0] : items.at(-1))?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    // A menu takes focus on open so arrow keys work right away.
-    menuRef.current
-      ?.querySelector<HTMLButtonElement>("button[role='menuitemradio']")
-      ?.focus();
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
+  useMenuKeys(menuRef, buttonRef, open, () => setOpen(false));
 
   const toggle = (): void => {
     if (!open) {
@@ -134,6 +87,8 @@ export function SleepTimerButton(): JSX.Element {
         className={`icon-button sleep-timer-button${timer ? " is-active" : ""}`}
         type="button"
         aria-label={label ? `Sleep timer, ${label}` : "Sleep timer"}
+        // Plain, so the countdown is not repeated in the tooltip.
+        title="Sleep timer"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={toggle}

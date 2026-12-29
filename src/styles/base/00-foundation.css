@@ -88,6 +88,14 @@ input + svg {
   flex: 0 0 auto;
 }
 
+/* Set by platform/window.ts: WebView2 goes on drawing frames for a window
+   that is minimized or in the tray. */
+:root[data-window-hidden] *,
+:root[data-window-hidden] *::before,
+:root[data-window-hidden] *::after {
+  animation-play-state: paused !important;
+}
+
 #app,
 .app-shell {
   width: 100%;

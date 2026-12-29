@@ -16,7 +16,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   REQUIRED_BETA_MANIFEST_NAMES,
   REQUIRED_MANIFEST_NAMES,
@@ -26,8 +26,15 @@ import {
   hasMinisignEnvelope,
   validateUpdaterManifest,
 } from "./validate-updater-manifest.js";
-import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
-import { verifyUpdaterSignatures } from "./updater-signature-verifier.js";
+import {
+  RELEASE_REPOSITORY,
+  assertStableReleaseOverridesAllowed,
+} from "./release-policy.cjs";
+import {
+  normalizeUpdaterSignature,
+  verifyUpdaterSignatures,
+} from "./updater-signature-verifier.js";
+import { isDirectExecution, sha256File } from "./script-utils.js";
 
 const require = createRequire(import.meta.url);
 const {
@@ -61,15 +68,13 @@ const packageJson = JSON.parse(
 );
 const VERSION = String(packageJson.version || "").trim();
 const TAG_NAME = `v${VERSION}`;
-const REPO_OWNER = process.env.GH_REPO_OWNER || "BurntToasters";
-const REPO_NAME = process.env.GH_REPO_NAME || "Arlet";
+const { owner: REPO_OWNER, name: REPO_NAME } = RELEASE_REPOSITORY;
 const NUMERIC = "(?:0|[1-9]\\d*)";
 const BETA_VERSION = new RegExp(
   `^${NUMERIC}\\.${NUMERIC}\\.${NUMERIC}-beta\\.${NUMERIC}$`,
 );
 const STABLE_VERSION = new RegExp(`^${NUMERIC}\\.${NUMERIC}\\.${NUMERIC}$`);
 const IS_PRERELEASE = BETA_VERSION.test(VERSION);
-const HASH_BUFFER_BYTES = 1024 * 1024;
 if (!IS_PRERELEASE && !STABLE_VERSION.test(VERSION)) {
   throw new Error(
     `Unsupported release version '${VERSION}'; Arlet releases use beta or stable only.`,
@@ -267,23 +272,6 @@ function assertSignedInstallerSet(artifacts) {
     );
   }
 }
-
-function sha256File(filePath) {
-  const hash = crypto.createHash("sha256");
-  const buffer = Buffer.allocUnsafe(HASH_BUFFER_BYTES);
-  const descriptor = fs.openSync(filePath, "r");
-  try {
-    let bytesRead;
-    do {
-      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
-      if (bytesRead > 0) hash.update(buffer.subarray(0, bytesRead));
-    } while (bytesRead > 0);
-  } finally {
-    fs.closeSync(descriptor);
-  }
-  return hash.digest("hex");
-}
-
 /**
  * The passphrase goes to gpg on stdin (`--passphrase-fd 0`); on the command
  * line it would be readable through the process list. Without one, gpg-agent
@@ -392,15 +380,6 @@ function makeChecksums(files) {
     .sort();
   fs.writeFileSync(sumsPath, `${lines.join("\n")}\n`, "utf8");
   return sumsPath;
-}
-
-export function normalizeUpdaterSignature(value) {
-  const trimmed = String(value || "").trim();
-  if (!trimmed) return "";
-  if (trimmed.includes("untrusted comment:")) {
-    return Buffer.from(trimmed, "utf8").toString("base64");
-  }
-  return trimmed;
 }
 
 function validateBetaManifestFiles(filePaths, { version = VERSION } = {}) {
@@ -560,24 +539,42 @@ function uploadAsset(release, filePath, github = GITHUB) {
   return github.upload(release.upload_url, filePath);
 }
 
-async function uploadAssetWithReplace(release, filePath, github) {
-  try {
-    return await uploadAsset(release, filePath, github);
-  } catch (error) {
-    if (!isGitHubConflict(error) || !release.draft) throw error;
-    const name = path.basename(filePath);
-    const existing = listReleaseAssets(release.id, github).find(
-      (asset) => asset?.name === name && typeof asset.id === "number",
-    );
-    if (!existing) throw error;
-    await deleteReleaseAsset(existing.id, github);
-    return uploadAsset(release, filePath, github);
+const UPLOAD_ATTEMPTS = 3;
+const UPLOAD_RETRY_DELAY_MS = 5000;
+
+// Tries a failed upload again, so one dropped connection does not repeat both builds.
+async function uploadAssetWithReplace(release, filePath, github, retryDelayMs) {
+  const name = path.basename(filePath);
+  let failures = 0;
+  let replacements = 0;
+  for (;;) {
+    try {
+      return await uploadAsset(release, filePath, github);
+    } catch (error) {
+      if (!isGitHubConflict(error)) {
+        failures += 1;
+        if (failures >= UPLOAD_ATTEMPTS) throw error;
+        console.warn(`[gpg-sign] Upload of ${name} failed; trying again.`);
+        await new Promise((resolve) =>
+          setTimeout(resolve, retryDelayMs * failures),
+        );
+        continue;
+      }
+      // A failed try can leave a partial asset under the same name.
+      if (!release.draft || replacements >= UPLOAD_ATTEMPTS) throw error;
+      const existing = listReleaseAssets(release.id, github).find(
+        (asset) => asset?.name === name && typeof asset.id === "number",
+      );
+      if (!existing) throw error;
+      await deleteReleaseAsset(existing.id, github);
+      replacements += 1;
+    }
   }
 }
 
-async function uploadAll(release, files, github) {
+async function uploadAll(release, files, github, retryDelayMs) {
   for (const filePath of files) {
-    await uploadAssetWithReplace(release, filePath, github);
+    await uploadAssetWithReplace(release, filePath, github, retryDelayMs);
     console.log(`[gpg-sign] Uploaded ${path.basename(filePath)}`);
   }
 }
@@ -1172,6 +1169,7 @@ function buildSignedReleaseFiles() {
  *   version?: string,
  *   commit?: string,
  *   prepare?: () => string[],
+ *   retryDelayMs?: number,
  * }} [options]
  */
 export async function uploadSignedDraft({
@@ -1179,6 +1177,7 @@ export async function uploadSignedDraft({
   version = VERSION,
   commit,
   prepare = buildSignedReleaseFiles,
+  retryDelayMs = UPLOAD_RETRY_DELAY_MS,
 } = {}) {
   assertStableReleaseOverridesAllowed(process.env, version);
   github.assertAuthenticated();
@@ -1196,7 +1195,7 @@ export async function uploadSignedDraft({
     );
   }
 
-  await uploadAll(release, prepare(), github);
+  await uploadAll(release, prepare(), github, retryDelayMs);
   if (prerelease) {
     console.log(
       "[gpg-sign] Beta feed updates when the draft is published (npm run release:publish).",
@@ -1204,15 +1203,7 @@ export async function uploadSignedDraft({
   }
   console.log(`[gpg-sign] Done: ${tag} uploaded as draft.`);
 }
-
-function isDirectExecution() {
-  return Boolean(
-    process.argv[1] &&
-    pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url,
-  );
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   const run = process.argv.includes("--sync-beta-manifests")
     ? syncBetaManifestsAfterPublish
     : uploadSignedDraft;
@@ -1228,6 +1219,7 @@ export {
   BETA_SYNC_LOCK_NAME,
   IS_PRERELEASE,
   REQUIRED_BETA_MANIFEST_NAMES,
+  normalizeUpdaterSignature,
   assertSignedInstallerSet,
   currentReleaseCommit,
   findArtifacts,

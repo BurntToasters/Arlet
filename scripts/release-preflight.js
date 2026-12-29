@@ -5,8 +5,9 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   isIgnorableReleaseDirtyPath,
   porcelainPaths,
@@ -20,6 +21,9 @@ import { assertGitHubCliAuthenticated } from "./github-cli.cjs";
 import { safeChildEnv } from "./safe-child-env.cjs";
 import { validateChangelogForVersion } from "./changelog.cjs";
 import { verifyUpdaterSignaturePayload } from "./updater-signature-verifier.js";
+import { expectedReleaseSigner, releaseSigningKey } from "./release-signer.cjs";
+import { pathIsSameOrInside } from "./post-release-assets.js";
+import { isDirectExecution, messageOf } from "./script-utils.js";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(scriptDir, "..");
@@ -129,8 +133,20 @@ export function missingReleaseSettings({
   }
   if (isStableReleaseVersion(version)) required.push("AFTER_PACK_LOC");
   const missing = required.filter((name) => !isSet(name));
-  if (!isSet("GPG_KEY_ID") && !isSet("GPG_RELEASE_FINGERPRINT")) {
-    missing.unshift("GPG_KEY_ID or GPG_RELEASE_FINGERPRINT");
+  try {
+    expectedReleaseSigner(env);
+  } catch (error) {
+    missing.unshift(
+      `GPG_KEY_ID or GPG_RELEASE_FINGERPRINT: ${messageOf(error)}`,
+    );
+  }
+  const archive = String(env.AFTER_PACK_LOC ?? "").trim();
+  if (
+    isStableReleaseVersion(version) &&
+    archive &&
+    (!path.isAbsolute(archive) || pathIsSameOrInside(archive, root))
+  ) {
+    missing.push("AFTER_PACK_LOC as an absolute folder outside the repository");
   }
   try {
     assertGitHubAuth();
@@ -146,6 +162,51 @@ function checkReleaseSettings(version) {
     throw new Error(
       `Missing release settings:\n  ${missing.join("\n  ")}\nSet them in .env (see .env.example) and run through dotenv, as npm run prerelease:prepare does.`,
     );
+  }
+}
+
+/** Signs a small file as the release step will, so a bad key fails before the builds. */
+export async function checkGpgSigning({
+  env = process.env,
+  runner = spawnSync,
+}) {
+  const { gpgSignInvocation } = await import("./gpg-sign.js");
+  const { verifyDetachedGpgSignature } =
+    await import("./verify-release-draft.js");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "arlet-gpg-check-"));
+  try {
+    const file = path.join(directory, "probe.txt");
+    fs.writeFileSync(file, "Arlet release signing check\n");
+    const { args, options } = gpgSignInvocation(
+      file,
+      releaseSigningKey(env),
+      env.GPG_PASSPHRASE,
+    );
+    const signed = runner("gpg", args, options);
+    if (signed.error || signed.status !== 0) {
+      throw new Error(
+        "gpg cannot sign with the release key; check GPG_KEY_ID, GPG_PASSPHRASE and the keyring.",
+      );
+    }
+    verifyDetachedGpgSignature(`${file}.asc`, file, {
+      runner,
+      signer: expectedReleaseSigner(env),
+    });
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+/** Refuses now what the draft or publish step would refuse after the builds. */
+async function checkReleaseState(version, commit) {
+  const { inspectReleaseState } = (await import("./ensure-draft-release.cjs"))
+    .default;
+  inspectReleaseState({ commit });
+  if (isStableReleaseVersion(version)) {
+    const { assertAboveLatestStable } = (await import("./publish-release.cjs"))
+      .default;
+    const { githubApi } = (await import("./github-cli.cjs")).default;
+    await assertAboveLatestStable({ api: githubApi }, version);
   }
 }
 
@@ -270,10 +331,6 @@ function checkArm64Clang() {
     );
   }
 }
-
-const messageOf = (error) =>
-  error instanceof Error ? error.message : String(error);
-
 /**
  * Shape and policy checks for a MusicKit developer JWT. Errors never include
  * the token. Days left are whole days, rounded down.
@@ -538,6 +595,8 @@ async function runPreflight() {
       `HEAD ${head.slice(0, 12)} does not match pushed ${expectedUpstream} ${upstreamHead.slice(0, 12)}.`,
     );
   }
+  await checkReleaseState(version, head);
+  await checkGpgSigning({});
   checkVersionSync();
   checkUpdaterPubkey();
   checkWindowsTargets();
@@ -545,24 +604,13 @@ async function runPreflight() {
   checkCredentialLeaks();
   await checkLiveMusicKitToken({
     verifySignature: ({ payload, signature }) =>
-      verifyUpdaterSignaturePayload({
-        root,
-        payload,
-        signature,
-        env: safeChildEnv(),
-      }),
+      verifyUpdaterSignaturePayload({ root, payload, signature }),
   });
   console.log(
     `release-preflight: ok (${version}, ${expectedBranch}@${head.slice(0, 12)})`,
   );
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   runPreflight().catch((error) => {
     console.error(
       `release-preflight: FAILED: ${error instanceof Error ? error.message : String(error)}`,

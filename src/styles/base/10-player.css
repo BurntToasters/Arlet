@@ -131,7 +131,7 @@
     transform var(--duration-fast) var(--ease-standard),
     background var(--duration-fast) var(--ease-standard);
 }
-.play-button:hover:not(:disabled) {
+.play-button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-fill);
   color: var(--accent-ink);
   transform: scale(1.05);
@@ -213,15 +213,25 @@ div.player-error > span {
   color: var(--accent-text);
 }
 
+/* The box is the click target; the 4px line is drawn on its track. The
+   negative margin keeps the line's old place in the layout. */
 input[type="range"] {
+  --range-played: light-dark(var(--accent-fill), var(--accent));
   width: 100%;
-  height: 4px;
-  margin: 0;
+  height: 20px;
+  margin: -8px 0;
+  padding: 0;
   appearance: none;
+  border-radius: 99px;
+  background: transparent;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
   border-radius: 99px;
   background: linear-gradient(
     to right,
-    var(--accent) var(--range-progress, 0%),
+    var(--range-played) var(--range-progress, 0%),
     color-mix(in srgb, var(--text-muted) 24%, transparent)
       var(--range-progress, 0%)
   );
@@ -230,17 +240,18 @@ input[type="range"] {
 input[type="range"]::-webkit-slider-thumb {
   width: 12px;
   height: 12px;
+  /* Centres the thumb on the line. */
+  margin-top: -4px;
   appearance: none;
   border: 2px solid var(--surface-solid);
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent);
+  background: var(--range-played);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--range-played) 70%, transparent);
   opacity: 0;
 }
-/* Clear of the thumb, which is taller than the 4 px track. */
 input[type="range"]:focus-visible {
   outline: 2px solid var(--focus-ring);
-  outline-offset: 5px;
+  outline-offset: 1px;
 }
 input[type="range"]:hover::-webkit-slider-thumb,
 input[type="range"]:focus-visible::-webkit-slider-thumb {

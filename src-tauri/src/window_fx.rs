@@ -7,6 +7,7 @@
 
 use crate::settings::ThemePreference;
 use serde::Serialize;
+use std::sync::{Mutex, OnceLock};
 use tauri::WebviewWindow;
 
 /// Material values are deliberately represented by their public lowercase
@@ -238,6 +239,48 @@ fn apply_candidate(
     }
 }
 
+/// The last material that was applied, and what it was asked for with.
+#[derive(Clone)]
+struct Applied {
+    theme: ThemePreference,
+    dark: bool,
+    result: WindowEffectResult,
+}
+
+static APPLIED: Mutex<Option<Applied>> = Mutex::new(None);
+
+fn last_applied() -> Option<Applied> {
+    APPLIED.lock().ok().and_then(|applied| applied.clone())
+}
+
+fn remember(applied: Option<Applied>) {
+    if let Ok(mut last) = APPLIED.lock() {
+        *last = applied;
+    }
+}
+
+/// Windows 10's Acrylic lags while the window moves or resizes, so it is
+/// solid for the duration. Newer builds use an API without the lag.
+pub fn paint_while_moving(window: &WebviewWindow, moving: bool) {
+    const BUILD_WITHOUT_LAG: u32 = 22523;
+    static LAGS: OnceLock<bool> = OnceLock::new();
+    let lags = *LAGS.get_or_init(|| {
+        crate::commands::current_windows_build().is_some_and(|build| build < BUILD_WITHOUT_LAG)
+    });
+    let Some(last) = last_applied() else { return };
+    if !lags || last.result.applied != WindowEffectPreference::Acrylic {
+        return;
+    }
+    let painted = if moving {
+        apply_solid(window, last.dark)
+    } else {
+        apply_acrylic(window, last.dark)
+    };
+    if let Err(error) = painted {
+        crate::logging::write_native_log(&format!("Unable to repaint the moved window: {error}"));
+    }
+}
+
 /// Apply a theme and a requested material and return the material that
 /// actually won. Earlier failures are included in `fallback_reason` for the
 /// debug drawer.
@@ -257,11 +300,23 @@ pub fn apply_preference(
     for candidate in fallback_chain(requested) {
         match apply_candidate(window, *candidate, dark) {
             Ok(()) => {
-                return Ok(WindowEffectResult {
+                let result = WindowEffectResult {
                     requested,
                     applied: *candidate,
                     fallback_reason: (!failures.is_empty()).then(|| failures.join("; ")),
-                });
+                };
+                if crate::settings::debug_mode() {
+                    crate::logging::write_native_log(&format!(
+                        "Window material applied: {} (dark: {dark})",
+                        candidate.as_str()
+                    ));
+                }
+                remember(Some(Applied {
+                    theme,
+                    dark,
+                    result: result.clone(),
+                }));
+                return Ok(result);
             }
             Err(error) => {
                 let failure = format!("{} failed: {error}", candidate.as_str());
@@ -271,6 +326,7 @@ pub fn apply_preference(
         }
     }
 
+    remember(None);
     Err(format!(
         "all requested window effects failed: {}",
         failures.join("; ")
@@ -287,6 +343,16 @@ pub fn set_window_fx(
 ) -> Result<WindowEffectResult, String> {
     let requested = WindowEffectPreference::parse_command(&preference)?;
     let theme = ThemePreference::parse_command(&theme)?;
+    // Setup already applied the saved material, and applying it again clears
+    // it first. A system theme change alters `dark`, so it still applies.
+    if let Some(last) = last_applied() {
+        if last.result.requested == requested
+            && last.theme == theme
+            && last.dark == theme.resolve_dark(&window)
+        {
+            return Ok(last.result);
+        }
+    }
     apply_preference(&window, requested, theme)
 }
 

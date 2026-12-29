@@ -1,5 +1,6 @@
 //! Local-only playlist pins persisted next to settings.
 
+use crate::json_store;
 use serde_json::Value;
 
 static PINS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -19,10 +20,6 @@ fn lock_pins() -> Result<std::sync::MutexGuard<'static, ()>, String> {
 fn pins_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let dir = crate::app_paths::data_dir(app)?;
     Ok(dir.join("pins.json"))
-}
-
-fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
-    path.with_extension("json.bak")
 }
 
 fn pins_entries(value: &Value) -> Result<&Vec<Value>, String> {
@@ -72,55 +69,21 @@ fn validate_pins_json(json: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_valid_pins(path: &std::path::Path) -> Option<String> {
-    let content = crate::settings::read_bounded_text(path, MAX_PINS_BYTES).ok()??;
-    validate_pins_json(&content).is_ok().then_some(content)
-}
-
-/// A corrupt or truncated file falls back to the last valid backup, matching
-/// settings and session restore.
+/// A damaged file falls back to the backup, then to no pins, like settings and
+/// the saved queue. An unreadable one is an error, so it is not saved over.
 fn read_pins_text(path: &std::path::Path) -> Result<String, String> {
-    match crate::settings::read_bounded_text(path, MAX_PINS_BYTES) {
-        Ok(Some(content)) => match validate_pins_json(&content) {
-            Ok(()) => Ok(content),
-            Err(error) => read_valid_pins(&backup_path(path)).ok_or(error),
-        },
-        Ok(None) => read_valid_pins(&backup_path(path))
-            .ok_or_else(|| format!("Pins payload too large (exceeds max {MAX_PINS_BYTES} bytes)")),
-        // A failed swap can leave only the backup behind.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(read_valid_pins(&backup_path(path)).unwrap_or_else(|| "[]".to_string()))
-        }
-        Err(e) => read_valid_pins(&backup_path(path)).ok_or_else(|| e.to_string()),
-    }
+    let content = json_store::load(path, MAX_PINS_BYTES, |content| {
+        validate_pins_json(content).is_ok()
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(content.unwrap_or_else(|| "[]".to_string()))
 }
 
 fn write_pins_text(path: &std::path::Path, json: &str) -> Result<(), String> {
     validate_pins_json(json)?;
-    // Only a valid current file may replace the backup.
-    if read_valid_pins(path).is_some() {
-        let _ = std::fs::copy(path, backup_path(path));
-    }
-    crate::settings::atomic_write_text(path, json)
-}
-
-fn remove_pins_files(path: &std::path::Path) -> Result<(), String> {
-    let backup = backup_path(path);
-    // An interrupted save leaves its temp file, which holds account data too.
-    let temporary = path.with_extension("json.tmp");
-    let mut failures = Vec::new();
-    for file in [path, backup.as_path(), temporary.as_path()] {
-        if let Err(error) = std::fs::remove_file(file) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                failures.push(error.to_string());
-            }
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+    json_store::save(path, json, MAX_PINS_BYTES, |current| {
+        validate_pins_json(&current).is_ok().then_some(current)
+    })
 }
 
 #[tauri::command(async)]
@@ -139,7 +102,7 @@ pub fn save_pins(app: tauri::AppHandle, json: String) -> Result<(), String> {
 pub fn delete_pins(app: tauri::AppHandle) -> Result<(), String> {
     crate::app_paths::run_account_data_clear(&app, "delete_pins", || {
         let _guard = lock_pins()?;
-        remove_pins_files(&pins_path(&app)?)
+        json_store::remove(&pins_path(&app)?)
     })
 }
 
@@ -229,47 +192,12 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_fails_load() {
-        let dir = scoped_dir("corrupt");
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("pins.json");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&path, "{oops").unwrap();
-        assert!(read_pins_text(&path).is_err());
-        std::fs::write(&path, r#"{"pins":[{"id":"a"}]}"#).unwrap();
-        assert!(read_pins_text(&path).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn invalid_save_never_touches_disk() {
         let dir = scoped_dir("invalid-save");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("pins.json");
         assert!(write_pins_text(&path, r#"{"pins":[{"id":""}]}"#).is_err());
         assert!(!path.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn delete_pins_on_missing_file_is_ok() {
-        let dir = scoped_dir("delete-missing");
-        let _ = std::fs::remove_dir_all(&dir);
-        remove_pins_files(&dir.join("pins.json")).unwrap();
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn reset_sidecar_removal_clears_pins_files() {
-        let dir = scoped_dir("reset");
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("pins.json");
-        write_pins_text(&path, &pins_doc(&[("a", "library")])).unwrap();
-        write_pins_text(&path, &pins_doc(&[("b", "catalog")])).unwrap();
-        assert!(backup_path(&path).exists());
-        remove_pins_files(&path).unwrap();
-        assert!(!path.exists());
-        assert!(!backup_path(&path).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

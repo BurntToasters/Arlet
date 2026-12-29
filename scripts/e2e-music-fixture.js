@@ -9,8 +9,11 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   albumCatalogTwin: false,
   artworkGrid: false,
   artworkTemplate: "",
+  authorizeUntilClosed: false,
   autoplayStation: "refused",
+  autoplayStationDelayMs: 0,
   bigPlaylistDuplicate: null,
+  broadcastStation: false,
   cleanSongIds: [],
   delayMs: 800,
   delayPaths: [],
@@ -18,14 +21,15 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   detailsSkipLookup: false,
   emptyTracks404: false,
   explicitSongIds: [],
+  failAutoplayTracks: 0,
   failNextLibraryPage: null,
   failNextPlaylistAdd: null,
   failPaths: [],
+  failingStarts: {},
   favorites: {},
   genreStationPageSize: 0,
   hangAuthorize: false,
   hideQueueSplice: false,
-  holdPlayLater: false,
   holdPlaylistAdd: false,
   holdSeek: false,
   holdSetQueue: false,
@@ -39,6 +43,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   playlistPrepended: false,
   queueEditDelayMs: 0,
   ratings: {},
+  recentlyPlayedRecommendation: false,
   rejectAuthorize: false,
   rejectMeStatus: 0,
   rejectPaths: [],
@@ -47,27 +52,34 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
   rejectPlayTimes: 0,
   rejectQueryKeys: [],
   rejectSetQueue: false,
+  rejectSetQueueAfterStop: false,
+  rejectWithoutText: false,
+  replayDelayMs: 0,
+  prepareDelayMs: 0,
   rejectSkip: false,
   repeatLibraryCursor: false,
   repeatPlaylistCursor: false,
   repeatViewCursor: false,
   replay: "data",
   restricted: false,
-  selectStops: true,
   setQueueDelayMs: 0,
+  startDelayMs: 0,
   startUnauthorized: false,
-  startupBitrate: 256,
   subscription: true,
   subscriptionDelayMs: 0,
   tenThousandPlaylist: false,
+  unauthorizeDelayMs: 0,
+  unplayableAlbums: false,
   unplayableIds: [],
   unratedIds: [],
   unresolvedIds: [],
 });
 
 /**
- * Live MusicKit surface (MusicKit JS v3 3.2646.0 for queue removal and shuffle,
- *   3.2526.0 for the rest; docs/TESTING.md "MusicKit parity").
+ * Live MusicKit surface (MusicKit JS v3 3.2646.0 for queue removal, shuffle,
+ *   transport, failed starts, setQueue, stations, autoplay, timed metadata and
+ *   sign-in; 3.2526.0 for bitrate and subscription; docs/TESTING.md "MusicKit
+ *   parity").
  *   window.MusicKit.PlayerRepeatMode is { none: 0, one: 1, all: 2 }
  *   with the reverse names too. PlayerShuffleMode is { off: 0, songs: 1 } with
  *   reverse names, and PlaybackBitrate is { STANDARD: 64, HIGH: 256 } with
@@ -108,39 +120,78 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   unshuffleQueue's quirk: a repeated ID maps to its last add-order index,
  *   so one copy is lost when shuffle turns off.
  * Payloads as live: queueItemsDidChange is the bare item array;
- *   nowPlayingItemDidChange is { item } (stop() sends item null);
+ *   nowPlayingItemDidChange is { item } (item undefined on a clear);
+ *   playbackStateDidChange is { oldState, state, nowPlayingItem } and is sent
+ *   only on a change; mediaItemStateDidChange is the item itself;
  *   shuffleModeDidChange and repeatModeDidChange are bare numbers;
  *   queuePositionDidChange is { oldPosition, position }; playbackVolumeDidChange
  *   is { type: "volumechange" } with no level, so readers use instance.volume.
  *   Queue.position is writable: its setter moves the index and emits
- *   queuePositionDidChange only when it changes.
- * Selection stop (live MKInstance.changeToMediaAtIndex and changeToMediaItem,
- *   which call instance.stop() first; configure({ selectStops: false }) turns
- *   it off, the old behaviour; default true and reset() restores it): the
- *   fixture records { type: "selectStop", index }, then emits
- *   nowPlayingItemDidChange { item: undefined } (the live nowPlayingItem setter
- *   with undefined) and, only when the state was not already stopped (live
- *   setPlaybackState returns early on no change), playbackStateDidChange
- *   { oldState, state: 4, nowPlayingItem: previous }. Until the new item is
- *   set, instance.nowPlayingItem reads undefined. The new item then plays, so
- *   playbackStateDidChange { oldState: 4, state: 2 } follows the item change.
- *   Next, Previous and a finished song do not stop, as live does not. The stop
- *   pair is not a "stop" transition: instance.stop() still records that alone.
- *   Quirk kept from live: this path sends item undefined, while instance.stop()
- *   below still sends item null.
+ *   queuePositionDidChange only when it changes. Queued songs read type "song"
+ *   (MediaItem.type is playParams.kind first), stations "radioStation". A
+ *   queue item has `artwork`, which live MediaItem reads from its attributes.
+ *   "i.now-playing", "i.flag-only" and "i.rating-only" are library songs as
+ *   Apple names them (i. ID, playParams.isLibrary); the first has a catalog ID.
+ * Transport states (read in 3.2646.0). instance.nowPlayingItem is the item the
+ *   player holds, not the item at queue.position.
+ *   setQueue stops the player (nowPlayingItem undefined, then state stopped;
+ *   nothing before the first playback), sets a position only for a startWith
+ *   (else -1), emits queueItemsDidChange and loads no item. A repeated ID
+ *   keeps one copy, at its last copy's position. An empty resolved queue
+ *   rejects CONTENT_UNAVAILABLE "No playable items for queue". startTime
+ *   applies to the song after the position (the first with no position).
+ *   Starting a song: queuePositionDidChange, item loading, state loading,
+ *   nowPlayingItemDidChange, state playing, playbackTimeDidChange.
+ *   play() resumes the held item, else starts at the position. pause() does
+ *   nothing unless playing. A repeat of play() or of pause() within 250 ms is
+ *   ignored ({ type: "playDebounced" } or "pauseDebounced"). seekToTime() waits
+ *   250 ms, and a newer call cancels the waiting one.
+ *   stop() records "stop", clears nowPlayingItem, then reports stopped.
+ *   changeToMediaAtIndex and changeToMediaItem record { type: "selectStop" },
+ *   stop, then start the song. Next and Previous start the song with no stop;
+ *   Next past the last song (repeat none) stops and reports completed
+ *   (transition "next" with ended: true). A finished song clears
+ *   nowPlayingItem, reports ended, then loads the next one; at the end of the
+ *   queue it stops and reports completed ("finishEnd").
+ * Failed starts (read in 3.2646.0). MusicKit rejects play() and the skips only
+ *   for CONTENT_EQUIVALENT, CONTENT_RESTRICTED, CONTENT_UNAVAILABLE,
+ *   CONTENT_UNSUPPORTED, SERVER_ERROR, SUBSCRIPTION_ERROR, UNSUPPORTED_ERROR
+ *   and USER_INTERACTION_REQUIRED; for any other reason they resolve.
+ *   changeToMediaAtIndex always rejects with the real reason.
+ *   configure({ failingStarts: { "song-c": "MEDIA_LICENSE" } }) makes those
+ *   songs queue but fail to start ({ type: "startFailed" }). A start by a
+ *   caller publishes no mediaPlaybackError: the item goes loading, then
+ *   unavailable (5), restricted (6) or error (7), and the player is destroyed,
+ *   keeping the item and state it had. A start the player makes on its own (a
+ *   finished song, or failCurrentItem(reason)) records playbackError; for a
+ *   listed reason the app gets no mediaPlaybackError, only the item state; for
+ *   any other it gets mediaPlaybackError, the player stops and the item stays
+ *   loading.
+ *   rejectPlay takes true or a reason; rejectPlayTimes a number or { times,
+ *   reason }; rejectSkip true or a reason. true and a number mean SERVER_ERROR,
+ *   which is listed, so those calls still reject.
+ *   Live asks Apple for the song before any start can fail (546151), so a
+ *   failed play() answers 300 ms later, outside the play and pause debounce.
  * Station queues (live ContinuousPlaybackController and BaseShuffler or
  *   BaseRepeatable): setQueue({ station }), or setQueue({ url }) with a
  *   /station/ URL, starts one, and snapshot().queue.isStation reads true.
- *   Shuffle and repeat then read 0 and their writes do nothing, with no event.
+ *   A tracks station holds the songs station-song-1 to -3, gets one more when
+ *   its last song is reached and ends after -5. A live station (ra.live-fixture,
+ *   ra.broadcast-fixture, or setLive) holds the station item alone; pause(),
+ *   seekToTime() and both skips only warn ({ type: "stationIgnored" }).
+ *   instance.capabilities reads as live's getters: a station has no queue
+ *   editing, shuffle, repeat, autoplay or skip-to-item, and a live one also no
+ *   pause, seek or skips.
+ *   Shuffle and repeat read 0 and their writes do nothing, with no event.
  *   playNext, playLater and clearQueue reject with an MKError whose errorCode
  *   is "UNSUPPORTED_ERROR" and live's text for that method (Prepending, Appending
  *   or Clearing the Queue), and record { type: "stationRejected", method }.
  *   Stored shuffle and repeat values return when the station is left. A
  *   non-station setQueue, setCurrentTrack, seedQueue or reset() leaves it.
- *   clearQueue on a songs queue empties it (live Queue.clear), recorded as
- *   { type: "clearQueue" }.
+ *   clearQueue on a songs queue empties it and sets position -1 (live
+ *   Queue.clear); the player keeps its song. Recorded as { type: "clearQueue" }.
  * Autoplay (live SerialPlaybackController and PlaybackController, MusicKit
- *   3.2526.0; configure({ autoplayStation }) picks the station answer, default
+ *   3.2646.0; configure({ autoplayStation }) picks the station answer, default
  *   "refused"; reset() restores it). A songs setQueue with autoplayEnabled on
  *   and repeat none POSTs /v1/me/stations/continuous and awaits it. "refused"
  *   records that call as status 403 and adds no autoplay songs, so
@@ -148,12 +199,17 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   POST /v1/me/stations/next-tracks/{id} for each top-up, and keeps up to 10
  *   upcoming autoplay songs after the user songs: ids autoplay-1, autoplay-2,
  *   ..., titles "Autoplay Song N", with isAutoplay true on the item.
+ *   A songs setQueue while a station exists asks that old station first; its
+ *   songs land in the new queue and the new station then asks for none.
  *   Top-up runs only while the station exists, autoplay is on, repeat is none,
  *   the queue is not a station, and 50 or fewer unplayed user songs remain
  *   (live maxQueueSizeForAutoplay). It runs after a setQueue, after the current
- *   song advances (selectIndex, queue position), after a native splice or
- *   remove, and after autoplayEnabled turns on. It records { type:
- *   "autoplayTopUp", ids }; a removal records { type: "autoplayRemoved", ids }.
+ *   song advances (queue position), after a native splice or remove, and after
+ *   autoplayEnabled turns on. It records { type: "autoplayTopUp", ids }; a
+ *   removal records { type: "autoplayRemoved", ids }.
+ *   configure({ failAutoplayTracks: 1 }) answers the next next-tracks POST with
+ *   500. Live clears its loading flag only after a success, so no later one is
+ *   sent until reset(). When a new station's first songs fail, setQueue rejects.
  *   Queue getters on instance.queue (live Queue): autoplayItems, userAddedItems,
  *   unplayedAutoplayItems and unplayedUserItems (both from the position on,
  *   the current song included, as live slice(position)), appendTargetIndex
@@ -179,13 +235,10 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   value and no bare number) and records { type: "bitrate", value }. Setting
  *   the current value does nothing, as live does. Live's startup is STANDARD
  *   (64) unless configure({ bitrate }) passes one; the fixture starts at 256
- *   instead, so the scenarios keep the high setting. configure({
- *   startupBitrate }) sets the value that the next reset() or initialization
- *   applies, and the startup value then returns to 256. reset() sets the
- *   bitrate to that startup value without recording a transition.
- *   emitBitrateChange(value) changes the bitrate the way live's downlink
- *   calculator does on a network change (only 64 or 256) and emits the same
- *   event. snapshot().bitrate is { current, startup }.
+ *   instead, so the scenarios keep the high setting, and reset() goes back to
+ *   256 without recording a transition. emitBitrateChange(value) changes the
+ *   bitrate the way live's downlink calculator does on a network change (only
+ *   64 or 256) and emits the same event. snapshot().bitrate is { current }.
  * Subscription (live storekit, MusicKit 3.2526.0): configure({ subscription:
  *   false }) makes instance.hasMusicSubscription() resolve false (a Promise,
  *   as live) and instance.previewOnly true. The default is subscription true,
@@ -211,20 +264,19 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   first change to restricted (status moves to RESTRICTED); a Clean write
  *   (true) stops, an Allow write (false) does not. While it is true,
  *   setQueue, playNext and playLater drop songs whose contentRating is
- *   "explicit", as live does. A setQueue with an integer startWith keeps its
- *   start item by ID: the requested item at that index is found again in the
- *   filtered queue, with duplicates matched by occurrence. Live leaves the
- *   position at -1 when the start item itself was dropped; the fixture clamps
- *   to 0 instead. When the removal empties a setQueue, the fixture records a
- *   playbackError transition (reason CONTENT_RESTRICTED, id null) and emits
- *   mediaPlaybackError before setQueue resolves, as live does.
+ *   "explicit", as live does; a song with no rating stays. A setQueue removes
+ *   them from the end, one queueItemsDidChange each, and keeps its start item
+ *   by ID, or starts at 0 when that item was dropped. When the removal empties
+ *   the queue, setQueue rejects CONTENT_RESTRICTED "Content restricted", the
+ *   old queue stays, and the app gets no mediaPlaybackError: MusicKit's own
+ *   subscriber throws first (3.2646.0). The fixture still records a
+ *   playbackError transition (id null).
  *   configure({ explicitSongIds: [...] }) marks those songs explicit in queues
  *   and in library playlist tracks. MusicKit's
  *   stored report is localStorage music.arlet-e2e.itre ("1" or "0"), written
  *   only while authorized. unauthorize() removes it and clears the in-memory
  *   value but keeps the latch. reset() removes it. snapshot().storedRestriction
  *   reads it, and snapshot().restrictionLatched reports the latch.
- *
  * UI polish ids (scripts/e2e-polish.js; docs/TESTING.md "UI polish"). Served
  * only at their own catalog paths, and the search term "polish" finds them.
  * album-polish: 2 discs, 4 tracks (703 s), editorial notes with HTML and a
@@ -268,12 +320,21 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   true }) makes every page after the first point at itself. configure({
  *   failNextLibraryPage: { path: "playlist-big/tracks?offset=300" } }) fails
  *   the next GET whose path contains `path` (once unless once is false).
- *   configure({ rejectSkip: true }) rejects every skipToNextItem() call until
- *   cleared, so Next fails the way a failed Windows media "next" would; the
- *   rejection is recorded as { type: "skipRejected" }. reset() clears it.
+ *   configure({ rejectSkip }) fails every skipToNextItem() call until cleared,
+ *   as a failed Windows media "next" would; recorded as { type:
+ *   "skipRejected" } (header, Failed starts). reset() clears it.
  *   configure({ holdSetQueue: true }) holds queue rebuilds until releaseSetQueue() resolves
  *   them. configure({ rejectSetQueue: true }) rejects every setQueue() call
  *   (after any hold) until cleared, for a failed Play. configure({
+ *   rejectSetQueueAfterStop: true }) stops, installs an empty queue and then
+ *   rejects, as live does when nothing in the new queue is playable.
+ *   configure({ rejectWithoutText: true }) gives refused starts the reason as
+ *   their text. configure({ replayDelayMs }) delays the replay after Repeat
+ *   One's or first-song Previous's stop, as preparing the song again does.
+ *   configure({ prepareDelayMs }) delays a start from a stopped player, by
+ *   selection or play(), as preparing the song does.
+ *   configure({ autoplayStationDelayMs }) makes a songs setQueue with Autoplay
+ *   on wait that long for the station before it resolves. configure({
  *   holdSeek: true }) records each seekToTime() call but
  *   holds its completion tick until releaseSeek(count) resolves the oldest.
  *   configure({ hideQueueSplice: true }) keeps native queue methods hidden
@@ -283,7 +344,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   so a test can click while one is still delayed. configure({
  *   bigPlaylistDuplicate: { from: 3, to: 550 } }) serves playlist-big row `to`
  *   under row `from`'s ID, so a later page can repeat an earlier song.
- * Event controls (payloads as the app's MusicKit events reader expects them):
+ * Event controls (payloads as MusicKit sends them):
  *   emitAuthorizationStatus(false) sets isAuthorized = false, then emits
  *     authorizationStatusDidChange {}; true sets it back the same way.
  *   emitPlaybackDuration(240) emits playbackDurationDidChange
@@ -293,33 +354,37 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *     setter emits the same event only when the level changes.
  *   emitPlaybackState(1) sets the instance's playbackState to 1 (loading, per
  *     PlaybackStates), then emits playbackStateDidChange { state: 1 }. A test
- *     control to put the status through a state the fixture does not reach on
- *     its own, such as the loading between songs. It is not a claim about live
- *     MusicKit timing.
- *   setLive(true) marks the current item attributes.isLive; the app clears
- *     live metadata when nowPlayingItemDidChange carries a non-live item.
- *   emitTimedMetadata({ title, artist }) emits timedMetadataDidChange
- *     { timedMetadata: { title, artist } }; it emits whether or not the item
- *     is live, so a test sets live first.
- *   emitMetadata({ title, artist }) emits metadataDidChange with the same
- *     payload, as the alias the app listens for.
- *
+ *     control to hold the status at a state the fixture passes through at once.
+ *     It is not a claim about live MusicKit timing.
+ *   setLive(true) turns the current item into live radio: a station queue
+ *     (header, Station queues) with type "radioStation" and attributes.isLive.
+ *     setLive(false) puts back what it replaced. The app clears live metadata
+ *     when nowPlayingItemDidChange carries a non-live item.
+ *   emitTimedMetadata({ title, artist }) emits timedMetadataDidChange with the
+ *     bare TimedMetadata object, { title, performer: artist, album, links }
+ *     (3.2646.0). It emits whether or not the item is live, so a test sets live
+ *     first. snapshot().liveMetadata keeps { event, title, artist }.
  * Stream handoff and sign-in expiry (scripts/e2e-account-session.js;
  * docs/TESTING.md "Stream handoff and sign-in expiry"):
  *   MusicKit.configure(options) records the option names and
  *     suppressErrorDialog (never a token) in snapshot().configure.
- *   stop() records a "stop" transition and, like MusicKit, emits
- *     playbackStateDidChange (stopped) and nowPlayingItemDidChange { item: null }.
  *   configure({ rejectMeStatus: 403 }) makes every /v1/me request reject
  *     with an MKError-shaped error (errorCode "ACCESS_DENIED", status and
  *     data.status); the request is still recorded. 0 or null clears it.
+ *   hasMusicSubscription() while rejectMeStatus is set rejects
+ *     "Account error.". On 401 or 403 it first sets isAuthorized false with no
+ *     event (live me()), recorded as { type: "authorizationCleared" }. Live
+ *     also caches a good answer for 900 s, which the fixture does not.
  *   authorize() while isAuthorized returns the stale token without a popup,
  *     as MusicKit does, and records { type: "authorize", popup: false }.
- *     Otherwise it records popup: true and clears rejectMeStatus, or throws
- *     AUTHORIZATION_ERROR when configure({ rejectAuthorize: true }) is set.
- *   unauthorize() records "unauthorize", sets isAuthorized = false and emits
- *     authorizationStatusDidChange.
- *   reset() clears rejectMeStatus and rejectAuthorize.
+ *     Otherwise it records popup: true and clears rejectMeStatus. A refused
+ *     sign-in (configure({ rejectAuthorize: true }), or a closed window) signs
+ *     out and then rejects AUTHORIZATION_ERROR "Unauthorized".
+ *   unauthorize() waits configure({ unauthorizeDelayMs }) (default 0), records
+ *     "unauthorize", stops playback, sets isAuthorized = false and emits
+ *     authorizationStatusDidChange. Live stops before every sign-in status
+ *     change, so a sign-in and emitAuthorizationStatus() stop it too.
+ *   reset() clears rejectMeStatus, rejectAuthorize and unauthorizeDelayMs.
  *   configure({ startUnauthorized: true }) makes MusicKit.configure() leave
  *     isAuthorized false, as after a restart once the sign-in expired. It is
  *     read at configure, so inject it before the page loads.
@@ -334,6 +399,10 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *     in snapshot().authorizeHeld until releaseAuthorize(count) (default all;
  *     returns how many it released) lets the oldest calls finish through the
  *     normal path. reset() releases any held call too.
+ *   configure({ authorizeUntilClosed: "first" }) holds the first authorize()
+ *     after the call, "always" holds every one, until closeSignInWindow(). The
+ *     held calls then reject "Unauthorized" one 500 ms poll later, as live
+ *     does. They count in snapshot().authorizeHeld. Default false.
  *
  * API object (docs/TESTING.md "Audit fixes"): like MusicKit, every sign-in,
  *   sign-out and authorizationStatusDidChange replaces instance.api with a
@@ -377,7 +446,8 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   when answered; playlist-pin-nocover has no artwork. Neither is in the plain
  *   library list unless configure({ pinArtListExpired: true }) adds
  *   playlist-pin-art there with its cover signed 2026-01-01, so the link has
- *   expired. Unknown library ids answer { data: [] } on detail and ?ids=.
+ *   expired. Unknown library ids answer 404 on detail and are left out of
+ *   ?ids=.
  *
  * Shuffle across the collection (scripts/e2e-musickit-parity.js): album-long
  *   is a library album of six songs, long-1 to long-6, and playlist-big is
@@ -398,7 +468,11 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  * Catalog extras (scripts/e2e-catalog-extras.js; docs/TESTING.md "Catalog
  *   extras"). Replay: GET /v1/me/music-summaries with filter[year]=latest
  *   returns one music-summaries resource (year 2026) with the requested views
- *   (top-songs, top-albums, top-artists; five items each). Any other
+ *   (top-songs, top-albums, top-artists; five items each), in Apple's
+ *   documented shape: each item is a song-, album- or artist-period-summaries
+ *   resource, with the song, album or artist in relationships.<kind>.data[0].
+ *   That inner resource has attributes only when the request sends
+ *   include[<kind>-period-summaries]=<kind>. Any other
  *   filter[year] is recorded and answered 400. configure({ replay }) takes
  *   "data" (default), "empty" ({ data: [] }, as Apple sends with no Replay) or
  *   "error" (404); reset() restores "data". snapshot().controls.replay.
@@ -444,9 +518,7 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   the app's own catalog reads never send (they pass ids as a query object).
  *   snapshot().failPathHits lists each hit as { path, method, status, at }.
  *   configure({ rejectPlayLater: n }) rejects the next n playLater() calls
- *   (transition playLaterRejected). configure({ holdPlayLater: true }) leaves
- *   playLater() pending until it is set false; snapshot().playLaterHeld counts
- *   them, and reset() drops them without touching the new queue.
+ *   (transition playLaterRejected).
  *   configure({ emptyTracks404: true }) answers GET .../playlists/{id}/tracks
  *   of a playlist with no songs with Apple's 404 (error code 40403). The
  *   include=tracks detail read still answers an empty page.
@@ -455,6 +527,27 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
  *   as live does; reset() removes it.
  *   configure({ unratedIds }) removes contentRating from those songs in every
  *   response and queue item, and GET /v1/catalog/us/songs?ids= returns them.
+ *
+ * Missing resources: GET of one album, playlist, artist, song, record label or
+ *   activity the fixture does not have rejects with Apple's 404 MKError (code
+ *   40400), not an empty list. That covers playlist-1 under otherAccount and
+ *   playlist-10000 while it is off.
+ *
+ * More catalog data: a song's include=albums album carries its attributes,
+ *   and include[albums]=record-labels adds its label. filter[equivalents] on
+ *   /v1/catalog/us/albums answers album-discover for 1500000001, and on /songs
+ *   the song 1700000001 for 1500000002; both IDs 404 by themselves.
+ *   pl.discovery-activity-1 names an activity as its curator. Station genre
+ *   sg-rock also lists the live station ra.live-fixture (editorialNotes.short
+ *   and tagline).
+ *   Data controls, all off by default: broadcastStation adds
+ *   ra.broadcast-fixture (streamingRadioSubType "Shoutcast") to sg-rock;
+ *   recentlyPlayedRecommendation puts a group with attributes.kind
+ *   "recently-played" first in /v1/me/recommendations; unplayableAlbums adds a
+ *   search album and a chart album with attributes but no playParams.
+ *   configure({ startDelayMs }) makes MusicKit.configure() resolve late, and
+ *   getInstance() answers undefined until then; inject it before the page
+ *   loads.
  *
  * Storefront: GET /v1/storefronts/us lists supportedLanguageTags and
  *   defaultLanguageTag, so the app adds l= to catalog reads.
@@ -470,9 +563,38 @@ export const FIXTURE_CONTROL_DEFAULTS = Object.freeze({
 function installMusicKitFixture(fixtureSeed, controlNames) {
   if (window.__ARLET_E2E_MUSIC__) return;
 
+  // Live PlaybackStates and MediaItem states.
+  const LOADING = 1;
   const PLAYING = 2;
   const PAUSED = 3;
   const STOPPED = 4;
+  const ENDED = 5;
+  const COMPLETED = 10;
+  const ITEM_LOADING = 1;
+  const ITEM_PLAYING = 3;
+  const ITEM_ENDED = 4;
+  const ITEM_UNAVAILABLE = 5;
+  const ITEM_RESTRICTED = 6;
+  const ITEM_ERROR = 7;
+  // Live MKInstance._handlePlaybackError rethrows only these reasons.
+  const RETHROWN_REASONS = new Set([
+    "CONTENT_EQUIVALENT",
+    "CONTENT_RESTRICTED",
+    "CONTENT_UNAVAILABLE",
+    "CONTENT_UNSUPPORTED",
+    "SERVER_ERROR",
+    "SUBSCRIPTION_ERROR",
+    "UNSUPPORTED_ERROR",
+    "USER_INTERACTION_REQUIRED",
+  ]);
+  // The reason behind the boolean and number forms of the reject controls.
+  const DEFAULT_REJECT_REASON = "SERVER_ERROR";
+  // Live AsyncDebounce on play, pause and the players' seekToTime.
+  const DEBOUNCE_MS = 250;
+  // The request a failing start waits on; longer than the debounce.
+  const START_REQUEST_MS = 300;
+  // Live SKRealm polls for a closed sign-in window at this interval.
+  const SIGN_IN_POLL_MS = 500;
   // Live MusicKit v3 enums. Each has its names and the reverse numbers, as
   // a TypeScript numeric enum does.
   const PlayerRepeatMode = {
@@ -505,6 +627,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     shuffleModeDidChange: "shuffleModeDidChange",
     repeatModeDidChange: "repeatModeDidChange",
     autoplayEnabledDidChange: "autoplayEnabledDidChange",
+    mediaItemStateDidChange: "mediaItemStateDidChange",
     // The app's events reader (src/musickit/events.ts) listens to these; the
     // event controls in the header emit them.
     authorizationStatusDidChange: "authorizationStatusDidChange",
@@ -623,6 +746,48 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     type: "stations",
     attributes: { name, ...(url ? { url } : {}) },
   });
+  // A live radio station, and one a third party broadcasts.
+  const liveStation = {
+    id: "ra.live-fixture",
+    type: "stations",
+    attributes: {
+      name: "Fixture Live Radio",
+      isLive: true,
+      url: "https://music.apple.com/us/station/fixture-live-radio/ra.live-fixture",
+      playParams: {
+        id: "ra.live-fixture",
+        kind: "radioStation",
+        format: "stream",
+      },
+      editorialNotes: {
+        short: "Live around the clock",
+        tagline: "Fixture radio, always on",
+      },
+    },
+  };
+  const broadcastStation = {
+    id: "ra.broadcast-fixture",
+    type: "stations",
+    attributes: {
+      name: "Fixture Broadcast Radio",
+      isLive: true,
+      streamingRadioSubType: "Shoutcast",
+      stationProviderName: "Fixture Radio Network",
+      url: "https://music.apple.com/us/station/fixture-broadcast-radio/ra.broadcast-fixture",
+      playParams: {
+        id: "ra.broadcast-fixture",
+        kind: "radioStation",
+        format: "stream",
+      },
+    },
+  };
+  // A tracks station starts with STATION_FIRST songs, gets one more each time
+  // its last song is reached, and runs out at STATION_TOTAL.
+  const STATION_FIRST = 3;
+  const STATION_TOTAL = 5;
+  const stationSongs = Array.from({ length: STATION_TOTAL }, (_, index) =>
+    track(`station-song-${index + 1}`, `Station Song ${index + 1}`, "Station"),
+  );
   const songStation = stationResource(
     "ra.song-one",
     "Navigation Song Station",
@@ -654,9 +819,32 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     kind: "song",
     catalogId: "1700000001",
   };
-  const resource = (id) =>
+  // Library songs with IDs as Apple gives them, so the ID alone says library:
+  // one with a catalog twin, and two without.
+  const liveLibrarySong = (id, name, catalogId) => {
+    const song = track(id, name);
+    song.attributes.playParams = {
+      id,
+      kind: "song",
+      isLibrary: true,
+      ...(catalogId ? { catalogId } : {}),
+    };
+    return song;
+  };
+  const liveLibrarySongs = [
+    liveLibrarySong("i.now-playing", "Now Playing Library", "1700000010"),
+    liveLibrarySong("i.flag-only", "Flag Only Song"),
+    liveLibrarySong("i.rating-only", "Rating Only Song"),
+  ];
+  // A song the fixture holds, or undefined.
+  const seedItem = (id) =>
+    liveLibrarySongs.find((song) => song.id === id) ??
     (id === "song-no-art" ? trackWithoutArtwork : undefined) ??
     (id === "get-info-song" ? getInfoSong : undefined) ??
+    (id === "song-new" ? track(id, "Newly Added Song") : undefined) ??
+    // Songs the Autoplay and queue hooks make up.
+    (/^(?:autoplay|bulk)-\d+$/u.test(id) ? track(id, id) : undefined) ??
+    stationSongs.find((item) => item.id === id) ??
     playlistItems.find((item) => item.id === id) ??
     topSongItems.find((item) => item.id === id) ??
     bigItems.find((item) => item.id === id) ??
@@ -672,7 +860,13 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     navResources[id] ??
     discoveryTrackItems.find((item) => item.id === id) ??
     (id === catalogSong.id ? catalogSong : undefined) ??
-    track(id, id);
+    [
+      ...SEARCH_RESULTS.songs,
+      ...Object.values(CHARTS).flatMap((chart) => chart.songs ?? []),
+      ...REPLAY_VIEWS["top-songs"],
+    ].find((item) => item.id === id);
+  // Queue hooks name songs freely, so an unknown ID still queues as a song.
+  const resource = (id) => seedItem(id) ?? track(id, id);
   const playlist = {
     id: "playlist-1",
     type: "library-playlists",
@@ -783,7 +977,39 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     requests: [],
     transitions: [],
     queue: [],
-    queueIndex: 0,
+    // Live Queue.position: -1 until a song is chosen.
+    queueIndex: -1,
+    // The item the live player holds (instance.nowPlayingItem). Before the first
+    // playback the player is a stub; a failed start by a caller destroys it.
+    playerItem: undefined,
+    playerUsed: false,
+    playerDestroyed: false,
+    // Live playOptions: startTime by item ID, used when that item starts.
+    playOptions: new Map(),
+    // End of each debounce window, and the seek still waiting out its delay.
+    debounceUntil: { play: 0, pause: 0 },
+    pendingSeek: undefined,
+    // Songs that queue but fail when started: { id: reason }.
+    failingStarts: {},
+    // Station queues: live radio, and how many songs a tracks station has sent.
+    stationLive: false,
+    stationSupply: 0,
+    stationId: null,
+    // What setLive(true) replaced, so setLive(false) can put it back.
+    beforeLive: undefined,
+    // Autoplay requests left to fail, and live loadingAutoplayTracks.
+    failAutoplayTracks: 0,
+    autoplayLoading: false,
+    // Account controls (header). Held calls wait for the window to close.
+    unauthorizeDelayMs: 0,
+    authorizeUntilClosed: false,
+    authorizeAttempts: 0,
+    windowReleases: [],
+    // Data controls (header); all off by default.
+    recentlyPlayedRecommendation: false,
+    unplayableAlbums: false,
+    broadcastStation: false,
+    startDelayMs: 0,
     // Live shuffle: shuffleMode 0 off or 1 songs, and the add-order song IDs
     // that unshuffleQueue restores (header comment).
     shuffleMode: PlayerShuffleMode.off,
@@ -792,9 +1018,8 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     // Live modes and volume, read and written through the instance.
     repeatMode: PlayerRepeatMode.none,
     volume: 1,
-    // Bitrate (header comment). The startup value applies at the next reset().
+    // Bitrate (header comment).
     bitrate: PlaybackBitrate.HIGH,
-    startupBitrate: PlaybackBitrate.HIGH,
     // Subscription (header comment). The delay applies to hasMusicSubscription().
     subscription: true,
     subscriptionDelayMs: 0,
@@ -807,8 +1032,6 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     restrictedEnabledReads: 0,
     explicitSongIds: [],
     cleanSongIds: [],
-    // Selection stop on changeToMediaAtIndex and changeToMediaItem (header).
-    selectStops: true,
     // Station queue (header); cleared by a songs queue, reset() and clearing.
     isStation: false,
     // Autoplay (header): the station answer, the station ID while one exists
@@ -817,8 +1040,6 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     autoplayStationId: null,
     autoplaySerial: 0,
     autoplayEnabled: true,
-    // True only while the selection stop's nowPlayingItem clear is emitted.
-    nowPlayingCleared: false,
     contextTarget: undefined,
     delayPaths: [],
     rejectPaths: [],
@@ -828,13 +1049,26 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     repeatPlaylistCursor: false,
     rejectPlay: false,
     rejectPlayTimes: 0,
-    // Test-only: every skipToNextItem() rejects until cleared.
+    rejectPlayTimesReason: DEFAULT_REJECT_REASON,
+    // Test-only: every skipToNextItem() fails until cleared.
     rejectSkip: false,
     // Test-only: rl-fixture-1 gets a description over 160 characters.
     longLabelDescription: false,
     // Test-only: every setQueue() rejects until cleared, so a Play's queue
     // setup can fail deterministically.
     rejectSetQueue: false,
+    // Test-only: live replaceQueue stops before it finds nothing to play.
+    rejectSetQueueAfterStop: false,
+    // Test-only: a refused start carries only its reason, as MKError without text.
+    rejectWithoutText: false,
+    // Test-only: live prepares a song again after its own stop-and-replay.
+    replayDelayMs: 0,
+    // Test-only: live prepares a song after it stopped the player for it.
+    prepareDelayMs: 0,
+    // Test-only: how long setQueue waits for the Autoplay station.
+    autoplayStationDelayMs: 0,
+    // What MusicKit.configure was given to log to.
+    logHandler: undefined,
     // Catalog IDs the item loader cannot resolve, and IDs that resolve but
     // are not playable (MusicKit drops those silently).
     unresolvedIds: [],
@@ -854,9 +1088,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     failPaths: [],
     failPathHits: [],
     rejectPlayLater: 0,
-    holdPlayLater: false,
-    playLaterReleases: [],
-    // Bumped by reset(), so a held call released by it leaves the new queue alone.
+    // Bumped by reset(), so a held call released by it leaves the new state alone.
     generation: 0,
     emptyTracks404: false,
     genreStationPageSize: 0,
@@ -949,9 +1181,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     for (const release of releases) release();
     return releases.length;
   };
-  const releaseHeldPlayLater = () => {
-    const releases = state.playLaterReleases.splice(0);
+  const releaseSignInWindow = () => {
+    const releases = state.windowReleases.splice(0);
     for (const release of releases) release();
+    return releases.length;
   };
   const releaseHeldSetQueue = () => {
     const releases = state.setQueueReleases.splice(0);
@@ -966,10 +1199,12 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
   let instance;
 
   const clone = (value) => JSON.parse(JSON.stringify(value));
+  // Passed to emit for an event live publishes with no value at all.
+  const NO_VALUE = Symbol("no value");
   const emit = (name, event = {}) => {
     for (const callback of [...(state.listeners.get(name) ?? [])]) {
       try {
-        callback(event);
+        callback(event === NO_VALUE ? undefined : event);
       } catch (error) {
         state.transitions.push({
           type: "listenerError",
@@ -980,6 +1215,74 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     }
   };
   const currentItem = () => state.queue[state.queueIndex] ?? null;
+  const musicKitFailure = (reason, message) => {
+    const error = new Error(message);
+    error.errorCode = reason;
+    error.reason = reason;
+    return error;
+  };
+  // Live MediaItem publishes each state change with the item itself.
+  const setItemState = (item, itemState) => {
+    item.state = itemState;
+    emit(events.mediaItemStateDidChange, item);
+  };
+  // Live nowPlayingItem setter: a clear always publishes, and a new item ends
+  // the previous one.
+  const setPlayerItem = (item) => {
+    if (item !== undefined) {
+      if (item === state.playerItem) return;
+      if (state.playerItem) setItemState(state.playerItem, ITEM_ENDED);
+      state.playerItem = item;
+      setItemState(item, ITEM_PLAYING);
+    } else {
+      state.playerItem = undefined;
+    }
+    emit(events.nowPlayingItemDidChange, { item });
+  };
+  // Live setPlaybackState publishes only a change.
+  const setPlaybackState = (next) => {
+    const oldState = instance.playbackState;
+    if (oldState === next) return;
+    instance.playbackState = next;
+    emit(events.playbackStateDidChange, {
+      oldState,
+      state: next,
+      nowPlayingItem: state.playerItem,
+    });
+  };
+  // Live player stop(). The stub used before any playback does nothing.
+  const stopPlayer = () => {
+    if (!state.playerUsed) return;
+    setPlayerItem(undefined);
+    setPlaybackState(STOPPED);
+  };
+  // For the hooks that put a song straight into a MusicKit that is playing it.
+  const holdCurrentItem = () => {
+    state.playerItem = currentItem() ?? undefined;
+    state.playerUsed = true;
+    state.playerDestroyed = false;
+  };
+  const isLivePlayback = () => state.isStation && state.stationLive;
+  // A live station only logs a warning for these calls.
+  const ignoredOnLiveStation = (method, message) => {
+    state.transitions.push({ type: "stationIgnored", method });
+    console.warn(message);
+  };
+  // Live AsyncDebounce(250, immediate): a repeat inside the sliding window does
+  // nothing, even when the first call failed.
+  const debounced = (name) => {
+    const now = Date.now();
+    const ignored = now < state.debounceUntil[name];
+    state.debounceUntil[name] = now + DEBOUNCE_MS;
+    if (ignored) state.transitions.push({ type: `${name}Debounced` });
+    return ignored;
+  };
+  // Live MKInstance swallows a playback failure unless its reason is listed.
+  const rethrowListed = (error) => {
+    logPlaybackError(error);
+    if (error.reason && !RETHROWN_REASONS.has(error.reason)) return;
+    throw error;
+  };
   // Records a volume level and reports whether it changed. Callers decide
   // whether to emit playbackVolumeDidChange.
   const applyVolume = (value) => {
@@ -1043,6 +1346,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       const oldPosition = queueRecord.position;
       state.queueIndex = value;
       emit(events.queuePositionDidChange, { oldPosition, position: value });
+      queueStationTrack();
       topUpAutoplay();
     },
     get length() {
@@ -1084,15 +1388,15 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
   };
 
   const syncProviderQueue = (emitQueue = true, emitCurrent = true) => {
-    if (!state.queue.length) state.queueIndex = 0;
+    if (!state.queue.length) state.queueIndex = -1;
     else
       state.queueIndex = Math.max(
-        0,
+        -1,
         Math.min(state.queueIndex, state.queue.length - 1),
       );
     if (emitQueue) emit(events.queueItemsDidChange, [...state.queue]);
     if (emitCurrent) {
-      emit(events.nowPlayingItemDidChange, { item: currentItem() });
+      emit(events.nowPlayingItemDidChange, { item: state.playerItem });
       // A new item starts at zero with a known duration, as MusicKit reports it.
       emit(events.playbackTimeDidChange, {
         currentPlaybackTime: 0,
@@ -1131,8 +1435,6 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     visit(copy, owner);
     return copy;
   };
-  // A queue item also gets the top-level `artwork` that MusicKit's MediaItem
-  // carries, which is where the app reads queue artwork from.
   const withFixtureRating = (item) => {
     if (!item.attributes) return item;
     if (state.unratedIds.includes(item.id)) {
@@ -1151,11 +1453,18 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
   };
   const isExplicitId = (id) =>
     mediaItem(id).attributes?.contentRating === "explicit";
+  // Live MediaItem has an `artwork` getter over its attributes, and the app
+  // reads a queue item's artwork only from there.
+  const withItemArtwork = (item, owner) => {
+    if (!item.attributes?.artwork) return item;
+    const templated = templateArtwork(item, owner);
+    return { ...templated, artwork: clone(templated.attributes.artwork) };
+  };
+  // Live MediaItem.type is playParams.kind first: a queued song reads "song".
   const mediaItem = (id) => {
     const item = clone(withFixtureRating(resource(String(id))));
-    if (!state.artworkTemplate || !item.attributes?.artwork) return item;
-    const templated = templateArtwork(item, String(id));
-    return { ...templated, artwork: clone(templated.attributes.artwork) };
+    item.type = item.attributes?.playParams?.kind ?? item.type ?? "song";
+    return withItemArtwork(item, String(id));
   };
   const captureQueue = () => ({
     items: state.queue.map((item) => ({
@@ -1263,10 +1572,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
   };
   const autoplayMediaItem = (id, number) => {
     const item = track(id, `Autoplay Song ${number}`);
+    item.type = "song";
     item.isAutoplay = true;
-    if (!state.artworkTemplate) return item;
-    const templated = templateArtwork(item, id);
-    return { ...templated, artwork: clone(templated.attributes.artwork) };
+    return withItemArtwork(item, id);
   };
   // Live Queue.splice per song, so each removal emits queueItemsDidChange.
   // Only songs after the position go, as live stopAutoplay and repeat do.
@@ -1302,66 +1610,83 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       }
     });
   // Live SerialPlaybackController.queueAutoplayTracks: the limit counts the
-  // upcoming autoplay songs after the position, then the songs are appended
-  // at appendTargetIndex (one queueItemsDidChange, as one splice).
+  // upcoming autoplay songs after the position. It returns how many to ask for.
+  const autoplayNeed = () => {
+    if (
+      state.autoplayStationId === null ||
+      state.isStation ||
+      !state.autoplayEnabled ||
+      state.repeatMode !== PlayerRepeatMode.none ||
+      queueRecord.length === 0 ||
+      queueRecord.unplayedUserItems.length > AUTOPLAY_QUEUE_LIMIT ||
+      state.autoplayLoading
+    ) {
+      return 0;
+    }
+    const playingAutoplay = currentItem()?.isAutoplay === true ? 1 : 0;
+    return Math.max(
+      0,
+      AUTOPLAY_UPCOMING_LIMIT -
+        queueRecord.unplayedAutoplayItems.length +
+        playingAutoplay,
+    );
+  };
+  // Live clears loadingAutoplayTracks only after a success (no `finally`), so a
+  // failed request leaves it set and Autoplay stays off for the session.
+  const requestAutoplayTracks = (need) => {
+    state.autoplayLoading = true;
+    const failed = state.failAutoplayTracks > 0;
+    if (failed) state.failAutoplayTracks -= 1;
+    recordAutoplayRequest(
+      "POST",
+      `/v1/me/stations/next-tracks/${AUTOPLAY_STATION_ID}`,
+      failed ? 500 : 200,
+    );
+    if (failed) throw musicKitError(500);
+    return Array.from({ length: need }, () => {
+      state.autoplaySerial += 1;
+      return autoplayMediaItem(
+        `autoplay-${state.autoplaySerial}`,
+        state.autoplaySerial,
+      );
+    });
+  };
+  // Appended at appendTargetIndex (one queueItemsDidChange, as one splice).
+  const appendAutoplayTracks = (items) => {
+    state.queue.splice(queueRecord.appendTargetIndex, 0, ...items);
+    state.transitions.push({
+      type: "autoplayTopUp",
+      ids: items.map((item) => item.id),
+    });
+    emit(events.queueItemsDidChange, [...state.queue]);
+    state.autoplayLoading = false;
+  };
   const topUpAutoplay = () =>
     guardAutoplay("topUp", () => {
-      if (
-        state.autoplayStationId === null ||
-        state.isStation ||
-        !state.autoplayEnabled ||
-        state.repeatMode !== PlayerRepeatMode.none ||
-        queueRecord.length === 0 ||
-        queueRecord.unplayedUserItems.length > AUTOPLAY_QUEUE_LIMIT
-      ) {
-        return;
-      }
-      const playingAutoplay = currentItem()?.isAutoplay === true ? 1 : 0;
-      const need =
-        AUTOPLAY_UPCOMING_LIMIT -
-        queueRecord.unplayedAutoplayItems.length +
-        playingAutoplay;
-      if (need <= 0) return;
-      const ids = [];
-      const items = [];
-      for (let count = 0; count < need; count += 1) {
-        state.autoplaySerial += 1;
-        const id = `autoplay-${state.autoplaySerial}`;
-        ids.push(id);
-        items.push(autoplayMediaItem(id, state.autoplaySerial));
-      }
-      recordAutoplayRequest(
-        "POST",
-        `/v1/me/stations/next-tracks/${AUTOPLAY_STATION_ID}`,
-        200,
-      );
-      state.queue.splice(queueRecord.appendTargetIndex, 0, ...items);
-      state.transitions.push({ type: "autoplayTopUp", ids });
-      emit(events.queueItemsDidChange, [...state.queue]);
+      const need = autoplayNeed();
+      if (need) appendAutoplayTracks(requestAutoplayTracks(need));
     });
   // Live startAutoplay: a songs queue with autoplay on, repeat none and no
   // station yet asks for one. "refused" answers 403 and the queue gets none.
+  const openAutoplayStation = () => {
+    if (
+      state.autoplayStationId !== null ||
+      state.isStation ||
+      !state.autoplayEnabled ||
+      state.repeatMode !== PlayerRepeatMode.none ||
+      queueRecord.length === 0
+    ) {
+      return;
+    }
+    const ok = state.autoplayStation === "ok";
+    recordAutoplayRequest("POST", "/v1/me/stations/continuous", ok ? 200 : 403);
+    if (!ok) return;
+    state.autoplayStationId = AUTOPLAY_STATION_ID;
+    const need = autoplayNeed();
+    if (need) appendAutoplayTracks(requestAutoplayTracks(need));
+  };
   const startAutoplayStation = () =>
-    guardAutoplay("start", () => {
-      if (
-        state.autoplayStationId !== null ||
-        state.isStation ||
-        !state.autoplayEnabled ||
-        state.repeatMode !== PlayerRepeatMode.none ||
-        queueRecord.length === 0
-      ) {
-        return;
-      }
-      const ok = state.autoplayStation === "ok";
-      recordAutoplayRequest(
-        "POST",
-        "/v1/me/stations/continuous",
-        ok ? 200 : 403,
-      );
-      if (!ok) return;
-      state.autoplayStationId = AUTOPLAY_STATION_ID;
-      topUpAutoplay();
-    });
+    guardAutoplay("start", openAutoplayStation);
   // Live stopAutoplay: the station goes, and unplayed autoplay songs with it.
   const stopAutoplayStation = () => {
     state.autoplayStationId = null;
@@ -1528,8 +1853,6 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       ...(disc === undefined ? {} : { discNumber: disc }),
       trackNumber: number,
       ...(url ? { url } : {}),
-      // Queue items get this at top level (where the app reads it) once
-      // configure({ artworkTemplate }) is set; see mediaItem.
       artwork: polishArtwork(id),
       playParams: { id, kind: "song", catalogId: id },
     },
@@ -1829,6 +2152,12 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       curator: { id: "apple.discovery-fixture", type: "apple-curators" },
       curatorName: "Apple Discovery Editors",
     },
+    // Apple also names an activity as a playlist's curator.
+    "pl.discovery-activity-1": {
+      name: "Discovery Workout",
+      curator: { id: "act-fixture-1", type: "activities" },
+      curatorName: "Workout",
+    },
   };
   const discoveryPlaylistTracks = (id) =>
     [1, 2].map((number) =>
@@ -1850,6 +2179,17 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     },
   });
   const playlistRef = (id) => ({ id, type: "playlists" });
+  // Albums Apple lists but cannot play: attributes and no playParams
+  // (configure({ unplayableAlbums })).
+  const unplayableAlbum = (id, name) => {
+    const resource = discoveryAlbum(id, name);
+    delete resource.attributes.playParams;
+    return resource;
+  };
+  const UNPLAYABLE_ALBUMS = [
+    unplayableAlbum("unplayable-search-album", "Unplayable Search Album"),
+    unplayableAlbum("unplayable-chart-album", "Unplayable Chart Album"),
+  ];
 
   // Artwork sizing data (scripts/e2e-artwork.js; docs/TESTING.md "Artwork
   // sizing"). Served only after configure({ artworkGrid: true }), so no other
@@ -2436,6 +2776,37 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     "top-albums": [0, 1, 2, 3, 4].map(replayAlbum),
     "top-artists": [0, 1, 2, 3, 4].map(replayArtist),
   };
+  const REPLAY_SUMMARY_KINDS = {
+    "top-songs": "song",
+    "top-albums": "album",
+    "top-artists": "artist",
+  };
+  // Apple's view data are period summaries. The song, album or artist sits in a
+  // relationship, with attributes only when the request includes it.
+  const replaySummary = (view, resource, params) => {
+    const kind = REPLAY_SUMMARY_KINDS[view];
+    const type = `${kind}-period-summaries`;
+    const id = `year-2026-${resource.id}`;
+    const included = listParam(params[`include[${type}]`]).includes(kind);
+    return {
+      id,
+      type,
+      href: `/v1/me/music-summaries/search/${type}/${id}`,
+      relationships: {
+        [kind]: {
+          data: [
+            included
+              ? clone(resource)
+              : {
+                  id: resource.id,
+                  type: resource.type,
+                  href: `/v1/catalog/us/${resource.type}/${resource.id}`,
+                },
+          ],
+        },
+      },
+    };
+  };
   // Requested views only; a view the fixture lacks answers { data: [] }.
   const replayResponse = (params) => {
     const requested = listParam(params.views);
@@ -2451,7 +2822,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
               name,
               {
                 data: Object.hasOwn(REPLAY_VIEWS, name)
-                  ? REPLAY_VIEWS[name].map(clone)
+                  ? REPLAY_VIEWS[name].map((resource) =>
+                      replaySummary(name, resource, params),
+                    )
                   : [],
               },
             ]),
@@ -2487,6 +2860,16 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     };
     return error;
   };
+  // Apple's answer for one resource it does not have.
+  const notFound = (detail) =>
+    musicKitError(404, undefined, [
+      {
+        status: "404",
+        code: "40400",
+        title: "Resource Not Found",
+        ...(detail ? { detail } : {}),
+      },
+    ]);
   // The MKError for a request a failPaths entry matches, or undefined. A used-up
   // entry leaves the list, so snapshot().controls shows only pending failures.
   const takeFailure = (method, pathText) => {
@@ -2782,12 +3165,23 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     return resource;
   };
   // include=albums links the song's catalog album; Get info reads it.
+  // include[albums]=record-labels adds that album's label, as Apple does.
   const catalogSongWithIncludes = (id, params) => {
     const resource = catalogSongResource(id);
     if (listParam(params.include).includes("albums")) {
-      resource.relationships = { albums: { data: [catalogAlbumRef()] } };
+      const linked = catalogAlbumResource({
+        include: params["include[albums]"],
+      });
+      resource.relationships = {
+        albums: { data: [{ ...catalogAlbumRef(), ...linked }] },
+      };
     }
     return resource;
+  };
+  // Storefront-equivalent lookups: these two IDs answer 404 by themselves.
+  const EQUIVALENTS = {
+    albums: { 1500000001: () => clone(discoverAlbum) },
+    songs: { 1500000002: () => catalogSongResource("1700000001") },
   };
 
   // Library albums have no record-labels relationship on Apple. With
@@ -2800,7 +3194,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       pathname === "/v1/me/library/albums/album-1" &&
       listParam(requestParams(path, call).include).includes("catalog")
     ) {
-      relationships.catalog = { data: [catalogAlbumRef()] };
+      const twin = catalogAlbumRef();
+      twin.attributes.url =
+        "https://music.apple.com/us/album/fixture-album/cat-album-1";
+      relationships.catalog = { data: [twin] };
     }
     return relationships;
   };
@@ -2879,18 +3276,29 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     );
     if (labelRoute) {
       const id = decodeURIComponent(labelRoute[1]);
-      return Object.hasOwn(RECORD_LABELS, id)
-        ? recordLabelResponse(id, params)
-        : { data: [] };
+      if (!Object.hasOwn(RECORD_LABELS, id)) throw notFound();
+      return recordLabelResponse(id, params);
     }
     const activityRoute = pathname.match(
       /^\/v1\/catalog\/us\/activities\/([^/]+)$/u,
     );
     if (activityRoute) {
       const id = decodeURIComponent(activityRoute[1]);
-      return Object.hasOwn(ACTIVITIES, id)
-        ? activityResponse(id, params)
-        : { data: [] };
+      if (!Object.hasOwn(ACTIVITIES, id)) throw notFound();
+      return activityResponse(id, params);
+    }
+    // filter[equivalents] answers the storefront's copy of another ID.
+    const equivalentRoute = pathname.match(
+      /^\/v1\/catalog\/us\/(albums|songs)$/u,
+    );
+    const equivalentOf = params["filter[equivalents]"];
+    if (equivalentRoute && equivalentOf !== undefined) {
+      const known = EQUIVALENTS[equivalentRoute[1]];
+      return {
+        data: listParam(equivalentOf).flatMap((id) =>
+          Object.hasOwn(known, id) ? [known[id]()] : [],
+        ),
+      };
     }
     // Unknown ids are left out, as Apple does.
     if (pathname === "/v1/catalog/us/songs" && params.ids !== undefined) {
@@ -3049,7 +3457,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         {
           chart: "most-played",
           name: "Top Albums",
-          data: genre.albums.map(clone),
+          data: [
+            ...genre.albums,
+            ...(state.unplayableAlbums ? [UNPLAYABLE_ALBUMS[1]] : []),
+          ].map(clone),
         },
       ];
     }
@@ -3104,7 +3515,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     for (const type of types.length ? types : ["albums"]) {
       if (!Object.hasOwn(SEARCH_RESULTS, type)) continue;
       results[type] = pageResponse(
-        SEARCH_RESULTS[type],
+        type === "albums" && state.unplayableAlbums
+          ? [UNPLAYABLE_ALBUMS[0], ...SEARCH_RESULTS[type]]
+          : SEARCH_RESULTS[type],
         "/v1/catalog/us/search",
         params,
         offset,
@@ -3155,7 +3568,11 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       /^\/v1\/catalog\/us\/station-genres\/([^/]+)\/stations$/u,
     );
     if (stationRoute) {
-      const stations = DISCOVERY_STATIONS[stationRoute[1]] ?? [];
+      const stations = [...(DISCOVERY_STATIONS[stationRoute[1]] ?? [])];
+      if (stationRoute[1] === "sg-rock") {
+        stations.push(liveStation);
+        if (state.broadcastStation) stations.push(broadcastStation);
+      }
       if (!state.genreStationPageSize) return { data: stations.map(clone) };
       // Paged by `next`, as Apple pages a genre's stations.
       return pageResponse(
@@ -3247,7 +3664,27 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       return { data: HEAVY_ROTATION.map(clone) };
     }
     if (pathname === "/v1/me/recommendations") {
-      return { data: RECOMMENDATIONS.map(clone) };
+      const recentlyPlayed = {
+        id: "rec-discover-recent",
+        type: "personal-recommendation",
+        attributes: {
+          kind: "recently-played",
+          title: { stringForDisplay: "Recently Played" },
+        },
+        relationships: { contents: { data: [clone(discoverAlbum)] } },
+      };
+      return {
+        data: [
+          ...(state.recentlyPlayedRecommendation ? [recentlyPlayed] : []),
+          ...RECOMMENDATIONS,
+        ].map(clone),
+      };
+    }
+    const unplayable = UNPLAYABLE_ALBUMS.find(
+      (entry) => pathname === `/v1/catalog/us/albums/${entry.id}`,
+    );
+    if (unplayable && state.unplayableAlbums) {
+      return { data: [clone(unplayable)] };
     }
     if (pathname === "/v1/catalog/us/charts") return chartsResponse(params);
     if (pathname === "/v1/catalog/us/search/suggestions") {
@@ -3304,7 +3741,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     );
     if (curatorRoute && Object.hasOwn(discoveryCurators, curatorRoute[2])) {
       const curator = discoveryCurators[curatorRoute[2]];
-      if (curator.type !== curatorRoute[1]) return { data: [] };
+      if (curator.type !== curatorRoute[1]) throw notFound();
       return curatorResponse(curator, curatorRoute[2], params);
     }
     return undefined;
@@ -3852,7 +4289,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     ],
     [/^\/v1\/catalog\/us\/stations$/u, "no stations without artworkGrid"],
     [
-      /^\/v1\/catalog\/us\/albums\/nav-album(\/tracks)?$/u,
+      /^\/v1\/catalog\/us\/albums\/nav-album\/tracks$/u,
       "song navigation only checks that the album route opens",
     ],
     [
@@ -3871,11 +4308,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       /^\/v1\/me\/library\/playlists\/playlist-pin-(art|nocover)\/tracks$/u,
       "the pinned playlists have no songs",
     ],
-    [
-      /^\/v1\/me\/library\/playlists\/(playlist-pin-(valid|missing)|p\.e2eResetPin)$/u,
-      "seeded pins that Apple does not know",
-    ],
   ];
+  // One resource by ID. Apple answers 404 for one it does not have.
+  const SINGLE_ITEM_ROUTE =
+    /^\/v1\/(?:me\/library|catalog\/[a-z]{2})\/(?:albums|playlists|artists|songs|record-labels|activities)\/[^/]+$/u;
 
   // Kept in localStorage so reloads and reset() cannot lose an unhandled request.
   const UNHANDLED_KEY = "arlet-e2e-unhandled";
@@ -3986,7 +4422,8 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         : itemResponse(viewPlaylist);
     }
     if (pathname === "/v1/me/library/playlists/playlist-1") {
-      return state.otherAccount ? { data: [] } : itemResponse(playlist);
+      if (state.otherAccount) throw notFound();
+      return itemResponse(playlist);
     }
     if (pathname === "/v1/me/library/playlists/playlist-big") {
       return itemResponse(bigPlaylist);
@@ -3995,9 +4432,8 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       return bigPlaylistPage(path);
     }
     if (pathname === "/v1/me/library/playlists/playlist-10000") {
-      return state.tenThousandPlaylist
-        ? itemResponse(tenThousandPlaylist)
-        : { data: [] };
+      if (!state.tenThousandPlaylist) throw notFound();
+      return itemResponse(tenThousandPlaylist);
     }
     if (pathname === "/v1/me/library/playlists/playlist-10000/tracks") {
       return state.tenThousandPlaylist
@@ -4072,7 +4508,15 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     if (songMatch) {
       const id = decodeURIComponent(songMatch[1]);
       const nav = navResources[id];
-      if (!nav) return { data: [] };
+      if (!nav) {
+        const viewSong = state.libraryView && /^lv-song-(\d{5})$/u.exec(id);
+        const song = viewSong ? librarySong(Number(viewSong[1])) : seedItem(id);
+        if (!song) throw notFound();
+        const catalog = pathname.startsWith("/v1/catalog/");
+        return itemResponse(
+          withFixtureRating(catalog ? { ...song, type: "songs" } : song),
+        );
+      }
       const relation = {
         "nav-multi": {
           albums: { data: [{ id: "nav-album", type: "albums" }] },
@@ -4134,8 +4578,15 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       if (artistMatch[3]) {
         return { data: id === "nav-artist-two" ? clone(topSongItems) : [] };
       }
+      // Artists that search and Replay list.
+      const listed =
+        !library &&
+        [...SEARCH_RESULTS.artists, ...REPLAY_VIEWS["top-artists"]].find(
+          (entry) => entry.id === id,
+        );
+      if (listed) return itemResponse(listed);
       const known = library ? id === "nav-artist-one" : id === "nav-artist-two";
-      if (!known) return { data: [] };
+      if (!known) throw notFound();
       const relationships = library
         ? call.query?.include === "catalog"
           ? { catalog: { data: [{ id: "nav-artist-two", type: "artists" }] } }
@@ -4254,6 +4705,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       return {
         results: { songs: { data: topSongItems.map(clone) }, ...extras },
       };
+    }
+    if ((call.method ?? "GET") === "GET" && SINGLE_ITEM_ROUTE.test(pathname)) {
+      throw notFound();
     }
     if (!EMPTY_ROUTES.some(([route]) => route.test(pathname))) {
       noteUnhandled(call.method ?? "GET", pathname);
@@ -4405,9 +4859,16 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       request.status = replayFailure.status;
       throw error;
     }
-    const response = withoutRatings(
-      templateArtwork(responseFor(pathText, request)),
-    );
+    let response;
+    try {
+      response = withoutRatings(
+        templateArtwork(responseFor(pathText, request)),
+      );
+    } catch (error) {
+      request.error = error.message;
+      request.status = error.data?.status;
+      throw error;
+    }
     // Apple answers 404, not an empty page, for the tracks of an empty playlist.
     if (
       state.emptyTracks404 &&
@@ -4478,62 +4939,304 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       throw new Error(`Fixture queue index unavailable: ${index}`);
     }
   };
-  const selectIndex = async (index, transitionType = "selectIndex") => {
-    assertSelectable(index);
-    state.queueIndex = index;
-    state.transitions.push({
-      type: transitionType,
-      index,
-      id: currentItem()?.id,
-      total: state.queue.length,
-    });
-    syncProviderQueue(true, true);
-    topUpAutoplay();
-    return index;
-  };
-  // Live MKInstance.changeToMediaAtIndex and changeToMediaItem call stop()
-  // first (header comment). The nowPlayingItem clear comes before the state
-  // change, as in live stopMediaAndCleanup. Then the new item plays.
-  const selectWithStop = async (index) => {
-    if (!state.selectStops) return selectIndex(index);
-    assertSelectable(index);
-    const previous = currentItem();
-    const oldState = instance.playbackState;
-    state.transitions.push({ type: "selectStop", index });
-    state.nowPlayingCleared = true;
-    emit(events.nowPlayingItemDidChange, { item: undefined });
-    if (oldState !== STOPPED) {
-      instance.playbackState = STOPPED;
-      emit(events.playbackStateDidChange, {
-        oldState,
-        state: STOPPED,
-        nowPlayingItem: previous,
-      });
-    }
-    state.nowPlayingCleared = false;
-    const pending = selectIndex(index);
-    instance.playbackState = PLAYING;
-    emit(events.playbackStateDidChange, {
-      oldState: STOPPED,
-      state: PLAYING,
-      nowPlayingItem: currentItem(),
-    });
-    return pending;
-  };
-  // Repeat One (Next, Previous) and Previous on the first song restart the
-  // playing song in place: the index stays put and the time goes to zero.
-  const restartCurrent = (type) => {
+  const recordMove = (type, index = state.queueIndex, extra = {}) => {
     state.transitions.push({
       type,
-      index: state.queueIndex,
-      id: currentItem()?.id ?? null,
+      index,
+      id: state.queue[index]?.id ?? null,
       total: state.queue.length,
+      ...extra,
     });
+  };
+  // Live _handlePlaybackError logs each error before it rethrows or drops it.
+  const logPlaybackError = (error) => {
+    state.logHandler?.({
+      namespace: "mk",
+      level: "error",
+      message: "mediaPlaybackError",
+      args: [error],
+    });
+  };
+  // The reject controls, taken by the next start: [reason, message].
+  const refusalFor = (reason, message) => [
+    reason,
+    state.rejectWithoutText ? reason : message,
+  ];
+  // Waits while a stopped player prepares the song it is about to start.
+  const prepareStart = () =>
+    state.prepareDelayMs > 0
+      ? new Promise((resolve) => setTimeout(resolve, state.prepareDelayMs))
+      : undefined;
+  const takeRefusal = () => {
+    // `rejectPlayTimes` rejects only the next N starts, as a song MusicKit
+    // queued but could not start.
+    if (state.rejectPlayTimes > 0) {
+      state.rejectPlayTimes -= 1;
+      return refusalFor(
+        state.rejectPlayTimesReason,
+        "Fixture play rejected once",
+      );
+    }
+    if (!state.rejectPlay) return undefined;
+    return refusalFor(
+      state.rejectPlay === true ? DEFAULT_REJECT_REASON : state.rejectPlay,
+      "Fixture play rejected",
+    );
+  };
+  // A start that fails (header, Failed starts). Only a start the player makes on
+  // its own publishes mediaPlaybackError.
+  const failStart = (item, reason, userInitiated, message) => {
+    const error = musicKitFailure(reason, message);
+    // Live destroys the player, which keeps the item and state it had. A listed
+    // reason on the player's own start throws before the destroy.
+    state.playerDestroyed = userInitiated || !RETHROWN_REASONS.has(reason);
+    if (!userInitiated) {
+      state.transitions.push({
+        type: "playbackError",
+        reason,
+        id: item.id ?? null,
+      });
+      logPlaybackError(error);
+      // MusicKit's own subscriber throws first for the listed reasons, so the
+      // app's listener never runs. For the rest the player stops and the item
+      // stays loading.
+      if (!RETHROWN_REASONS.has(reason)) {
+        emit(events.mediaPlaybackError, error);
+        // A listener may already have started another song on a new player.
+        if (state.playerDestroyed) stopPlayer();
+        return;
+      }
+    }
+    setItemState(
+      item,
+      reason === "CONTENT_UNAVAILABLE"
+        ? ITEM_UNAVAILABLE
+        : reason === "CONTENT_RESTRICTED"
+          ? ITEM_RESTRICTED
+          : ITEM_ERROR,
+    );
+    throw error;
+  };
+  // A new player replaces a destroyed one, which is stopped first.
+  const replaceDestroyedPlayer = () => {
+    if (!state.playerDestroyed) return;
+    state.playerDestroyed = false;
+    stopPlayer();
+  };
+  // Live startMediaItemPlayback for the queue item at `index`.
+  const startItem = (index, userInitiated = true) => {
+    queueRecord.position = index;
+    const item = currentItem();
+    if (!item) return;
+    replaceDestroyedPlayer();
+    state.playerUsed = true;
+    const startTime = state.playOptions.get(item.id) ?? 0;
+    state.playOptions.delete(item.id);
+    setItemState(item, ITEM_LOADING);
+    const reason = state.failingStarts[item.id];
+    if (reason) {
+      state.transitions.push({ type: "startFailed", reason, id: item.id });
+      failStart(
+        item,
+        reason,
+        userInitiated,
+        `Fixture start failed (${reason})`,
+      );
+      return;
+    }
+    setPlaybackState(LOADING);
+    setPlayerItem(item);
+    setPlaybackState(PLAYING);
     emit(events.playbackTimeDidChange, {
-      currentPlaybackTime: 0,
-      currentPlaybackDuration: 180,
+      currentPlaybackTime: startTime,
+      currentPlaybackDuration: playbackDurationNow(),
     });
-    return state.queueIndex;
+  };
+  // A start nobody awaits, so its rejection reaches no caller.
+  const startUnattended = (run) => {
+    try {
+      run();
+    } catch (error) {
+      if (!error.reason) throw error;
+    }
+  };
+  const selectIndex = (index, transitionType = "selectIndex") => {
+    assertSelectable(index);
+    recordMove(transitionType, index);
+    startItem(index);
+    return index;
+  };
+  // Live PlaybackController.changeToMediaAtIndex stops before the new item.
+  const changeToIndex = (index) => {
+    assertSelectable(index);
+    stopPlayer();
+    startItem(index);
+  };
+  // Live PlaybackController.play: resume the player's item, else start the queue.
+  const resumePlayback = () => {
+    if (state.playerItem) setPlaybackState(PLAYING);
+    else if (state.queue.length) {
+      changeToIndex(Math.max(0, queueRecord.position));
+    }
+  };
+  // A caller's start of the item at `index` that the reject controls fail.
+  const startAndFail = (index, reason, message) => {
+    queueRecord.position = index;
+    replaceDestroyedPlayer();
+    state.playerUsed = true;
+    const item = currentItem();
+    setItemState(item, ITEM_LOADING);
+    failStart(item, reason, true, message);
+  };
+  // A play() refused by the reject controls. With nothing in the player it is a
+  // failed start, as live's is.
+  const rejectStart = (reason, message) => {
+    const index = Math.max(0, queueRecord.position);
+    if (state.playerItem || !state.queue[index]) {
+      throw musicKitFailure(reason, message);
+    }
+    stopPlayer();
+    startAndFail(index, reason, message);
+  };
+  // Live nextPlayableItemIndex and previousPlayableItemIndex; -1 for none.
+  const nextIndex = () => {
+    if (state.queueIndex + 1 < state.queue.length) return state.queueIndex + 1;
+    return repeatModeOf() === PlayerRepeatMode.all && state.queue.length
+      ? 0
+      : -1;
+  };
+  const previousIndex = () => {
+    if (state.queueIndex > 0) return state.queueIndex - 1;
+    return repeatModeOf() === PlayerRepeatMode.all
+      ? state.queue.length - 1
+      : -1;
+  };
+  // Repeat One (Next, Previous) and Previous on the first song: stop, then play.
+  const afterReplayDelay = (run) => {
+    if (state.replayDelayMs <= 0) return run();
+    return new Promise((resolve) =>
+      setTimeout(() => resolve(run()), state.replayDelayMs),
+    );
+  };
+  const restartCurrent = (type) => {
+    recordMove(type);
+    stopPlayer();
+    return afterReplayDelay(resumePlayback);
+  };
+  // Live PlaybackController._next and _previous.
+  const skipNext = () => {
+    if (!state.queue.length) return;
+    if (repeatModeOf() === PlayerRepeatMode.one && currentItem()) {
+      return restartCurrent("restartRepeatOne");
+    }
+    const next = nextIndex();
+    if (next < 0) {
+      recordMove("next", state.queueIndex, { ended: true });
+      stopPlayer();
+      setPlaybackState(COMPLETED);
+      return;
+    }
+    selectIndex(next, "next");
+  };
+  const skipPrevious = () => {
+    if (!state.queue.length) return;
+    if (repeatModeOf() === PlayerRepeatMode.one && currentItem()) {
+      return restartCurrent("restartRepeatOne");
+    }
+    const previous = previousIndex();
+    if (previous >= 0) selectIndex(previous, "previous");
+    else if (state.playerItem) return restartCurrent("restartFirst");
+  };
+  // The media element's "ended": the item is cleared and the state is ended.
+  const endPlayback = () => {
+    state.playerUsed = true;
+    setPlayerItem(undefined);
+    setPlaybackState(ENDED);
+  };
+  // The player then starts the next song on its own. Repeat One stops first.
+  const finishTo = (index, transitionType) => {
+    recordMove(transitionType, index);
+    endPlayback();
+    if (transitionType !== "finishRepeatOne") {
+      startUnattended(() => startItem(index, false));
+      return;
+    }
+    stopPlayer();
+    afterReplayDelay(() => startUnattended(() => startItem(index, false)));
+  };
+
+  // Station queues (header). A station is found by ID or URL.
+  const stationFor = (options) => {
+    const key = String(options.station?.id ?? options.station ?? options.url);
+    const known = [
+      songStation,
+      artistStation,
+      liveStation,
+      broadcastStation,
+      ...Object.values(DISCOVERY_STATIONS).flat(),
+      ...SEARCH_STATIONS,
+      ...ARTWORK_STATIONS,
+    ].find((entry) => entry.id === key || entry.attributes.url === key);
+    return known ?? stationResource(key.split("/").pop(), "Fixture Station");
+  };
+  const stationItem = (station) =>
+    withItemArtwork(
+      {
+        ...clone(station),
+        type: "radioStation",
+        attributes: {
+          ...station.attributes,
+          playParams: station.attributes.playParams ?? {
+            id: station.id,
+            kind: "radioStation",
+            format: "tracks",
+          },
+        },
+      },
+      station.id,
+    );
+  // Live loadStationNextTracks for a tracks station.
+  const loadStationSongs = (stationId, count) => {
+    const ids = stationSongs
+      .slice(state.stationSupply, state.stationSupply + count)
+      .map((item) => item.id);
+    state.stationSupply += ids.length;
+    recordAutoplayRequest(
+      "POST",
+      `/v1/me/stations/next-tracks/${stationId}`,
+      200,
+    );
+    return ids.map(mediaItem);
+  };
+  // Live ContinuousPlaybackController.queueNextTracks: one more song when a
+  // tracks station has none after the position.
+  const queueStationTrack = () => {
+    if (
+      !state.isStation ||
+      state.stationLive ||
+      state.stationSupply === 0 ||
+      state.stationSupply >= STATION_TOTAL ||
+      state.queueIndex + 1 < state.queue.length
+    ) {
+      return;
+    }
+    const added = loadStationSongs(state.stationId, 1);
+    state.queue.push(...added);
+    state.unshuffledIds.push(...added.map((item) => item.id));
+    emit(events.queueItemsDidChange, [...state.queue]);
+  };
+  // Live setQueue publishes the new items while the old station is still set,
+  // so that station is asked first; its songs then land in the new queue.
+  const restartAutoplay = () => {
+    let old;
+    guardAutoplay("oldStation", () => {
+      const need = autoplayNeed();
+      if (need) old = requestAutoplayTracks(need);
+    });
+    stopAutoplayStation();
+    if (old) appendAutoplayTracks(old);
+    // Not guarded: live setQueue rejects when the new station's songs fail.
+    openAutoplayStation();
   };
 
   // Native queue edits exist only when configure({ nativeQueueEdit: true }),
@@ -4601,7 +5304,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
   });
 
   // Mirrors MusicKit's item loader: any unresolved ID rejects the whole call
-  // with NOT_FOUND, and unplayable items are dropped without an error.
+  // with NOT_FOUND, and unplayable items are dropped without an error. A repeated
+  // ID keeps one copy, at its last copy's position (live keys a Map by ID).
+  // Returns the loaded count, the playable IDs and those the restriction keeps.
   const loadQueueItems = (type, itemIds, options) => {
     const lookedUp = !(
       state.detailsSkipLookup && Array.isArray(options?.items)
@@ -4627,33 +5332,42 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       error.data = missing.map((id) => ({ id, kind: "song" }));
       throw error;
     }
-    const playable = itemIds.filter((id) => !state.unplayableIds.includes(id));
+    const last = new Map(itemIds.map((id, index) => [id, index]));
+    const unique = itemIds.filter((id, index) => last.get(id) === index);
+    const playable = unique.filter((id) => !state.unplayableIds.includes(id));
     // Live MusicKit drops explicit songs silently while its restriction is on.
-    return restrictionValue()
-      ? playable.filter((id) => !isExplicitId(id))
-      : playable;
+    return {
+      loaded: unique.length,
+      playable,
+      kept: restrictionValue()
+        ? playable.filter((id) => !isExplicitId(id))
+        : playable,
+    };
   };
-  // Live setQueue with an integer startWith: the requested item at that index
-  // is found again in the filtered queue. The restriction drops every copy of
-  // an ID together, so the kth copy of a duplicate in the request is the kth
-  // copy in the kept list. Returns -1 when that item was dropped.
-  const restrictedStartIndex = (requestedIds, startWith, keptIds) => {
-    const startId = requestedIds[startWith];
-    if (startId === undefined) return -1;
-    const copy = requestedIds
-      .slice(0, startWith)
-      .filter((id) => id === startId).length;
-    let seen = 0;
-    for (let index = 0; index < keptIds.length; index += 1) {
-      if (keptIds[index] !== startId) continue;
-      if (seen === copy) return index;
-      seen += 1;
+  // Live Queue removes restricted items from the end, one event each.
+  const publishRestrictedRemovals = (playable, kept) => {
+    const keptIds = new Set(kept);
+    const partial = playable.map(mediaItem);
+    for (let index = partial.length - 1; index >= 0; index -= 1) {
+      if (keptIds.has(partial[index].id)) continue;
+      partial.splice(index, 1);
+      emit(events.queueItemsDidChange, [...partial]);
     }
-    return -1;
   };
 
   instance = {
     developerToken: "fixture-developer-token",
+    // The songs controller's flag, which live clears only after a success.
+    playbackControllers: {
+      serial: {
+        get loadingAutoplayTracks() {
+          return state.autoplayLoading;
+        },
+        set loadingAutoplayTracks(value) {
+          state.autoplayLoading = value === true;
+        },
+      },
+    },
     musicUserToken: "fixture-music-user-token",
     isAuthorized: true,
     storefrontId: "us",
@@ -4673,7 +5387,34 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           setTimeout(resolve, state.subscriptionDelayMs),
         );
       }
+      // Live me(): a 401 or 403 clears the sign-in and publishes nothing.
+      const status = state.rejectMeStatus;
+      if (this.isAuthorized && status) {
+        if (status === 401 || status === 403) {
+          this.isAuthorized = false;
+          state.transitions.push({ type: "authorizationCleared", status });
+        }
+        throw new Error("Account error.");
+      }
       return hasSubscription();
+    },
+    // Live Capabilities getters (header, Station queues).
+    get capabilities() {
+      const station = state.isStation;
+      const live = isLivePlayback();
+      const settable = !station && currentItem()?.isAutoplay !== true;
+      return {
+        canAutoplay: !station,
+        canEditPlaybackQueue: !station,
+        canPause: !live,
+        canSeek: !live,
+        canSetRepeatMode: settable,
+        canSetShuffleMode: settable,
+        canSetVolume: true,
+        canSkipToMediaItem: !station,
+        canSkipToNextItem: !live,
+        canSkipToPreviousItem: !live,
+      };
     },
     // Live preview-only mode is the no-subscription mode (header comment).
     get previewOnly() {
@@ -4703,10 +5444,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     // Live Capabilities: Shuffle and Repeat are not settable while the current
     // song is an autoplay song (header comment).
     get canSetShuffleMode() {
-      return currentItem()?.isAutoplay !== true;
+      return instance.capabilities.canSetShuffleMode;
     },
     get canSetRepeatMode() {
-      return currentItem()?.isAutoplay !== true;
+      return instance.capabilities.canSetRepeatMode;
     },
     playbackState: STOPPED,
     // Live v3 keeps these on the instance; there is no `player` object.
@@ -4793,10 +5534,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     get nowPlayingItemIndex() {
       return state.queue.length ? state.queueIndex : -1;
     },
-    changeToMediaItem: (descriptor) => {
+    async changeToMediaItem(descriptor) {
       const id = typeof descriptor === "string" ? descriptor : descriptor?.id;
       const index = state.queue.findIndex((item) => item.id === id);
-      return selectWithStop(index);
+      return instance.changeToMediaAtIndex(index);
     },
     api: createApi(0),
     get queueItems() {
@@ -4817,7 +5558,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       return currentItem();
     },
     get nowPlayingItem() {
-      return state.nowPlayingCleared ? undefined : currentItem();
+      return state.playerItem;
     },
     get volume() {
       return state.volume;
@@ -4843,6 +5584,21 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         state.transitions.push({ type: "authorize", popup: false });
         return this.musicUserToken;
       }
+      state.authorizeAttempts += 1;
+      // Live finds a closed sign-in window by polling; closeSignInWindow() is
+      // the close.
+      if (
+        state.authorizeUntilClosed === "always" ||
+        (state.authorizeUntilClosed === "first" &&
+          state.authorizeAttempts === 1)
+      ) {
+        state.transitions.push({ type: "authorize", popup: true, hung: true });
+        const generation = state.generation;
+        await new Promise((resolve) => state.windowReleases.push(resolve));
+        // Released by reset(): the new state must not be signed out.
+        if (generation === state.generation) signOut();
+        throw musicKitFailure("AUTHORIZATION_ERROR", "Unauthorized");
+      }
       const held = state.hangAuthorize;
       if (held) {
         state.transitions.push({ type: "authorize", popup: true, hung: true });
@@ -4859,14 +5615,14 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           dialog.id = "musickit-dialog";
           document.body.append(dialog);
         }
-        const error = new Error("Fixture sign-in window closed");
-        error.errorCode = "AUTHORIZATION_ERROR";
-        error.reason = "AUTHORIZATION_ERROR";
-        throw error;
+        signOut();
+        throw musicKitFailure("AUTHORIZATION_ERROR", "Unauthorized");
       }
       // A held call already recorded its popup when it started.
       if (!held) state.transitions.push({ type: "authorize", popup: true });
       state.rejectMeStatus = 0;
+      // Live stops playback before any authorization status change.
+      stopPlayer();
       this.isAuthorized = true;
       resetApi();
       // Sign-in assigns Apple's report through MusicKit's internal setter, which
@@ -4875,13 +5631,17 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       return this.musicUserToken;
     },
     async unauthorize() {
-      this.isAuthorized = false;
-      // Sign-out clears the in-memory value and itre; the latch stays.
-      state.restrictedValue = undefined;
-      writeStoredItre(undefined);
+      // Live waits for the web player logout before anything changes.
+      if (state.unauthorizeDelayMs > 0) {
+        const generation = state.generation;
+        await new Promise((resolve) =>
+          setTimeout(resolve, state.unauthorizeDelayMs),
+        );
+        // reset() ran meanwhile: the new state must not be signed out.
+        if (generation !== state.generation) return;
+      }
       state.transitions.push({ type: "unauthorize" });
-      resetApi();
-      emit(events.authorizationStatusDidChange, {});
+      signOut();
     },
     async setQueue(options) {
       state.setQueueStarts += 1;
@@ -4900,131 +5660,240 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         error.reason = "UNKNOWN_ERROR";
         throw error;
       }
-      const requestedIds = idsFromOptions(options);
-      const itemIds = loadQueueItems("setQueue", requestedIds, options);
-      // Explicit songs the restriction drops (unplayable ones are dropped first).
-      const restrictedIds = restrictionValue()
-        ? requestedIds.filter(
-            (id) => !state.unplayableIds.includes(id) && isExplicitId(id),
-          )
-        : [];
-      const items = itemIds.map(mediaItem);
-      // MusicKit positions the new queue on `startWith` (index or item ID).
-      // With shuffle on, the position then points at whatever song the shuffle
-      // left there.
+      const station = isStationOptions(options)
+        ? stationFor(options)
+        : undefined;
+      const stationLive = station?.attributes.isLive === true;
+      if (state.rejectSetQueueAfterStop) {
+        state.transitions.push({ type: "setQueueRejected" });
+        stopPlayer();
+        state.isStation = false;
+        state.stationLive = false;
+        state.autoplayStationId = null;
+        replaceQueue([], -1);
+        syncProviderQueue(true, false);
+        throw musicKitFailure(
+          "CONTENT_UNAVAILABLE",
+          "No playable items for queue",
+        );
+      }
+      const queued = station
+        ? undefined
+        : loadQueueItems("setQueue", idsFromOptions(options), options);
+      // Live replaceQueue stops the old song before the new queue exists. A
+      // station takes over from the songs controller, which drops Autoplay.
+      if (station) state.autoplayStationId = null;
+      stopPlayer();
+      let items;
+      if (station) {
+        state.stationSupply = 0;
+        state.stationId = station.id;
+        items = stationLive
+          ? [stationItem(station)]
+          : loadStationSongs(station.id, STATION_FIRST);
+      }
+      const playable = queued?.playable ?? items.map((item) => item.id);
+      const kept = queued?.kept ?? playable;
+      // Live Queue sets a position only for a startWith (index or item ID).
       const startWith = options?.startWith;
       let startIndex =
         typeof startWith === "string"
-          ? items.findIndex((item) => item.id === startWith)
-          : Number.isInteger(startWith)
+          ? playable.indexOf(startWith)
+          : Number.isInteger(startWith) &&
+              startWith >= 0 &&
+              startWith < playable.length
             ? startWith
-            : 0;
-      if (restrictedIds.length && Number.isInteger(startWith)) {
-        startIndex = restrictedStartIndex(requestedIds, startWith, itemIds);
-      }
-      // A station replaces the queue as a station; any other setQueue leaves it.
-      state.isStation = isStationOptions(options);
-      // A new queue ends the old station (live replaceQueue, stopAutoplay).
-      state.autoplayStationId = null;
-      replaceQueue(
-        items,
-        startIndex >= 0 && startIndex < items.length ? startIndex : 0,
-      );
-      state.transitions.push({
-        type: "setQueue",
-        ids: [...itemIds],
-        index: state.queueIndex,
-        options: clone(options),
-        shape: Object.keys(options ?? {}),
-        shuffle: shuffleModeOf() === PlayerShuffleMode.songs,
-      });
-      syncProviderQueue(true, true);
-      // Live publishes CONTENT_RESTRICTED synchronously when the removal
-      // empties the queue; setQueue still resolves.
-      if (restrictedIds.length && !itemIds.length) {
-        const error = new Error(
-          "Fixture queue emptied by content restriction (CONTENT_RESTRICTED)",
-        );
-        error.errorCode = "CONTENT_RESTRICTED";
-        error.reason = "CONTENT_RESTRICTED";
+            : -1;
+      const publishPosition = (oldPosition, position) => {
+        if (position !== oldPosition) {
+          emit(events.queuePositionDidChange, { oldPosition, position });
+        }
+      };
+      publishPosition(-1, startIndex);
+      const record = (ids) => {
         state.transitions.push({
-          type: "playbackError",
-          reason: "CONTENT_RESTRICTED",
-          id: null,
+          type: "setQueue",
+          ids: [...ids],
+          index: state.queueIndex,
+          options: clone(options),
+          shape: Object.keys(options ?? {}),
+          shuffle: shuffleModeOf() === PlayerShuffleMode.songs,
         });
-        emit(events.mediaPlaybackError, error);
+      };
+      if (kept.length < playable.length) {
+        publishRestrictedRemovals(playable, kept);
+        if (!kept.length) {
+          // The queue is never assigned, so the old one stays. MusicKit's own
+          // subscriber throws first, so the app gets no mediaPlaybackError.
+          record([]);
+          state.transitions.push({
+            type: "playbackError",
+            reason: "CONTENT_RESTRICTED",
+            id: null,
+          });
+          throw musicKitFailure("CONTENT_RESTRICTED", "Content restricted");
+        }
+        if (startIndex >= 0) {
+          const moved = Math.max(0, kept.indexOf(playable[startIndex]));
+          publishPosition(startIndex, moved);
+          startIndex = moved;
+        }
+      }
+      state.isStation = station !== undefined;
+      state.stationLive = stationLive;
+      replaceQueue(items ?? kept.map(mediaItem), startIndex);
+      record(station ? state.queue.map((item) => item.id) : kept);
+      syncProviderQueue(true, false);
+      if (queued && !queued.loaded) {
+        throw musicKitFailure(
+          "CONTENT_UNAVAILABLE",
+          "No playable items for queue",
+        );
+      }
+      // Live startTime goes to the song after the position (the first one with
+      // no position), not to the startWith song.
+      if (typeof options?.startTime === "number") {
+        const next = state.queue[nextIndex()];
+        if (next) state.playOptions.set(next.id, options.startTime);
       }
       // Live setQueue awaits the station requests before it resolves.
-      startAutoplayStation();
+      if (!station) {
+        if (state.autoplayEnabled && state.autoplayStationDelayMs > 0) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, state.autoplayStationDelayMs),
+          );
+        }
+        restartAutoplay();
+      }
       return queueRecord;
     },
-    changeToMediaAtIndex: (index) => selectWithStop(index),
+    async changeToMediaAtIndex(index) {
+      if (isLivePlayback()) {
+        return ignoredOnLiveStation(
+          "changeToMediaItem",
+          "changeToMediaItem is not supported for this type of playback",
+        );
+      }
+      assertSelectable(index);
+      state.transitions.push({ type: "selectStop", index });
+      stopPlayer();
+      await prepareStart();
+      // The reject controls fail a selection's start too. Live has no catch
+      // here, so every reason rejects, and nothing is debounced.
+      const refusal = takeRefusal();
+      try {
+        if (!refusal) return selectIndex(index);
+        state.transitions.push({ type: "playRejected", reason: refusal[0] });
+        startAndFail(index, ...refusal);
+      } catch (error) {
+        await new Promise((resolve) => setTimeout(resolve, START_REQUEST_MS));
+        throw error;
+      }
+      return undefined;
+    },
     async play() {
-      // `rejectPlayTimes` rejects only the next N plays, as a song MusicKit
-      // queued but could not start.
-      if (state.rejectPlayTimes > 0) {
-        state.rejectPlayTimes -= 1;
-        state.transitions.push({ type: "playRejected" });
-        throw new Error("Fixture play rejected once");
+      if (debounced("play")) return undefined;
+      const refusal = takeRefusal();
+      try {
+        if (refusal) {
+          state.transitions.push({ type: "playRejected", reason: refusal[0] });
+          rejectStart(...refusal);
+        } else {
+          if (!state.playerItem) await prepareStart();
+          resumePlayback();
+          state.transitions.push({
+            type: "play",
+            index: state.queue.length ? state.queueIndex : -1,
+            id: currentItem()?.id ?? null,
+          });
+        }
+      } catch (error) {
+        await new Promise((resolve) => setTimeout(resolve, START_REQUEST_MS));
+        rethrowListed(error);
       }
-      if (state.rejectPlay) {
-        state.transitions.push({ type: "playRejected" });
-        throw new Error("Fixture play rejected");
+      return undefined;
+    },
+    async pause() {
+      if (debounced("pause")) return;
+      if (isLivePlayback()) {
+        ignoredOnLiveStation(
+          "pause",
+          "pause is not supported for this type of playback",
+        );
+      } else if (instance.playbackState !== PLAYING) {
+        // Live pause() does nothing unless something is playing.
+        state.transitions.push({ type: "pauseIgnored" });
+      } else {
+        state.transitions.push({ type: "pause" });
+        setPlaybackState(PAUSED);
       }
-      this.playbackState = PLAYING;
-      state.transitions.push({
-        type: "play",
-        index: state.queue.length ? state.queueIndex : -1,
-        id: currentItem()?.id ?? null,
-      });
-      emit(events.playbackStateDidChange, { state: PLAYING });
-      return state.queueIndex;
     },
-    pause() {
-      this.playbackState = PAUSED;
-      state.transitions.push({ type: "pause" });
-      emit(events.playbackStateDidChange, { state: PAUSED });
-    },
-    stop() {
-      this.playbackState = STOPPED;
+    async stop() {
       state.transitions.push({ type: "stop" });
-      emit(events.playbackStateDidChange, { state: STOPPED });
-      emit(events.nowPlayingItemDidChange, { item: null });
+      stopPlayer();
     },
     async skipToNextItem() {
-      if (state.rejectSkip) {
-        state.transitions.push({ type: "skipRejected" });
-        throw new Error("Fixture skip rejected");
+      if (isLivePlayback()) {
+        ignoredOnLiveStation(
+          "skipToNextItem",
+          "Method skipToNextItem is not supported for this type of playback",
+        );
+        return undefined;
       }
-      if (!state.queue.length) return -1;
-      if (state.repeatMode === PlayerRepeatMode.one) {
-        return restartCurrent("restartRepeatOne");
+      try {
+        if (state.rejectSkip) {
+          const reason =
+            state.rejectSkip === true
+              ? DEFAULT_REJECT_REASON
+              : state.rejectSkip;
+          state.transitions.push({ type: "skipRejected", reason });
+          // Live moves to the next song and then fails to start it.
+          const next = nextIndex();
+          if (next < 0) {
+            throw musicKitFailure(reason, "Fixture skip rejected");
+          }
+          startAndFail(next, reason, "Fixture skip rejected");
+        } else {
+          await skipNext();
+        }
+      } catch (error) {
+        rethrowListed(error);
       }
-      // Linear under shuffle too: the queue already holds the shuffled order.
-      const index =
-        state.queueIndex + 1 < state.queue.length
-          ? state.queueIndex + 1
-          : state.repeatMode === PlayerRepeatMode.all
-            ? 0
-            : state.queueIndex;
-      return selectIndex(index, "next");
+      return state.queueIndex;
     },
     async skipToPreviousItem() {
-      if (!state.queue.length) return -1;
-      if (state.repeatMode === PlayerRepeatMode.one) {
-        return restartCurrent("restartRepeatOne");
+      if (isLivePlayback()) {
+        ignoredOnLiveStation(
+          "skipToPreviousItem",
+          "skipToPreviousItem is not supported for this type of playback",
+        );
+        return undefined;
       }
-      const index =
-        state.queueIndex > 0
-          ? state.queueIndex - 1
-          : state.repeatMode === PlayerRepeatMode.all
-            ? state.queue.length - 1
-            : undefined;
-      if (index === undefined) return restartCurrent("restartFirst");
-      return selectIndex(index, "previous");
+      try {
+        await skipPrevious();
+      } catch (error) {
+        rethrowListed(error);
+      }
+      return state.queueIndex;
     },
+    // Live AsyncDebounce(250): a newer call settles a waiting one, which then
+    // never seeks.
     async seekToTime(time) {
       state.transitions.push({ type: "seekToTime", seconds: time });
+      if (isLivePlayback()) {
+        ignoredOnLiveStation("seekToTime", "Seek is not supported on live");
+        return;
+      }
+      state.pendingSeek?.(false);
+      const due = await new Promise((resolve) => {
+        const timer = setTimeout(() => state.pendingSeek?.(true), DEBOUNCE_MS);
+        state.pendingSeek = (go) => {
+          clearTimeout(timer);
+          state.pendingSeek = undefined;
+          resolve(go);
+        };
+      });
+      if (!due) return;
       if (state.holdSeek) {
         await new Promise((resolve) => state.seekReleases.push(resolve));
       }
@@ -5034,7 +5903,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       });
     },
     async playNext(options) {
-      const itemIds = loadQueueItems(
+      const { kept: itemIds } = loadQueueItems(
         "playNext",
         idsFromOptions(options),
         options,
@@ -5060,7 +5929,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       syncProviderQueue(true, false);
     },
     async playLater(options) {
-      const itemIds = loadQueueItems(
+      const { kept: itemIds } = loadQueueItems(
         "playLater",
         idsFromOptions(options),
         options,
@@ -5070,11 +5939,6 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           "playLater",
           "Appending to the Queue is not supported for this type of playback",
         );
-      }
-      if (state.holdPlayLater) {
-        const generation = state.generation;
-        await new Promise((resolve) => state.playLaterReleases.push(resolve));
-        if (generation !== state.generation) return;
       }
       if (state.rejectPlayLater > 0) {
         state.rejectPlayLater -= 1;
@@ -5105,19 +5969,43 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           "Clearing the Queue is not supported for this type of playback",
         );
       }
+      // Live Queue.clear resets the position and leaves the player alone.
+      const oldPosition = queueRecord.position;
       state.queue = [];
       state.unshuffledIds = [];
-      state.queueIndex = 0;
+      state.queueIndex = -1;
       state.transitions.push({ type: "clearQueue" });
-      syncProviderQueue(true, true);
+      syncProviderQueue(true, false);
+      if (oldPosition >= 0) {
+        emit(events.queuePositionDidChange, { oldPosition, position: -1 });
+      }
       return queueRecord;
     },
   };
 
-  // Live radio metadata as MusicKit reports it: `{ timedMetadata: { title,
-  // artist? } }` for both event names. The last payload is kept in snapshot.
+  // Live storekit._reset behind unauthorize() and a failed sign-in. Playback
+  // stops on authorizationStatusWillChange, before the sign-in goes.
+  const signOut = () => {
+    stopPlayer();
+    instance.isAuthorized = false;
+    // Sign-out clears the in-memory value and itre; the latch stays.
+    state.restrictedValue = undefined;
+    writeStoredItre(undefined);
+    resetApi();
+    emit(events.authorizationStatusDidChange, {});
+  };
+
+  // Live publishes the TimedMetadata object itself, with the artist in
+  // `performer`. The last values are kept in snapshot.
   const emitLiveMetadata = (name, metadata) => {
-    if (typeof metadata?.title !== "string") {
+    // Live publishes nothing when the song's metadata ends.
+    if (metadata === null || metadata === undefined) {
+      state.liveMetadata = null;
+      state.transitions.push({ type: "liveMetadata", event: name });
+      emit(name, NO_VALUE);
+      return true;
+    }
+    if (typeof metadata.title !== "string") {
       throw new Error("Fixture live metadata needs a string title");
     }
     const fields = {
@@ -5128,7 +6016,12 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     };
     state.liveMetadata = { event: name, ...clone(fields) };
     state.transitions.push({ type: "liveMetadata", event: name, ...fields });
-    emit(name, { timedMetadata: clone(fields) });
+    emit(name, {
+      title: fields.title,
+      performer: fields.artist,
+      album: metadata.album,
+      links: [],
+    });
     return true;
   };
 
@@ -5149,6 +6042,17 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     /** Finishes the oldest held seekToTime() calls; returns how many. */
     releaseSeek(count = Infinity) {
       return releaseHeldSeeks(count);
+    },
+    /**
+     * Closes the sign-in window held by authorizeUntilClosed. The calls reject
+     * one poll later; returns how many were held.
+     */
+    closeSignInWindow() {
+      const releases = state.windowReleases.splice(0);
+      setTimeout(() => {
+        for (const release of releases) release();
+      }, SIGN_IN_POLL_MS);
+      return releases.length;
     },
     configure(options = {}) {
       if (Object.prototype.hasOwnProperty.call(options, "delayPaths")) {
@@ -5184,9 +6088,43 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           Math.floor(Number(options.rejectPlayLater)) || 0,
         );
       }
-      if (Object.prototype.hasOwnProperty.call(options, "holdPlayLater")) {
-        state.holdPlayLater = options.holdPlayLater === true;
-        if (!state.holdPlayLater) releaseHeldPlayLater();
+      if (Object.prototype.hasOwnProperty.call(options, "failingStarts")) {
+        state.failingStarts = Object.fromEntries(
+          Object.entries(options.failingStarts ?? {}).map(([id, reason]) => [
+            id,
+            String(reason),
+          ]),
+        );
+      }
+      for (const key of [
+        "failAutoplayTracks",
+        "startDelayMs",
+        "unauthorizeDelayMs",
+      ]) {
+        if (Object.prototype.hasOwnProperty.call(options, key)) {
+          state[key] = Math.max(0, Number(options[key]) || 0);
+        }
+      }
+      for (const key of [
+        "broadcastStation",
+        "recentlyPlayedRecommendation",
+        "unplayableAlbums",
+      ]) {
+        if (Object.prototype.hasOwnProperty.call(options, key)) {
+          state[key] = options[key] === true;
+        }
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(options, "authorizeUntilClosed")
+      ) {
+        const value = options.authorizeUntilClosed;
+        if (value !== false && value !== "first" && value !== "always") {
+          throw new Error(
+            `Fixture authorizeUntilClosed must be false, "first" or "always": ${value}`,
+          );
+        }
+        state.authorizeUntilClosed = value;
+        state.authorizeAttempts = 0;
       }
       if (
         Object.prototype.hasOwnProperty.call(options, "genreStationPageSize")
@@ -5245,22 +6183,54 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         state.playlistPrepended = options.playlistPrepended === true;
       }
       if (Object.prototype.hasOwnProperty.call(options, "rejectPlayTimes")) {
-        state.rejectPlayTimes = Math.max(
-          0,
-          Number(options.rejectPlayTimes) || 0,
+        // A number, or { times, reason }.
+        const value = options.rejectPlayTimes;
+        state.rejectPlayTimes = Math.max(0, Number(value?.times ?? value) || 0);
+        state.rejectPlayTimesReason = String(
+          value?.reason ?? DEFAULT_REJECT_REASON,
         );
       }
       if (Object.prototype.hasOwnProperty.call(options, "detailsSkipLookup")) {
         state.detailsSkipLookup = options.detailsSkipLookup === true;
       }
       if (Object.prototype.hasOwnProperty.call(options, "rejectPlay")) {
-        state.rejectPlay = options.rejectPlay === true;
+        // true, or the MKError reason.
+        state.rejectPlay =
+          typeof options.rejectPlay === "string"
+            ? options.rejectPlay
+            : options.rejectPlay === true;
       }
       if (Object.prototype.hasOwnProperty.call(options, "rejectSetQueue")) {
         state.rejectSetQueue = options.rejectSetQueue === true;
       }
+      if (
+        Object.prototype.hasOwnProperty.call(options, "rejectSetQueueAfterStop")
+      ) {
+        state.rejectSetQueueAfterStop =
+          options.rejectSetQueueAfterStop === true;
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "rejectWithoutText")) {
+        state.rejectWithoutText = options.rejectWithoutText === true;
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "prepareDelayMs")) {
+        state.prepareDelayMs = Math.max(0, Number(options.prepareDelayMs) || 0);
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "replayDelayMs")) {
+        state.replayDelayMs = Math.max(0, Number(options.replayDelayMs) || 0);
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(options, "autoplayStationDelayMs")
+      ) {
+        state.autoplayStationDelayMs = Math.max(
+          0,
+          Number(options.autoplayStationDelayMs) || 0,
+        );
+      }
       if (Object.prototype.hasOwnProperty.call(options, "rejectSkip")) {
-        state.rejectSkip = options.rejectSkip === true;
+        state.rejectSkip =
+          typeof options.rejectSkip === "string"
+            ? options.rejectSkip
+            : options.rejectSkip === true;
       }
       if (
         Object.prototype.hasOwnProperty.call(options, "longLabelDescription")
@@ -5394,9 +6364,6 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       if (Object.prototype.hasOwnProperty.call(options, "otherAccount")) {
         state.otherAccount = options.otherAccount === true;
       }
-      if (Object.prototype.hasOwnProperty.call(options, "selectStops")) {
-        state.selectStops = options.selectStops !== false;
-      }
       if (Object.prototype.hasOwnProperty.call(options, "autoplayStation")) {
         const value = options.autoplayStation;
         if (value !== "refused" && value !== "ok") {
@@ -5405,18 +6372,6 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           );
         }
         state.autoplayStation = value;
-      }
-      if (Object.prototype.hasOwnProperty.call(options, "startupBitrate")) {
-        const value = Number(options.startupBitrate);
-        if (
-          value !== PlaybackBitrate.STANDARD &&
-          value !== PlaybackBitrate.HIGH
-        ) {
-          throw new Error(
-            `Fixture startupBitrate must be 64 or 256: ${options.startupBitrate}`,
-          );
-        }
-        state.startupBitrate = value;
       }
       if (Object.prototype.hasOwnProperty.call(options, "restricted")) {
         // Apple's report is always recorded; it takes effect only while
@@ -5454,8 +6409,27 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       state.failPaths = [];
       state.failPathHits = [];
       state.rejectPlayLater = 0;
-      state.holdPlayLater = false;
-      releaseHeldPlayLater();
+      state.failingStarts = {};
+      state.failAutoplayTracks = 0;
+      state.autoplayLoading = false;
+      state.unauthorizeDelayMs = 0;
+      state.authorizeUntilClosed = false;
+      state.authorizeAttempts = 0;
+      releaseSignInWindow();
+      state.recentlyPlayedRecommendation = false;
+      state.unplayableAlbums = false;
+      state.broadcastStation = false;
+      state.startDelayMs = 0;
+      state.playerItem = undefined;
+      state.playerUsed = false;
+      state.playerDestroyed = false;
+      state.playOptions.clear();
+      state.debounceUntil = { play: 0, pause: 0 };
+      state.pendingSeek?.(false);
+      state.stationLive = false;
+      state.stationSupply = 0;
+      state.stationId = null;
+      state.beforeLive = undefined;
       state.emptyTracks404 = false;
       state.genreStationPageSize = 0;
       state.unratedIds = [];
@@ -5479,7 +6453,15 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       state.repeatPlaylistCursor = false;
       state.rejectPlay = false;
       state.rejectPlayTimes = 0;
+      state.rejectPlayTimesReason = DEFAULT_REJECT_REASON;
       state.rejectSetQueue = false;
+      state.rejectSetQueueAfterStop = false;
+      state.rejectWithoutText = false;
+      state.replayDelayMs = 0;
+      state.prepareDelayMs = 0;
+      state.autoplayStationDelayMs = 0;
+      // Through the variable, so no events or station requests follow.
+      state.autoplayEnabled = true;
       state.rejectSkip = false;
       state.longLabelDescription = false;
       state.playlistPrepended = false;
@@ -5520,7 +6502,6 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       releaseHeldAuthorize();
       state.startUnauthorized = false;
       state.otherAccount = false;
-      state.selectStops = true;
       state.subscription = true;
       state.subscriptionDelayMs = 0;
       state.restricted = false;
@@ -5530,16 +6511,13 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       writeStoredItre(undefined);
       state.explicitSongIds = [];
       state.cleanSongIds = [];
-      // The configured startup applies here, then the startup returns to 256.
-      setBitrate(state.startupBitrate, false);
-      state.startupBitrate = PlaybackBitrate.HIGH;
-      state.nowPlayingCleared = false;
+      setBitrate(PlaybackBitrate.HIGH, false);
       state.isStation = false;
       state.autoplayStation = "refused";
       state.autoplayStationId = null;
       state.autoplaySerial = 0;
       state.queue = [];
-      state.queueIndex = 0;
+      state.queueIndex = -1;
       const shuffleChanged = state.shuffleMode !== PlayerShuffleMode.off;
       state.shuffleMode = PlayerShuffleMode.off;
       state.unshuffledIds = [];
@@ -5559,8 +6537,10 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       // A single song replaces any station queue, as a songs queue does. It
       // ends the autoplay station too, but starts none (header comment).
       state.isStation = false;
+      state.stationLive = false;
       state.autoplayStationId = null;
       replaceQueue([item], 0);
+      holdCurrentItem();
       instance.playbackState = PLAYING;
       state.transitions.push({ type: "seedCurrent", id: item.id });
       syncProviderQueue(true, true);
@@ -5575,6 +6555,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       delete bare.albumRef;
       delete bare.artistRefs;
       state.queue[state.queueIndex] = bare;
+      holdCurrentItem();
       state.transitions.push({ type: "providerBareMedia", id: bare.id });
       syncProviderQueue(true, true);
       return true;
@@ -5587,42 +6568,34 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       instance.shuffleMode = PlayerShuffleMode.songs;
       return true;
     },
-    // MusicKit publishes an MKError when a song fails as it starts playing.
+    // The current song fails as the player starts it on its own (header, Failed
+    // starts): for a listed reason the app gets no mediaPlaybackError.
     failCurrentItem(reason) {
-      const error = new Error(`Fixture playback failure (${reason})`);
-      error.errorCode = reason;
-      error.reason = reason;
-      state.transitions.push({
-        type: "playbackError",
-        reason,
-        id: currentItem()?.id ?? null,
-      });
-      emit(events.mediaPlaybackError, error);
+      const item = currentItem();
+      if (!item) return false;
+      endPlayback();
+      setItemState(item, ITEM_LOADING);
+      startUnattended(() =>
+        failStart(item, reason, false, `Fixture playback failure (${reason})`),
+      );
       return true;
     },
+    // The playing song ends (header, Transport states).
     finishCurrentTrack() {
       if (!state.queue.length) return false;
-      let nextIndex = state.queueIndex;
-      let transitionType = "finishRepeatOne";
-      if (state.repeatMode === PlayerRepeatMode.one) {
-        // Repeat One replays the same song when it ends naturally.
+      if (repeatModeOf() === PlayerRepeatMode.one) {
+        finishTo(state.queueIndex, "finishRepeatOne");
       } else if (state.queueIndex + 1 < state.queue.length) {
-        nextIndex = state.queueIndex + 1;
-        transitionType = "finishNext";
-      } else if (state.repeatMode === PlayerRepeatMode.all) {
-        nextIndex = 0;
-        transitionType = "finishWrap";
+        finishTo(state.queueIndex + 1, "finishNext");
+      } else if (repeatModeOf() === PlayerRepeatMode.all) {
+        finishTo(0, "finishWrap");
       } else {
-        instance.playbackState = STOPPED;
-        state.transitions.push({
-          type: "finishEnd",
-          index: state.queueIndex,
-          id: currentItem()?.id ?? null,
-        });
-        emit(events.playbackStateDidChange, { state: STOPPED });
-        return true;
+        recordMove("finishEnd");
+        endPlayback();
+        stopPlayer();
+        setPlaybackState(COMPLETED);
       }
-      return selectIndex(nextIndex, transitionType);
+      return true;
     },
     /**
      * Ends the current track; at queue end with autoplay on, MusicKit appends
@@ -5638,7 +6611,8 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           state.queue[next].isAutoplay === true &&
           state.repeatMode === PlayerRepeatMode.none
         ) {
-          return selectIndex(next, "finishAutoplay");
+          finishTo(next, "finishAutoplay");
+          return true;
         }
         return this.finishCurrentTrack();
       }
@@ -5649,7 +6623,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         instance.autoplayEnabled === true
       ) {
         state.queue.push(mediaItem(`autoplay-${state.queue.length + 1}`));
-        return selectIndex(state.queue.length - 1, "finishAutoplay");
+        emit(events.queueItemsDidChange, [...state.queue]);
+        finishTo(state.queue.length - 1, "finishAutoplay");
+        return true;
       }
       return this.finishCurrentTrack();
     },
@@ -5761,6 +6737,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     },
     // An external sign-in change: isAuthorized flips, then the event fires.
     emitAuthorizationStatus(authorized) {
+      if (instance.isAuthorized !== (authorized === true)) stopPlayer();
       instance.isAuthorized = authorized === true;
       state.transitions.push({
         type: "authorizationStatus",
@@ -5788,23 +6765,26 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
       emit(events.playbackStateDidChange, { state: playbackState });
       return true;
     },
-    // Marks the current item live or not. A live item is station-type with
-    // attributes.isLive, as the app reads live radio. The item is re-announced
-    // so the app picks up the change.
+    // Turns the current item into live radio, or back. Live radio is a station
+    // queue with a radioStation item marked attributes.isLive. The item is
+    // re-announced so the app picks up the change.
     setLive(isLive) {
       const item = currentItem();
       if (!item) return false;
       const live = isLive === true;
-      const type = live
-        ? "stations"
-        : item.type === "stations"
-          ? "library-songs"
-          : item.type;
+      if (live && !state.stationLive) {
+        state.beforeLive = { isStation: state.isStation, type: item.type };
+      }
+      const before = state.beforeLive;
       state.queue[state.queueIndex] = {
         ...item,
-        type,
+        type: live ? "radioStation" : (before?.type ?? item.type),
         attributes: { ...item.attributes, isLive: live },
       };
+      state.isStation = live || (before ? before.isStation : state.isStation);
+      state.stationLive = live;
+      if (!live) state.beforeLive = undefined;
+      holdCurrentItem();
       state.transitions.push({ type: "setLive", id: item.id, isLive: live });
       syncProviderQueue(true, true);
       return true;
@@ -5812,17 +6792,16 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     emitTimedMetadata(metadata) {
       return emitLiveMetadata(events.timedMetadataDidChange, metadata);
     },
-    emitMetadata(metadata) {
-      return emitLiveMetadata(events.metadataDidChange, metadata);
-    },
     seedQueue(count) {
       state.isStation = false;
+      state.stationLive = false;
       state.autoplayStationId = null;
       replaceQueue(
         Array.from({ length: count }, (_, index) => mediaItem(`bulk-${index}`)),
         0,
       );
       state.transitions.push({ type: "seedQueue", total: count });
+      holdCurrentItem();
       syncProviderQueue(true, true);
       return true;
     },
@@ -5857,7 +6836,7 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         },
         autoplayEnabled: instance.autoplayEnabled,
         volume: state.volume,
-        bitrate: { current: state.bitrate, startup: state.startupBitrate },
+        bitrate: { current: state.bitrate },
         subscription: {
           has: hasSubscription(),
           previewOnly: instance.previewOnly,
@@ -5868,9 +6847,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
         restrictedEnabledReads: state.restrictedEnabledReads,
         storedRestriction: readStoredItre(),
         apiGeneration,
-        authorizeHeld: state.authorizeReleases.length,
+        authorizeHeld:
+          state.authorizeReleases.length + state.windowReleases.length,
         playlistAddHeld: state.playlistAddReleases.length,
-        playLaterHeld: state.playLaterReleases.length,
         failPathHits: clone(state.failPathHits),
         unhandledRequests: unhandledRequests(),
         // Request controls a scenario can leave set; the runner's isolation
@@ -5883,8 +6862,15 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           emptyTracks404: state.emptyTracks404,
           genreStationPageSize: state.genreStationPageSize,
           failPaths: clone(state.failPaths),
+          failingStarts: clone(state.failingStarts),
+          failAutoplayTracks: state.failAutoplayTracks,
+          unauthorizeDelayMs: state.unauthorizeDelayMs,
+          authorizeUntilClosed: state.authorizeUntilClosed,
+          recentlyPlayedRecommendation: state.recentlyPlayedRecommendation,
+          unplayableAlbums: state.unplayableAlbums,
+          broadcastStation: state.broadcastStation,
+          startDelayMs: state.startDelayMs,
           hideQueueSplice: state.hideQueueSplice,
-          holdPlayLater: state.holdPlayLater,
           librarySize: state.librarySize,
           libraryView: state.libraryView,
           nativeQueueEdit: state.nativeQueueEdit,
@@ -5923,6 +6909,11 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           rejectPlay: state.rejectPlay,
           rejectPlayTimes: state.rejectPlayTimes,
           rejectSetQueue: state.rejectSetQueue,
+          rejectSetQueueAfterStop: state.rejectSetQueueAfterStop,
+          rejectWithoutText: state.rejectWithoutText,
+          replayDelayMs: state.replayDelayMs,
+          prepareDelayMs: state.prepareDelayMs,
+          autoplayStationDelayMs: state.autoplayStationDelayMs,
           rejectSkip: state.rejectSkip,
           longLabelDescription: state.longLabelDescription,
           repeatPlaylistCursor: state.repeatPlaylistCursor,
@@ -5931,11 +6922,9 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
           tenThousandPlaylist: state.tenThousandPlaylist,
           pinArtListExpired: state.pinArtListExpired,
           replay: state.replay,
-          selectStops: state.selectStops,
           autoplayStation: state.autoplayStation,
           subscription: state.subscription,
           subscriptionDelayMs: state.subscriptionDelayMs,
-          startupBitrate: state.startupBitrate,
           restricted: state.restricted,
           explicitSongIds: clone(state.explicitSongIds),
           cleanSongIds: clone(state.cleanSongIds),
@@ -5956,25 +6945,36 @@ function installMusicKitFixture(fixtureSeed, controlNames) {
     PlaybackBitrate,
     PlaybackStates: {
       none: 0,
-      loading: 1,
+      loading: LOADING,
       playing: PLAYING,
       paused: PAUSED,
       stopped: STOPPED,
-      ended: 5,
+      ended: ENDED,
       seeking: 6,
       waiting: 8,
       stalled: 9,
-      completed: 10,
+      completed: COMPLETED,
     },
+    // With startDelayMs, live's promise: no instance until it resolves.
     configure(options) {
-      state.configured = true;
+      state.logHandler = options?.logHandler;
+      if (typeof options?.developerToken === "string") {
+        instance.developerToken = options.developerToken;
+      }
       // Option names and the dialog flag only; the tokens never get recorded.
       state.configureOptions = {
         keys: Object.keys(options ?? {}),
         suppressErrorDialog: options?.suppressErrorDialog === true,
       };
-      if (state.startUnauthorized) instance.isAuthorized = false;
-      return instance;
+      const ready = () => {
+        state.configured = true;
+        if (state.startUnauthorized) instance.isAuthorized = false;
+        return instance;
+      };
+      if (!state.startDelayMs) return ready();
+      return new Promise((resolve) =>
+        setTimeout(() => resolve(ready()), state.startDelayMs),
+      );
     },
     getInstance() {
       return state.configured ? instance : undefined;

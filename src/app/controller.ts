@@ -76,6 +76,7 @@ import {
   createLibraryLoader,
   type DetailLoadOptions,
 } from "./library-loader.ts";
+import { showSavedSection } from "./library-cache-coordinator.ts";
 import { notReadyMessage } from "./library-loader-helpers.ts";
 import {
   createCollectionPlayback,
@@ -115,6 +116,21 @@ import { exitMiniPlayer } from "./mini-player.ts";
 
 export type { DetailLoadOptions } from "./library-loader.ts";
 
+/** Commands where the user picks another song to hear. */
+const SONG_CHOICE_COMMANDS = [
+  "next",
+  "previous",
+  "playCollection",
+  "playPlaylist",
+  "playAlbum",
+  "playStation",
+  "startStation",
+  "playQueueItem",
+  "playFromHistory",
+  "playFromSearch",
+  "playTracks",
+  "playTracksShuffled",
+] as const;
 /** Longest wait for the queue save before an update installs (as tray.rs). */
 const QUIT_SAVE_TIMEOUT_MS = 1_500;
 /** How long an update install waits for a playlist save in progress. */
@@ -391,14 +407,16 @@ export function createAppController(
     log,
     suspectSession: (error, path) => accounts.suspectSession(error, path),
   };
-  const library = createLibraryLoader(
-    context,
-    dependencies.libraryCache ?? createLibraryCache(),
-  );
+  const libraryStore = dependencies.libraryCache ?? createLibraryCache();
+  const library = createLibraryLoader(context, libraryStore);
   const discovery = createDiscovery(context, dependencies);
   const playback = createPlayback({
     ...context,
     requireMusic: requirePlayableMusic,
+    // Both are created below and only called once playback runs.
+    releaseLiveStation: () => streamRelease.releaseNow("live radio paused"),
+    autoSkipStart: (error) =>
+      autoSkip.onPlaybackError(error, { fromStart: true }),
   });
   let stopMinimumVersionChecks: (() => void) | undefined;
   // Tracks the current activation so the leave-mini and check run once each
@@ -632,7 +650,20 @@ export function createAppController(
     autoSkip,
     sleepTimer,
     syncPlaybackDiagnostics: diagnostics.syncPlaybackDiagnostics,
+    writesRunning: async () =>
+      ratingWrites > 0 || !(await playlists.waitForWrites(0)),
   });
+
+  /** Rating and add-to-library saves in flight; a reload would cut one off. */
+  let ratingWrites = 0;
+  const counted = async <T>(write: Promise<T>): Promise<T> => {
+    ratingWrites += 1;
+    try {
+      return await write;
+    } finally {
+      ratingWrites -= 1;
+    }
+  };
 
   const catalog = createCatalogLoaders({
     requireMusic,
@@ -652,9 +683,14 @@ export function createAppController(
       case "radio":
         await discovery.loadRadio({ refresh: true });
         break;
-      case "library":
-        await library.refreshLibrarySection(route.section as LibrarySection);
+      case "library": {
+        const section = route.section as LibrarySection;
+        await library.refreshLibrarySection(section);
+        // A list that kept its old rows did not refresh.
+        const { stale, error } = getState().library.collections[section];
+        if (stale && error) throw new Error(error);
         break;
+      }
       case "album":
       case "artist":
         await library.loadDetail(
@@ -720,6 +756,11 @@ export function createAppController(
 
     // An invalid cursor is treated as no more pages, so nothing is requested.
     loadLibrarySection: (section, options) => {
+      // MusicKit is still starting, so only the saved copy can be read.
+      const { library: shown, auth } = getState();
+      if (shown.savedCopy && auth.status !== "authorized") {
+        return showSavedSection(libraryStore, section, log);
+      }
       if (options?.cursor === undefined) {
         return library.loadLibrarySection(section, options);
       }
@@ -802,14 +843,14 @@ export function createAppController(
     addTracksToPlaylist: playlists.addTracksToPlaylist,
 
     rate(target: RatingTarget, value: RatingValue): Promise<void> {
-      return ratings.rate(target, value);
+      return counted(ratings.rate(target, value));
     },
 
     rateMany(
       targets: readonly RatingTarget[],
       value: RatingValue,
     ): Promise<void> {
-      return ratings.rateMany(targets, value);
+      return counted(ratings.rateMany(targets, value));
     },
 
     loadRating(target: RatingTarget): Promise<void> {
@@ -817,13 +858,8 @@ export function createAppController(
     },
 
     async addToLibrary(target: RatingTarget): Promise<void> {
-      const section = await ratings.addToLibrary(target);
-      // Show the new item in Library without waiting for a manual refresh.
-      if (section) {
-        void library.refreshLibrarySection(section).catch((error: unknown) => {
-          log(`Library refresh after add failed: ${safeErrorMessage(error)}`);
-        });
-      }
+      const section = await counted(ratings.addToLibrary(target));
+      if (section) library.noteLibraryAdd();
     },
 
     playNextTracks(
@@ -1154,6 +1190,15 @@ export function createAppController(
       updater.dispose();
     },
   };
+
+  // Picking another song moves an end-of-song timer to it.
+  for (const name of SONG_CHOICE_COMMANDS) {
+    const command = controller[name] as (...args: unknown[]) => unknown;
+    controller[name] = ((...args: unknown[]) => {
+      sleepTimer.rearm();
+      return command(...args);
+    }) as never;
+  }
 
   for (const name of ACTIVITY_COMMANDS) {
     controller[name] = withActivity(

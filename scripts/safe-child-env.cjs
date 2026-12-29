@@ -40,4 +40,20 @@ function updaterSignerEnv(env = process.env) {
   return child;
 }
 
-module.exports = { safeChildEnv, updaterSignerEnv };
+/**
+ * The environment for `tauri bundle`, which signs with the updater key and, unless
+ * code signing is skipped, with Azure.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {Record<string, string | undefined>}
+ */
+function bundleSigningEnv(env = process.env) {
+  const child = updaterSignerEnv(env);
+  if (String(env.SKIP_WIN_CODESIGN ?? "").trim() === "1") return child;
+  for (const [name, value] of Object.entries(env)) {
+    if (/^AZURE_/i.test(name)) child[name] = value;
+  }
+  return child;
+}
+
+module.exports = { bundleSigningEnv, safeChildEnv, updaterSignerEnv };

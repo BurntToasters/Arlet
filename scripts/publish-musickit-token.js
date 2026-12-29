@@ -16,7 +16,6 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { mintReleaseTokenIntoEnv } from "./mint-musickit-token.js";
 import { parseEnvFile, repoRoot } from "./phase0-preflight.js";
 import {
@@ -32,10 +31,11 @@ import {
 } from "./release-preflight.js";
 import {
   decodeUpdaterSignatureEnvelope,
-  normalizeUpdaterSignature,
+  readUpdaterSignature,
   verifyUpdaterSignaturePayload,
 } from "./updater-signature-verifier.js";
 import { safeChildEnv, updaterSignerEnv } from "./safe-child-env.cjs";
+import { isDirectExecution, messageOf } from "./script-utils.js";
 
 export const PUBLISH_RENEW_AT_DAYS = 60;
 export const CDN_POLL_ATTEMPTS = 12;
@@ -69,9 +69,6 @@ const TAURI_CLI = path.join(
   "tauri.js",
 );
 const SIGNED_FILE_NAME = "arlet-musickit-developer-token-v1.txt";
-
-const messageOf = (error) =>
-  error instanceof Error ? error.message : String(error);
 const errorCodeOf = (error) => error?.code ?? "error";
 const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const defaultSleep = (ms) =>
@@ -259,7 +256,7 @@ export function signMusicKitTokenPayload({
     if (!fs.existsSync(signaturePath)) {
       throw new Error("The Tauri signer wrote no signature file.");
     }
-    const signature = normalizeUpdaterSignature(signaturePath);
+    const signature = readUpdaterSignature(signaturePath);
     decodeUpdaterSignatureEnvelope(signature);
     return signature;
   } finally {
@@ -480,14 +477,7 @@ export async function publishMusicKitToken(options = {}) {
   const attempts = options.attempts ?? CDN_POLL_ATTEMPTS;
   const intervalMs = options.intervalMs ?? CDN_POLL_INTERVAL_MS;
   const verifySignature = ({ payload, signature }) =>
-    verifyUpdaterSignaturePayload({
-      root,
-      payload,
-      signature,
-      runner,
-      tempRoot,
-      env: safeChildEnv(env),
-    });
+    verifyUpdaterSignaturePayload({ root, payload, signature });
 
   if (options.ifExpiring) {
     const live = await inspectHostedMusicKitToken({
@@ -566,28 +556,13 @@ export async function publishMusicKitToken(options = {}) {
 /**
  * Options for `token:check`. Without `--verify-signature` nothing is added, so
  * the live check stays keyless. With it, the hosted signature is verified with
- * the pinned updater key (cargo), and the child never receives secrets.
+ * the pinned updater key.
  */
-export function buildCheckLiveOptions(
-  argv,
-  {
-    root = repoRoot,
-    runner = spawnSync,
-    tempRoot = os.tmpdir(),
-    env = process.env,
-  } = {},
-) {
+export function buildCheckLiveOptions(argv, { root = repoRoot } = {}) {
   if (!argv.includes("--verify-signature")) return {};
   return {
     verifySignature: ({ payload, signature }) =>
-      verifyUpdaterSignaturePayload({
-        root,
-        payload,
-        signature,
-        runner,
-        tempRoot,
-        env: safeChildEnv(env),
-      }),
+      verifyUpdaterSignaturePayload({ root, payload, signature }),
   };
 }
 
@@ -616,13 +591,7 @@ async function main(argv) {
     return 1;
   }
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

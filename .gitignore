@@ -10,6 +10,7 @@ licenses.json
 **/.*/
 !.github/
 !.githooks/
+!.cargo/
 
 # Runtime data
 pids

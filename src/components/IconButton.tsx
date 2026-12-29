@@ -6,6 +6,8 @@ export interface IconButtonProps {
   label: string;
   /** Tooltip; the label unless the caller needs other words. */
   title?: string;
+  /** Keys that do the same, as the shortcut list writes them: `Ctrl+→`. */
+  shortcut?: string;
   onClick?: () => void;
   pressed?: boolean;
   disabled?: boolean;
@@ -14,10 +16,28 @@ export interface IconButtonProps {
   type?: "button" | "submit";
 }
 
+/**
+ * The tooltip and `aria-keyshortcuts` of a button, with its keys shown where it
+ * has some.
+ */
+export function shortcutHint(
+  title: string,
+  keys: string | undefined,
+): { title: string; "aria-keyshortcuts": string | undefined } {
+  return {
+    title: keys ? `${title} (${keys})` : title,
+    "aria-keyshortcuts": keys
+      ?.replace("Ctrl", "Control")
+      .replace("←", "ArrowLeft")
+      .replace("→", "ArrowRight"),
+  };
+}
+
 export function IconButton({
   icon: Icon,
   label,
   title = label,
+  shortcut,
   onClick,
   pressed,
   disabled = false,
@@ -30,7 +50,7 @@ export function IconButton({
       className={`icon-button ${className}`.trim()}
       type={type}
       aria-label={label}
-      title={title}
+      {...shortcutHint(title, shortcut)}
       aria-pressed={pressed}
       disabled={disabled}
       onClick={onClick}

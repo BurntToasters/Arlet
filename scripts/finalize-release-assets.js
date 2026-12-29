@@ -35,22 +35,15 @@ if (shouldSkipBetaMirror(process.env, version) && getAfterPackLocation()) {
   );
 }
 
-function allowSkipMirror(env = process.env) {
-  return /^(1|true|yes|on)$/i.test(
-    String(env.SKIP_RELEASE_MIRROR ?? "").trim(),
-  );
-}
-
 try {
   const skipBeta = shouldSkipBetaMirror(process.env, version);
-  const skipForced = allowSkipMirror();
-  if (!skipBeta && !skipForced && !getAfterPackLocation()) {
+  if (!skipBeta && !getAfterPackLocation()) {
     throw new Error(
       `Stable release ${version} requires AFTER_PACK_LOC so artifacts are mirrored before git clean. Set AFTER_PACK_LOC. Beta versions (X.Y.Z-beta.N) skip the mirror by default.`,
     );
   }
   const result = finalizeReleaseAssets({ version });
-  if (!skipBeta && !skipForced && !result.mirrored) {
+  if (!skipBeta && !result.mirrored) {
     throw new Error(
       `Stable release ${version} did not mirror to AFTER_PACK_LOC.`,
     );

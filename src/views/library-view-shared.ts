@@ -55,7 +55,7 @@ export function formatUpdated(value: number | string | undefined): string {
 
 export function contextData(
   resource: ResourceLike,
-  kind: "track" | "album" | "artist" | "playlist" | "folder",
+  kind: "album" | "artist" | "playlist" | "folder",
 ): Record<string, string> {
   return {
     "data-context-kind": kind,

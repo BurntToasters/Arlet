@@ -569,26 +569,37 @@ async function cancelSignIn(page, check, artifactDir) {
     { cleared, held: (await snapshot(page)).authorizeHeld },
   );
 
-  // Attempt 2 starts fresh while attempt 1 is still held.
+  // Attempt 1 is still open, so Sign in takes it up instead of asking Apple
+  // again: MusicKit would end only one of two attempts.
+  const askedBefore = (await snapshot(page)).transitions.length;
   await page.evaluate(
     `document.querySelector('${NOTICE} .primary-button')?.click(); return true;`,
   );
-  const second = await waitFor(
+  const takenUp = await waitFor(
     page,
-    `window.__ARLET_E2E_MUSIC__.snapshot().authorizeHeld === 2`,
+    `document.querySelector('${NOTICE} .primary-button')?.textContent.trim() === "Signing in…" && ${cancelButton}`,
     5000,
   );
+  await sleep(500);
+  const afterSecond = await snapshot(page);
+  const askedAgain = afterSecond.transitions
+    .slice(askedBefore)
+    .filter((item) => ["authorize", "unauthorize"].includes(item.type))
+    .map((item) => item.type);
   await page.evaluate(
     `document.querySelector('${NOTICE} button[data-action="cancel-sign-in"]')?.click(); return true;`,
   );
   const clearedAgain = await waitFor(page, `!${cancelButton}`, 5000);
   check(
-    "a new sign-in during an abandoned attempt starts a fresh attempt",
-    second && clearedAgain,
-    { second, clearedAgain, held: (await snapshot(page)).authorizeHeld },
+    "Sign in during a cancelled attempt that is still open takes it up",
+    takenUp &&
+      afterSecond.authorizeHeld === 1 &&
+      askedAgain.length === 0 &&
+      clearedAgain,
+    { takenUp, held: afterSecond.authorizeHeld, askedAgain, clearedAgain },
   );
 
-  // The abandoned calls finish later: the user did sign in, so the session
+  // The abandoned call finishes later: the user did sign in, so the session
   // becomes healthy and the notice clears.
   await fixtureCall(page, "configure", [{ hangAuthorize: false }]);
   const released = await fixtureCall(page, "releaseAuthorize");
@@ -600,14 +611,14 @@ async function cancelSignIn(page, check, artifactDir) {
   const healthy = (await statusText(page))?.includes("Connected") === true;
   check(
     "an abandoned sign-in that completes later still signs in",
-    released === 2 &&
+    released === 1 &&
       healed &&
       healthy &&
       (await snapshot(page)).authorized === true,
     { released, healed, healthy },
   );
 
-  // A later expiry is still detected: the abandoned attempts block nothing.
+  // A later expiry is still detected: the abandoned attempt blocks nothing.
   await fixtureCall(page, "emitAuthorizationStatus", [false]);
   const expiredAgain = await noticeShown(page);
   const stack = await page.evaluate(`

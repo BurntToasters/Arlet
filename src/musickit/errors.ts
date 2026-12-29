@@ -12,6 +12,29 @@ export function musicKitReasonOf(error: unknown): string | undefined {
     : undefined;
 }
 
+let playbackErrors = 0;
+let lastPlaybackError: unknown;
+
+/**
+ * MusicKit's log handler. Its "mediaPlaybackError" record is the only report
+ * of a failure MusicKit hides. Callers redact the text before logging it.
+ */
+export function recordPlaybackLog(record: unknown): void {
+  const entry = record as { message?: unknown; args?: unknown } | null;
+  if (entry?.message !== "mediaPlaybackError") return;
+  lastPlaybackError = Array.isArray(entry.args) ? entry.args[0] : undefined;
+  playbackErrors += 1;
+}
+
+export function playbackErrorMark(): number {
+  return playbackErrors;
+}
+
+/** The last playback error logged after `mark`, if any. */
+export function playbackErrorSince(mark: number): unknown {
+  return playbackErrors > mark ? lastPlaybackError : undefined;
+}
+
 const REASON_CODES: Record<string, AppErrorCode> = {
   AUTHORIZATION_ERROR: "AUTH_REQUIRED",
   UNAUTHORIZED_ERROR: "AUTH_REQUIRED",
@@ -23,7 +46,18 @@ const REASON_CODES: Record<string, AppErrorCode> = {
   CONTENT_UNAVAILABLE: "CONTENT_UNAVAILABLE",
   CONTENT_RESTRICTED: "CONTENT_UNAVAILABLE",
   CONTENT_UNSUPPORTED: "CONTENT_UNAVAILABLE",
+  CONTENT_EQUIVALENT: "CONTENT_UNAVAILABLE",
+  GEO_BLOCK: "CONTENT_UNAVAILABLE",
+  AGE_GATE: "CONTENT_UNAVAILABLE",
   NOT_FOUND: "CONTENT_UNAVAILABLE",
+  STREAM_UPSELL: "SUBSCRIPTION_REQUIRED",
+  SERVICE_UNAVAILABLE: "NETWORK",
+  SERVER_ERROR: "PLAYBACK_FAILED",
+  UNSUPPORTED_ERROR: "PLAYBACK_FAILED",
+  MEDIA_PLAYBACK: "PLAYBACK_FAILED",
+  OUTPUT_RESTRICTED: "PLAYBACK_FAILED",
+  WIDEVINE_CDM_EXPIRED: "PLAYBACK_FAILED",
+  USER_INTERACTION_REQUIRED: "PLAYBACK_FAILED",
 };
 
 /** Apple's developer and Music User tokens; a paging "token" is neither. */
@@ -41,6 +75,17 @@ function messageOf(error: unknown): string {
   return String(error ?? "");
 }
 
+/** What to say when the error carries no sentence of its own. */
+const CODE_SENTENCES: Partial<Record<AppErrorCode, string>> = {
+  NETWORK: "Apple Music couldn't be reached. Check your connection.",
+  AUTH_REQUIRED: "Sign in to Apple Music again, then try again.",
+  SUBSCRIPTION_REQUIRED: "An Apple Music subscription is needed to play this.",
+  TOKEN_EXPIRED: "Apple Music access expired. Restart Arlet, then try again.",
+  CONTENT_UNAVAILABLE: "This isn't available on Apple Music.",
+  RATE_LIMITED: "Apple Music is busy. Wait a minute and try again.",
+};
+const FALLBACK_SENTENCE = "Apple Music couldn't start playback. Try again.";
+
 /** Player-bar text for a playback failure; never a raw MusicKit reason code. */
 export function friendlyPlaybackMessage(error: unknown): string {
   const reason = musicKitReasonOf(error);
@@ -50,7 +95,17 @@ export function friendlyPlaybackMessage(error: unknown): string {
   if (reason === "CONTENT_RESTRICTED") {
     return "Apple Music restricted this song. Check your Apple Music content settings.";
   }
-  return redactSensitive(messageOf(error));
+  const message = messageOf(error).trim();
+  // MusicKit uses the reason as the text when Apple sends none, and an offline
+  // request fails with the browser's own words.
+  const raw =
+    !message ||
+    message === reason ||
+    /^[A-Z][A-Z_]+$/u.test(message) ||
+    (error instanceof TypeError && mapErrorToCode(error) === "NETWORK");
+  return raw
+    ? (CODE_SENTENCES[mapErrorToCode(error)] ?? FALLBACK_SENTENCE)
+    : redactSensitive(message);
 }
 
 // Map unknown MusicKit/player failures to typed AppErrorCode values (plan
@@ -136,6 +191,8 @@ const MK_REASON_STATUS: Record<string, number> = {
   ACCESS_DENIED: 403,
   NOT_FOUND: 404,
   QUOTA_EXCEEDED: 429,
+  SERVER_ERROR: 500,
+  SERVICE_UNAVAILABLE: 503,
 };
 
 /**

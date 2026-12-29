@@ -11,9 +11,11 @@ import type {
   Track,
 } from "../domain/music.ts";
 import {
+  abortable,
   normalizeStation,
   resolveMusicKitMusicRequest,
   resolveStorefront,
+  searchLimit,
 } from "./catalog.ts";
 import {
   artworkFromUnknown,
@@ -218,14 +220,6 @@ function topItemFrom(
   return undefined;
 }
 
-/** Apple accepts 1 to 25 search results per type; anything else is a 400. */
-function searchLimit(requested: number | undefined, fallback: number): number {
-  const value = requested ?? fallback;
-  return Number.isFinite(value)
-    ? Math.min(25, Math.max(1, Math.floor(value)))
-    : fallback;
-}
-
 /**
  * Overview search: every group plus the top result in one request. The
  * `with=topResults` parameter adds `results.top`.
@@ -233,7 +227,7 @@ function searchLimit(requested: number | undefined, fallback: number): number {
 export async function searchCatalog(
   instance: MusicKit.MusicKitInstance,
   term: string,
-  options: { limit?: number } = {},
+  options: { limit?: number; signal?: AbortSignal } = {},
 ): Promise<CatalogSearchResult> {
   const trimmed = term.trim();
   const limit = searchLimit(options.limit, SEARCH_OVERVIEW_LIMIT);
@@ -266,6 +260,7 @@ export async function searchCatalog(
       limit,
       with: "topResults",
     },
+    ...abortable(options.signal),
   );
   const results = resultsOf(raw);
   const songs = resourcesAt(results, GROUP_APPLE_TYPES.songs);
@@ -400,6 +395,7 @@ export function suggestionsFromResponse(raw: unknown): SearchSuggestion[] {
 export async function loadSearchSuggestions(
   instance: MusicKit.MusicKitInstance,
   term: string,
+  options: { signal?: AbortSignal } = {},
 ): Promise<SearchSuggestion[]> {
   const trimmed = term.trim();
   if (trimmed.length < 2) return [];
@@ -412,6 +408,7 @@ export async function loadSearchSuggestions(
       types: SUGGESTION_TYPES,
       limit: SUGGESTION_LIMIT,
     },
+    ...abortable(options.signal),
   );
   return suggestionsFromResponse(raw);
 }

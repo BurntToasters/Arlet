@@ -2,13 +2,21 @@ import { WifiOff } from "lucide-preact";
 import type { JSX } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { reloadAfterDownload } from "../app/controller-support.ts";
+import { reportNotice } from "./action-errors.ts";
+
+/** For a Reconnect button: says why nothing happens yet. */
+export function reconnect(): void {
+  if (reloadAfterDownload()) {
+    reportNotice("Arlet reconnects when the update has downloaded.");
+  }
+}
 
 /**
  * Shown while MusicKit cannot start. MusicKit loads from Apple's CDN, so a
  * reload is the reliable way to retry once the connection is back.
  */
 export function OfflineBanner({
-  reload = reloadAfterDownload,
+  reload = reconnect,
 }: {
   reload?: () => void;
 }): JSX.Element {

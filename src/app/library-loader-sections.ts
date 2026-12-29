@@ -20,6 +20,8 @@ import {
 } from "./controller-support.ts";
 import {
   OFFLINE_MESSAGE,
+  PUBLISH_BATCH_PAGES,
+  PUBLISH_EVERY_PAGE_LIMIT,
   STALE_AFTER_MS,
   chunkedCachePages,
   type LibraryLoaderDeps,
@@ -38,14 +40,21 @@ const MAX_LOAD_ALL_PAGES = 1_000;
  */
 const PAGE_BY_PAGE_CACHE_ITEMS = 40_000;
 
-/** Time-ordered feeds: a refresh reloads what was shown, not the whole feed. */
-const FEED_SECTIONS: ReadonlySet<LibrarySection> = new Set([
-  "recent",
-  "history",
-]);
-
 const REPEATED_LIBRARY_PAGE_MESSAGE =
   "Apple Music repeated a library page. Refresh to try again.";
+
+/** A page from Apple, with the list length when Apple says it. */
+type ListPage = CachedPage<LibraryEntity> & { total?: number };
+
+/** Saved data compared without the key order the native cache changes. */
+const comparable = (items: readonly LibraryEntity[]): string =>
+  JSON.stringify(items, (_key, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)),
+        )
+      : value,
+  );
 
 const libraryMethodForSection: Record<LibrarySection, string> = {
   recent: "getRecentlyAdded",
@@ -121,7 +130,7 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     section: LibrarySection,
     cursor: string | undefined,
     isCurrent: () => boolean = () => true,
-  ): Promise<CachedPage<LibraryEntity>> => {
+  ): Promise<ListPage> => {
     const raw = await fetchSectionPage(requireLibrary(), section, cursor);
     const storefront = String(requireMusic().storefrontId ?? "").trim();
     if (
@@ -131,11 +140,29 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     ) {
       setAccountSummary({ storefront });
     }
-    return asPage(raw, cursor, now());
+    const total = (raw as { total?: unknown } | undefined)?.total;
+    return {
+      ...asPage(raw, cursor, now()),
+      ...(typeof total === "number" ? { total } : {}),
+    };
   };
 
   const shownSection = (section: LibrarySection) =>
     getState().library.collections[section];
+
+  /** True once the user has left the section's page after being on it. */
+  const leaving = (section: LibrarySection): (() => boolean) => {
+    const onPage = (): boolean => {
+      const route = getState().navigation;
+      return route.kind === "library" && route.section === section;
+    };
+    let wasShown = onPage();
+    return () => {
+      if (!onPage()) return wasShown;
+      wasShown = true;
+      return false;
+    };
+  };
 
   /** Shows the saved copy of a section that has nothing on screen. */
   const showCachedSection = async (
@@ -196,6 +223,7 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
   const refreshLibrarySection = async (
     section: LibrarySection,
     generation = cache.currentGeneration(),
+    automatic = false,
   ): Promise<void> => {
     if (!isAccountGenerationCurrent(generation)) return;
     if (isOffline()) throw new Error(OFFLINE_MESSAGE);
@@ -207,7 +235,7 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     resetCursorHistory(section);
     // Only success sets it again, so a failed refresh is retried next visit.
     refreshedAt.delete(section);
-    const refresh = refreshSection(section, generation, isCurrent);
+    const refresh = refreshSection(section, generation, isCurrent, automatic);
     refreshingSections.set(section, refresh);
     try {
       await refresh;
@@ -220,19 +248,21 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
 
   /**
    * Reads every page after `first`, up to `target` items, without showing any.
-   * Resolves undefined once a newer load replaced this one.
+   * Resolves undefined once a newer load replaced this one, or `hasLeft`.
    */
   const readWholeList = async (
     section: LibrarySection,
     first: CachedPage<LibraryEntity>,
     target: number,
     isCurrent: () => boolean,
+    hasLeft: () => boolean,
   ): Promise<{ items: LibraryEntity[]; next?: string } | undefined> => {
     const items = [...first.items];
     const seen = new Set(items.map((item) => item.id));
     const cursors = new Set<string>();
     let cursor = safeNextPath(first.next, ["/v1/me/"]);
     while (cursor && items.length < target) {
+      if (hasLeft()) return undefined;
       if (cursors.has(cursor)) throw new Error(REPEATED_LIBRARY_PAGE_MESSAGE);
       if (cursors.size >= MAX_LOAD_ALL_PAGES) break;
       cursors.add(cursor);
@@ -252,7 +282,10 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     section: LibrarySection,
     generation: number,
     isCurrent: () => boolean,
+    automatic: boolean,
   ): Promise<void> => {
+    // Refresh, and a load started away from the page, always run to the end.
+    const hasLeft = automatic ? leaving(section) : () => false;
     try {
       if (shownSection(section).items.length === 0) {
         setLibraryCollectionState(section, {
@@ -277,14 +310,41 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
         first.next !== undefined &&
         shown.items.length > 0 &&
         (shown.items.length > first.items.length || shown.next === undefined);
+      // The same first page and the same length: nothing was added or removed.
+      const current =
+        automatic &&
+        reloadAll &&
+        shown.next === undefined &&
+        first.total === shown.items.length &&
+        first.items.every((item, index) => item.id === shown.items[index]?.id);
       let list: { items: LibraryEntity[]; next?: string } = first;
-      if (reloadAll) {
+      let changed = true;
+      if (current) {
+        list = {
+          items: [...first.items, ...shown.items.slice(first.items.length)],
+        };
+        changed =
+          comparable(first.items) !==
+          comparable(shown.items.slice(0, first.items.length));
+      } else if (reloadAll) {
+        // A list shown in part is read as far as it was; a whole one, in full.
         const target =
-          FEED_SECTIONS.has(section) && shown.next !== undefined
-            ? shown.items.length
-            : Number.POSITIVE_INFINITY;
-        const whole = await readWholeList(section, first, target, isCurrent);
-        if (!whole) return;
+          shown.next === undefined
+            ? Number.POSITIVE_INFINITY
+            : shown.items.length;
+        const whole = await readWholeList(
+          section,
+          first,
+          target,
+          isCurrent,
+          hasLeft,
+        );
+        if (!isCurrent()) return;
+        if (!whole) {
+          // Left the page: the shown list and its saved copy stay as they are.
+          setLibraryCollectionState(section, { status: "success" });
+          return;
+        }
         list = whole;
       }
       refreshedAt.set(section, Date.now());
@@ -304,15 +364,17 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
       let stored = false;
       try {
         // One replacement, so a crash leaves the old list or the new one.
-        stored = await enqueueCacheMutation(isCurrent, () =>
-          libraryCache.replaceSection(
+        stored = await enqueueCacheMutation(isCurrent, async () => {
+          if (!changed) return;
+          const { total: _total, ...page } = first;
+          await libraryCache.replaceSection(
             LIBRARY_CACHE_SCOPE,
             section,
             reloadAll
               ? chunkedCachePages(list.items, list.next, first.updatedAt)
-              : [first],
-          ),
-        );
+              : [page],
+          );
+        });
       } catch (error) {
         log(
           `Library cache write failed (${section}): ${safeErrorMessage(error)}`,
@@ -377,7 +439,100 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
         return;
       }
     }
-    await refreshLibrarySection(section, generation);
+    await refreshLibrarySection(section, generation, !options.refresh);
+  };
+
+  /**
+   * Reads and saves the page at `cursor`; `held` counts the songs before it.
+   * Resolves undefined once a newer load replaced this one.
+   */
+  const readNextPage = async (
+    section: LibrarySection,
+    client: AppleMusicLibraryClient,
+    cursor: string,
+    generation: number,
+    isCurrent: () => boolean,
+    held: number,
+  ): Promise<
+    | {
+        page: CachedPage<LibraryEntity>;
+        next?: string;
+        repeated: boolean;
+        pageByPage: boolean;
+      }
+    | undefined
+  > => {
+    const history = cursorHistory(section);
+    const raw = await fetchSectionPage(client, section, cursor);
+    const page = asPage(raw, cursor, now());
+    if (!isCurrent()) return undefined;
+    const nextPath =
+      page.next === undefined
+        ? undefined
+        : safeNextPath(page.next, ["/v1/me/"]);
+    const repeated =
+      nextPath === cursor || (nextPath !== undefined && history.has(nextPath));
+    // A repeated cursor would loop forever, so the cached page and the list
+    // both drop that cursor while keeping the items already received.
+    const storedPage = repeated ? { ...page, next: undefined } : page;
+    await ensureLibraryCache(generation);
+    if (!isCurrent()) return undefined;
+    const pageByPage = held + page.items.length <= PAGE_BY_PAGE_CACHE_ITEMS;
+    if (pageByPage) {
+      await savePages(section, isCurrent, () =>
+        libraryCache.writePage(LIBRARY_CACHE_SCOPE, section, storedPage),
+      );
+    }
+    if (!isCurrent()) return undefined;
+    history.add(cursor);
+    return { page, next: storedPage.next, repeated, pageByPage };
+  };
+
+  const savePages = async (
+    section: LibrarySection,
+    isCurrent: () => boolean,
+    write: () => Promise<void>,
+  ): Promise<void> => {
+    try {
+      await enqueueCacheMutation(isCurrent, write);
+    } catch (error) {
+      log(
+        `Library cache write failed (${section}): ${safeErrorMessage(error)}`,
+      );
+    }
+  };
+
+  /** Saves a list too long to have been saved page by page. */
+  const saveWholeList = (
+    section: LibrarySection,
+    isCurrent: () => boolean,
+    updatedAt: number,
+  ): Promise<void> =>
+    savePages(section, isCurrent, () =>
+      libraryCache.replaceSection(
+        LIBRARY_CACHE_SCOPE,
+        section,
+        chunkedCachePages(shownSection(section).items, undefined, updatedAt),
+      ),
+    );
+
+  const showRepeatedPage = (section: LibrarySection): void => {
+    setLibraryCollectionState(section, {
+      status: shownSection(section).items.length > 0 ? "success" : "error",
+      error: REPEATED_LIBRARY_PAGE_MESSAGE,
+    });
+    log(
+      `Library paging stopped (${section}): ${REPEATED_LIBRARY_PAGE_MESSAGE}`,
+    );
+  };
+
+  const showPageFailure = (section: LibrarySection, error: unknown): void => {
+    const message = safeErrorMessage(error);
+    setLibraryCollectionState(section, {
+      status: shownSection(section).items.length > 0 ? "success" : "error",
+      error: message,
+    });
+    log(`Library page load failed (${section}): ${message}`);
   };
 
   const loadNextPage = async (
@@ -387,7 +542,6 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
     generation: number,
     requestId: number,
   ): Promise<void> => {
-    const history = cursorHistory(section);
     const isCurrent = (): boolean =>
       isAccountGenerationCurrent(generation) &&
       libraryRequests.get(section) === requestId;
@@ -396,74 +550,27 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
       error: undefined,
     });
     try {
-      const raw = await fetchSectionPage(client, section, cursor);
-      const page = asPage(raw, cursor, now());
-      if (!isCurrent()) return;
-      const nextPath =
-        page.next === undefined
-          ? undefined
-          : safeNextPath(page.next, ["/v1/me/"]);
-      const repeated =
-        nextPath === cursor ||
-        (nextPath !== undefined && history.has(nextPath));
-      // A repeated cursor would loop forever, so the cached page and the list
-      // both drop that cursor while keeping the items already received.
-      const storedPage = repeated ? { ...page, next: undefined } : page;
-      await ensureLibraryCache(generation);
-      if (!isCurrent()) return;
-      const pageByPage =
-        shownSection(section).items.length + page.items.length <=
-        PAGE_BY_PAGE_CACHE_ITEMS;
-      const save = async (write: () => Promise<void>): Promise<void> => {
-        try {
-          await enqueueCacheMutation(isCurrent, write);
-        } catch (error) {
-          log(
-            `Library cache write failed (${section}): ${safeErrorMessage(error)}`,
-          );
-        }
-      };
-      if (pageByPage) {
-        await save(() =>
-          libraryCache.writePage(LIBRARY_CACHE_SCOPE, section, storedPage),
-        );
-      }
-      if (!isCurrent()) return;
-      history.add(cursor);
-      appendLibraryCollectionItems(section, page.items, {
+      const read = await readNextPage(
+        section,
+        client,
+        cursor,
+        generation,
+        isCurrent,
+        shownSection(section).items.length,
+      );
+      if (!read) return;
+      appendLibraryCollectionItems(section, read.page.items, {
         source: "network",
-        next: storedPage.next,
-        lastUpdatedAt: page.updatedAt,
+        next: read.next,
+        lastUpdatedAt: read.page.updatedAt,
       });
-      if (repeated) {
-        const latest = getState().library.collections[section];
-        setLibraryCollectionState(section, {
-          status: latest.items.length > 0 ? "success" : "error",
-          error: REPEATED_LIBRARY_PAGE_MESSAGE,
-        });
-        log(
-          `Library paging stopped (${section}): ${REPEATED_LIBRARY_PAGE_MESSAGE}`,
-        );
-      }
-      if (!pageByPage && !storedPage.next) {
-        const whole = shownSection(section).items;
-        await save(() =>
-          libraryCache.replaceSection(
-            LIBRARY_CACHE_SCOPE,
-            section,
-            chunkedCachePages(whole, undefined, page.updatedAt),
-          ),
-        );
+      if (read.repeated) showRepeatedPage(section);
+      if (!read.pageByPage && !read.next) {
+        await saveWholeList(section, isCurrent, read.page.updatedAt);
       }
     } catch (error) {
       if (!isCurrent()) return;
-      const message = safeErrorMessage(error);
-      const latest = getState().library.collections[section];
-      setLibraryCollectionState(section, {
-        status: latest.items.length > 0 ? "success" : "error",
-        error: message,
-      });
-      log(`Library page load failed (${section}): ${message}`);
+      showPageFailure(section, error);
       throw error;
     }
   };
@@ -487,6 +594,9 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
       await loadMoreLibrarySection(section, undefined, generation);
       return;
     }
+    // A running load-all reads this page too.
+    const all = loadingAllSections.get(section);
+    if (all?.generation === generation) return all.load;
     const current = shownSection(section);
     const cursor = safeNextPath(cursorOverride ?? current.next, ["/v1/me/"]);
     if (!cursor) return;
@@ -512,33 +622,92 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
   /**
    * Fetches every remaining page so client-side sort and filter see the whole
    * list. Pages run one at a time because each cursor comes from the page
-   * before it. An unchanged `next` means the page was not applied (a refresh
-   * replaced the load), so stop instead of asking for the same page again.
+   * before it, and are shown in batches: adding each one alone costs more the
+   * longer the list gets. Stops when the page is left.
    */
   const loadAllLibraryPages = async (
     section: LibrarySection,
     generation: number,
   ): Promise<void> => {
-    for (let pages = 0; pages < MAX_LOAD_ALL_PAGES; pages += 1) {
-      // A refresh shows its list before it finishes writing the cache, and the
-      // next cursor is only settled once it ends.
-      const refreshing = refreshingSections.get(section);
-      if (refreshing) {
-        await refreshing.catch(() => undefined);
-        // A failed refresh kept the old list; paging on would hide its error.
-        if (getState().library.collections[section].error) return;
+    const hasLeft = leaving(section);
+    // A refresh shows its list before it finishes writing the cache, and the
+    // next cursor is only settled once it ends.
+    const refreshing = refreshingSections.get(section);
+    if (refreshing) {
+      await refreshing.catch(() => undefined);
+      // A failed refresh kept the old list; paging on would hide its error.
+      if (shownSection(section).error) return;
+    }
+    let cursor = safeNextPath(shownSection(section).next, ["/v1/me/"]);
+    if (!cursor || !isAccountGenerationCurrent(generation) || isOffline()) {
+      return;
+    }
+    const client = requireLibrary();
+    const requestId = (libraryRequests.get(section) ?? 0) + 1;
+    libraryRequests.set(section, requestId);
+    const isCurrent = (): boolean =>
+      isAccountGenerationCurrent(generation) &&
+      libraryRequests.get(section) === requestId;
+    let waiting: LibraryEntity[] = [];
+    let next: string | undefined = cursor;
+    let updatedAt: number | undefined;
+    let pagesWaiting = 0;
+    const show = (status: "loading" | "success"): void => {
+      appendLibraryCollectionItems(section, waiting, {
+        source: "network",
+        status,
+        next,
+        lastUpdatedAt: updatedAt,
+      });
+      waiting = [];
+      pagesWaiting = 0;
+    };
+    setLibraryCollectionState(section, {
+      status: "loading",
+      error: undefined,
+    });
+    let pageByPage = true;
+    let repeated = false;
+    try {
+      for (
+        let pages = 0;
+        cursor && pages < MAX_LOAD_ALL_PAGES && !hasLeft();
+        pages += 1
+      ) {
+        const held = shownSection(section).items.length + waiting.length;
+        const read = await readNextPage(
+          section,
+          client,
+          cursor,
+          generation,
+          isCurrent,
+          held,
+        );
+        if (!read) return;
+        for (const item of read.page.items) waiting.push(item);
+        ({ pageByPage, repeated } = read);
+        next = read.next;
+        updatedAt = read.page.updatedAt;
+        cursor = safeNextPath(next, ["/v1/me/"]);
+        pagesWaiting += 1;
+        if (
+          held + read.page.items.length <= PUBLISH_EVERY_PAGE_LIMIT ||
+          pagesWaiting >= PUBLISH_BATCH_PAGES
+        ) {
+          show("loading");
+        }
       }
-      const next = getState().library.collections[section].next;
-      if (!next || !isAccountGenerationCurrent(generation) || isOffline()) {
-        return;
+      if (!isCurrent()) return;
+      show("success");
+      if (repeated) showRepeatedPage(section);
+      if (!pageByPage && !next && updatedAt !== undefined) {
+        await saveWholeList(section, isCurrent, updatedAt);
       }
-      try {
-        await loadMoreLibrarySection(section, undefined, generation);
-      } catch {
-        // loadMoreLibrarySection already recorded the error in the collection.
-        return;
-      }
-      if (getState().library.collections[section].next === next) return;
+    } catch (error) {
+      if (!isCurrent()) return;
+      // Every page read before the failure is shown.
+      show("success");
+      showPageFailure(section, error);
     }
   };
 
@@ -564,6 +733,10 @@ export function createSectionLoader(deps: LibraryLoaderDeps) {
       pageLoads.clear();
       libraryRequests.clear();
       requestedCursors.clear();
+    },
+    /** The next visit reads these sections again. */
+    expire(sections: readonly LibrarySection[]): void {
+      for (const section of sections) refreshedAt.delete(section);
     },
     refreshLibrarySection,
     loadLibrarySection,

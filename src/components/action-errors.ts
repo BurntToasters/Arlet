@@ -1,4 +1,8 @@
 import type { QueueEditTier } from "../musickit/queue-edit.ts";
+import {
+  friendlyPlaybackMessage,
+  musicKitReasonOf,
+} from "../musickit/errors.ts";
 import { redactSensitive } from "../platform/redact.ts";
 
 export const ACTION_ERROR_EVENT = "arlet:action-error";
@@ -10,8 +14,13 @@ const MAX_MESSAGE_LENGTH = 200;
  * controller has already logged the failure; this only tells the user.
  */
 export function reportActionError(error: unknown): void {
-  const raw =
+  const text =
     error instanceof Error ? error.message : String(error ?? "Unknown error");
+  // A MusicKit error can carry only its reason code as text.
+  const raw =
+    musicKitReasonOf(error) || error instanceof TypeError
+      ? friendlyPlaybackMessage(error)
+      : text;
   const message =
     redactSensitive(raw).replace(/\s+/gu, " ").trim() ||
     "Something went wrong.";

@@ -2,6 +2,33 @@ import tsPlugin from "@typescript-eslint/eslint-plugin";
 import tsParser from "@typescript-eslint/parser";
 import reactHooks from "eslint-plugin-react-hooks";
 
+// The Node and browser names the scripts use. The E2E files are not typechecked,
+// so no-undef is what catches a misspelled name before a long native run.
+const SCRIPT_GLOBALS = Object.fromEntries(
+  [
+    "AbortController",
+    "AbortSignal",
+    "Buffer",
+    "CustomEvent",
+    "Response",
+    "URL",
+    "URLSearchParams",
+    "__dirname",
+    "__filename",
+    "clearInterval",
+    "clearTimeout",
+    "console",
+    "document",
+    "fetch",
+    "localStorage",
+    "process",
+    "setImmediate",
+    "setInterval",
+    "setTimeout",
+    "window",
+  ].map((name) => [name, "readonly"]),
+);
+
 export default [
   {
     files: ["src/**/*.{ts,tsx}"],
@@ -54,6 +81,17 @@ export default [
         "error",
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
       ],
+    },
+  },
+  {
+    files: ["scripts/**/*.{js,cjs,mjs}"],
+    languageOptions: {
+      globals: SCRIPT_GLOBALS,
+    },
+    rules: {
+      "no-dupe-keys": "error",
+      "no-undef": "error",
+      "no-unsafe-finally": "error",
     },
   },
   {

@@ -9,13 +9,12 @@
 // cryptographically. `--allow-unsigned-beta` accepts a beta whose installers
 // carry no Authenticode signature. No GitHub state is mutated.
 
-import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   REQUIRED_BETA_MANIFEST_NAMES,
   REQUIRED_MANIFEST_NAMES,
@@ -27,8 +26,15 @@ import {
   validateUpdaterManifest,
 } from "./validate-updater-manifest.js";
 import { resolveUpdaterTargets } from "./gpg-sign.js";
-import { verifyUpdaterSignatures } from "./updater-signature-verifier.js";
-import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
+import {
+  normalizeUpdaterSignature,
+  verifyUpdaterSignatures,
+} from "./updater-signature-verifier.js";
+import {
+  RELEASE_REPOSITORY,
+  assertStableReleaseOverridesAllowed,
+} from "./release-policy.cjs";
+import { isDirectExecution, sha256File } from "./script-utils.js";
 
 const require = createRequire(import.meta.url);
 const {
@@ -57,10 +63,8 @@ const packageJson = JSON.parse(
 );
 const VERSION = String(packageJson.version || "").trim();
 const TAG_NAME = `v${VERSION}`;
-const REPO_OWNER = process.env.GH_REPO_OWNER || "BurntToasters";
-const REPO_NAME = process.env.GH_REPO_NAME || "Arlet";
+const { owner: REPO_OWNER, name: REPO_NAME } = RELEASE_REPOSITORY;
 const REPO = `${REPO_OWNER}/${REPO_NAME}`;
-const HASH_BUFFER_BYTES = 1024 * 1024;
 
 function isPrereleaseVersion(version) {
   return /^\d+\.\d+\.\d+-beta\.\d+$/.test(String(version || ""));
@@ -136,14 +140,6 @@ export function isSafeArtifactName(name) {
     name !== "." &&
     name !== "..",
   );
-}
-
-function normalizeUpdaterSignature(value) {
-  const trimmed = String(value || "").trim();
-  if (!trimmed) return "";
-  return trimmed.includes("untrusted comment:")
-    ? Buffer.from(trimmed, "utf8").toString("base64")
-    : trimmed;
 }
 
 /**
@@ -423,23 +419,6 @@ function downloadAsset(asset, destination) {
     destination,
   );
 }
-
-function sha256File(filePath) {
-  const hash = crypto.createHash("sha256");
-  const buffer = Buffer.allocUnsafe(HASH_BUFFER_BYTES);
-  const descriptor = fs.openSync(filePath, "r");
-  try {
-    let bytesRead;
-    do {
-      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
-      if (bytesRead > 0) hash.update(buffer.subarray(0, bytesRead));
-    } while (bytesRead > 0);
-  } finally {
-    fs.closeSync(descriptor);
-  }
-  return hash.digest("hex");
-}
-
 /**
  * `mutable` names must be listed in SHA256SUMS but are not hash-checked:
  * a stable release's beta manifests are replaced by later beta syncs.
@@ -801,15 +780,7 @@ async function verifyDraft({
     fs.rmSync(temporaryDirectory, { recursive: true, force: true });
   }
 }
-
-function isDirectExecution() {
-  return Boolean(
-    process.argv[1] &&
-    pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url,
-  );
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   verifyDraft({
     verifyArtifacts: process.argv.includes("--verify-artifacts"),
     allowUnsignedBeta: process.argv.includes("--allow-unsigned-beta"),

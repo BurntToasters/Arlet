@@ -39,6 +39,7 @@ import {
   createTauriEnvironmentAdapter,
   type NativeDiagnosticsInfo,
 } from "../diagnostics/native.ts";
+import { wasSignedIn } from "../state.ts";
 import type {
   ExplicitContentPreference,
   RuntimeAppState,
@@ -195,6 +196,14 @@ export function SettingsView(): JSX.Element {
   const clean = settings.explicitContent === "clean";
   const authorized = state.auth.status === "authorized";
   const authorizationPending = state.auth.pending === true;
+  const signingOut =
+    state.auth.status === "unauthorized" && state.auth.signingOut === true;
+  // Signed in before, and MusicKit has not said yet whether that still holds.
+  const connecting =
+    !authorized &&
+    wasSignedIn() &&
+    (state.initialization.status === "idle" ||
+      state.initialization.status === "loading");
   const sessionExpired = authorized && state.auth.sessionExpired === true;
   const account = state.account;
   const country = storefrontName(account.storefront);
@@ -309,7 +318,9 @@ export function SettingsView(): JSX.Element {
                   ? "Apple Music sign-in expired"
                   : authorized
                     ? "Apple Music connected"
-                    : "Apple Music not connected"}
+                    : connecting
+                      ? "Connecting to Apple Music…"
+                      : "Apple Music not connected"}
               </strong>
               <span>
                 {initializationCopy(state.initialization)}
@@ -317,8 +328,9 @@ export function SettingsView(): JSX.Element {
               </span>
               {authorized ? (
                 <span id="sign-in-again-help">
-                  Sign in again may use another Apple Account, so Arlet clears
-                  saved library data, pins, and queue after sign-in.
+                  Sign in again ends this sign-in when Apple's window opens.
+                  Arlet then clears saved library data and the queue. Pins stay
+                  only for the same Apple Account.
                 </span>
               ) : null}
             </div>
@@ -363,13 +375,18 @@ export function SettingsView(): JSX.Element {
                 type="button"
                 disabled={
                   state.initialization.status !== "ready" ||
-                  authorizationPending
+                  authorizationPending ||
+                  signingOut
                 }
                 onClick={() =>
                   void controller.authorize().catch(reportActionError)
                 }
               >
-                {authorizationPending ? "Signing in…" : "Sign in"}
+                {signingOut
+                  ? "Signing out…"
+                  : authorizationPending
+                    ? "Signing in…"
+                    : "Sign in"}
               </button>
             )}
             {!authorized && authorizationPending ? (

@@ -1,7 +1,15 @@
 import {
+  assertResumed,
+  assertSkipped,
   beginSeek,
+  cancelPendingPause,
   changeToMediaAtIndex,
   endSeek,
+  endShuffleLease,
+  holdAutoplayOff,
+  holdStopEchoes,
+  isAutoplayHeld,
+  playSpaced,
   queueOptionsForTracks,
   readPlaybackModes,
   recordTransportIntent,
@@ -16,11 +24,12 @@ import {
   setShuffleMode as setMusicShuffleMode,
   settledWithin,
   setVolume as setMusicVolume,
+  skipSerial,
   skipToNext,
   skipToPrevious,
   syncMusicKitQueue,
-  toggle,
 } from "../musickit/player.ts";
+import { musicKitReasonOf, playbackErrorMark } from "../musickit/errors.ts";
 import { isSameTrack, type Station, type Track } from "../domain/music.ts";
 import {
   skippedMessage,
@@ -73,6 +82,7 @@ import {
   type ControllerContext,
 } from "./controller-support.ts";
 import {
+  autoplayWanted,
   type BeforePlay,
   createPlayRequests,
   createPlayTracks,
@@ -91,6 +101,7 @@ import {
 } from "./queue-memory.ts";
 import {
   beginQueueSetup,
+  markQueuePlaced,
   stationShuffle,
   waitForCleanClear,
 } from "./queue-setup.ts";
@@ -105,6 +116,8 @@ export interface PlaybackSession {
   // Bumped by a newer play, sign-out, or authorization. A play it supersedes
   // must not write playback state or report errors.
   playIntent: number;
+  // Bumped when another queue replaces this one; a row click does not.
+  listIntent: number;
   // Bumped by a pause. A play still awaiting queue setup must not start audio.
   pauseCount: number;
   // Bumped when a Play starts replacing the provider queue. An insert started
@@ -112,6 +125,8 @@ export interface PlaybackSession {
   // aborts if another setup claims the provider before its calls land.
   queueSetupGeneration: number;
   queueSetup: Promise<void> | undefined;
+  // Settles once that Play's queue is in; queue commands wait only for this.
+  queuePlaced: Promise<void> | undefined;
   // What the app showed before the Play being set up, to return to if it
   // fails, and how many plays have failed.
   beforePlay: BeforePlay | undefined;
@@ -160,10 +175,19 @@ export interface PlaybackSession {
   shuffleChain: Promise<void>;
 }
 
+/** What the controller does for playback alone. */
+export interface PlaybackHooks {
+  /** Stops a live station, which cannot pause; Play starts it again. */
+  releaseLiveStation?: () => void;
+  /** Auto-skip for a start that failed; true when it moved on. */
+  autoSkipStart?: (error: unknown) => boolean;
+}
+
 /** The controller context plus the one shared playback session. */
-export type PlaybackContext = ControllerContext & {
-  readonly session: PlaybackSession;
-};
+export type PlaybackContext = ControllerContext &
+  PlaybackHooks & {
+    readonly session: PlaybackSession;
+  };
 
 /** Previous restarts the song after this many seconds, as in Apple Music. */
 const RESTART_THRESHOLD_SECONDS = 3;
@@ -183,15 +207,17 @@ const AUTOPLAY_MODE_MESSAGE =
   "Shuffle and Repeat aren't available while an Autoplay song is playing.";
 
 /** Queue and transport commands over the MusicKit instance. */
-export function createPlayback(context: ControllerContext) {
+export function createPlayback(context: ControllerContext & PlaybackHooks) {
   const { requireMusic, getMusic, log } = context;
   const session: PlaybackSession = {
     playIntent: 0,
+    listIntent: 0,
     pauseCount: 0,
     playPressedAt: -1,
     pauseListeners: new Set<() => void>(),
     queueSetupGeneration: 0,
     queueSetup: undefined,
+    queuePlaced: undefined,
     beforePlay: undefined,
     playFailures: 0,
     cleanClear: undefined,
@@ -255,6 +281,14 @@ export function createPlayback(context: ControllerContext) {
     if (sentMusicVolumes.length > MAX_SENT_MUSIC_VOLUMES)
       sentMusicVolumes.shift();
   };
+
+  // The level the speaker button brings back from 0. `settings.volume` changes
+  // only once a slider drag settles, so the steps of a drag are not kept.
+  let lastAudibleVolume = DEFAULT_SETTINGS.volume;
+  watch(() => {
+    const { volume } = getState().settings;
+    if (volume > 0) lastAudibleVolume = volume;
+  });
 
   /** Sets the unmuted level. Any explicit volume change also unmutes. */
   const applyPlaybackVolume = (volume: number): number => {
@@ -420,10 +454,13 @@ export function createPlayback(context: ControllerContext) {
   };
 
   const requests = createPlayRequests(shared);
-  const { beginPlayRequest, startAudio, reportPlayFailure } = requests;
+  const { beginPlayRequest, startAudio, reportPlayFailure, silence } = requests;
 
   const cancelPendingPlayback = (): void => {
+    const instance = getMusic();
+    if (instance) cancelPendingPause(instance);
     session.playIntent += 1;
+    session.listIntent += 1;
     session.beforePlay = undefined;
   };
 
@@ -438,8 +475,17 @@ export function createPlayback(context: ControllerContext) {
     if (!isUpdateRequired()) return false;
     recordTransportIntent(false);
     pausePlayback();
-    getMusic()?.pause();
+    const instance = getMusic();
+    if (instance) silence(instance);
     return true;
+  };
+
+  /** Shows the failed song, then lets auto-skip move past it. */
+  const skipStart = (error: unknown): boolean => {
+    if (!musicKitReasonOf(error)) return false;
+    const instance = getMusic();
+    if (instance) syncMusicKitQueue(instance);
+    return context.autoSkipStart?.(error) === true;
   };
 
   // Continuation refills go through `insert`, which is declared below; the
@@ -520,6 +566,8 @@ export function createPlayback(context: ControllerContext) {
         }
       },
       setupDone: history.record,
+      syncAutoplay: (instance) => void syncEffectiveAutoplay(instance),
+      skipStart,
     },
   );
   // This is the shared entry point for collection, restore, retry, and queue
@@ -550,7 +598,12 @@ export function createPlayback(context: ControllerContext) {
   const afterPlaySetup = async (): Promise<boolean> => {
     const generation = session.queueSetupGeneration;
     const failures = session.playFailures;
-    while (session.queueSetup) await session.queueSetup;
+    while (session.queuePlaced) {
+      const placed = session.queuePlaced;
+      await settledWithin(placed, SET_QUEUE_WAIT_MS);
+      // MusicKit never answered, so there is no queue to act on.
+      if (session.queuePlaced === placed) return false;
+    }
     // The Play's first refill starts with its setup, and goes in first.
     await settledWithin(continuation.settleRefills(), SET_QUEUE_WAIT_MS);
     return (
@@ -905,6 +958,8 @@ export function createPlayback(context: ControllerContext) {
     if (actual === enabled || (enabled === false && actual !== true)) {
       return true;
     }
+    // A queue replacement holds it off and turns it back on itself.
+    if (enabled && isAutoplayHeld(instance)) return true;
     if (!setAutoplayEnabled(instance, enabled)) {
       log(
         settings.explicitContent === "clean"
@@ -1144,7 +1199,7 @@ export function createPlayback(context: ControllerContext) {
         instance.playbackState !== MusicKit.PlaybackStates.playing
       ) {
         if (shouldResumeAfterCleanVerification()) {
-          await instance.play();
+          await playSpaced(instance);
         }
       }
       cleanResumeIntent = undefined;
@@ -1175,6 +1230,49 @@ export function createPlayback(context: ControllerContext) {
       retryIfNeeded();
     });
     return work;
+  };
+
+  /** Plays what is loaded, and fails when MusicKit only seemed to. */
+  const resume = async (instance: MusicKit.MusicKitInstance): Promise<void> => {
+    recordTransportIntent(true);
+    session.playPressedAt = session.pauseCount;
+    const intent = session.playIntent;
+    const skips = skipSerial();
+    const mark = playbackErrorMark();
+    const current = (): boolean =>
+      session.playIntent === intent && skipSerial() === skips;
+    const wanted = (): boolean => session.pauseCount === session.playPressedAt;
+    try {
+      const judged = await playSpaced(instance, wanted);
+      if (pauseIfUpdateRequired()) return;
+      // A Play still being set up judges its own start.
+      if (judged && wanted() && current() && !session.queueSetup) {
+        assertResumed(instance, mark);
+      }
+    } catch (error) {
+      if (!current()) return;
+      reportPlayFailure("Play failed", error);
+      throw error;
+    }
+  };
+
+  /** Next or Previous in MusicKit, which resolves most failed skips. */
+  const skipSong = async (forward: boolean): Promise<void> => {
+    const instance = requireMusic();
+    const intent = session.playIntent;
+    const mark = playbackErrorMark();
+    const sent = (forward ? skipToNext : skipToPrevious)(instance);
+    const mine = skipSerial();
+    const current = (): boolean =>
+      session.playIntent === intent && skipSerial() === mine;
+    try {
+      await sent;
+      if (current()) assertSkipped(instance, mark);
+    } catch (error) {
+      if (!current() || (forward && skipStart(error))) return;
+      reportPlayFailure(forward ? "Next failed" : "Previous failed", error);
+      throw error;
+    }
   };
 
   const playback = {
@@ -1236,6 +1334,7 @@ export function createPlayback(context: ControllerContext) {
       clearPlaybackError();
       setPlaybackStatus("loading");
       const releaseQueueSetup = beginQueueSetup(session);
+      const releaseEchoes = holdStopEchoes(instance);
       let taken = false;
       try {
         if (session.cleanClear) {
@@ -1251,7 +1350,10 @@ export function createPlayback(context: ControllerContext) {
           },
         );
         taken = true;
+        endShuffleLease(instance);
+        if (request.current()) markQueuePlaced(session);
         await startAudio(instance, request);
+        releaseEchoes();
         if (request.current()) {
           before.cleared?.discard();
           session.beforePlay = undefined;
@@ -1279,6 +1381,7 @@ export function createPlayback(context: ControllerContext) {
         }
         throw error;
       } finally {
+        releaseEchoes();
         releaseQueueSetup();
         history.record();
       }
@@ -1399,6 +1502,8 @@ export function createPlayback(context: ControllerContext) {
       }
       clearPlaybackError();
       setPlaybackStatus("loading");
+      const skips = skipSerial();
+      let releaseAutoplay = (): void => {};
       try {
         // Selecting in the provider queue keeps history and shuffle order.
         const selected = await changeToMediaAtIndex(instance, index);
@@ -1418,6 +1523,8 @@ export function createPlayback(context: ControllerContext) {
         // a station with plain songs.
         breakCollection();
         session.station = undefined;
+        session.listIntent += 1;
+        releaseAutoplay = holdAutoplayOff(instance, autoplayWanted);
         log(
           "Queue selection unavailable; rebuilding the queue from the selected song.",
         );
@@ -1448,14 +1555,25 @@ export function createPlayback(context: ControllerContext) {
         }
       } catch (error) {
         // A superseded or signed-out selection reports nothing.
-        if (!request.current()) return;
+        if (!request.current() || skipSerial() !== skips) return;
+        if (skipStart(error)) return;
         reportPlayFailure("Queue item play failed", error);
         throw error;
+      } finally {
+        releaseAutoplay();
+        syncEffectiveAutoplay(instance);
       }
     },
 
-    /** Mute keeps the unmuted level in `playback.volume` and silences the output. */
+    /**
+     * Mute keeps the unmuted level in `playback.volume` and silences the output.
+     * At level 0 there is nothing to mute, so the last level comes back.
+     */
     toggleMute(): void {
+      if (getState().playback.volume <= 0) {
+        applyPlaybackVolume(lastAudibleVolume);
+        return;
+      }
       const muted = !getState().playback.muted;
       setMuted(muted);
       const music = getMusic();
@@ -1548,29 +1666,25 @@ export function createPlayback(context: ControllerContext) {
         const instance = requireMusic();
         // A song still loading already shows as playing, so the press means
         // pause even though MusicKit has not started yet.
-        if (getState().playback.status === "loading") {
+        if (
+          getState().playback.status === "loading" ||
+          instance.playbackState === MusicKit.PlaybackStates.playing
+        ) {
           recordTransportIntent(false);
           pausePlayback();
-          instance.pause();
+          silence(instance);
+          pauseIfUpdateRequired();
           return;
         }
-        if (instance.playbackState === MusicKit.PlaybackStates.playing) {
-          recordTransportIntent(false);
-          pausePlayback();
-        } else {
-          await enforceCleanQueue();
-          if (pauseIfUpdateRequired()) return;
-          if (
-            getState().settings.explicitContent === "clean" &&
-            getState().playback.queue.length === 0
-          ) {
-            return;
-          }
-          recordTransportIntent(true);
-          session.playPressedAt = session.pauseCount;
+        await enforceCleanQueue();
+        if (pauseIfUpdateRequired()) return;
+        if (
+          getState().settings.explicitContent === "clean" &&
+          getState().playback.queue.length === 0
+        ) {
+          return;
         }
-        await toggle(instance);
-        pauseIfUpdateRequired();
+        await resume(instance);
       } catch (error) {
         log(`Toggle failed: ${errorMessage(error)}`);
         throw error;
@@ -1588,17 +1702,15 @@ export function createPlayback(context: ControllerContext) {
       ) {
         throw new Error("No songs with a verified clean rating are queued.");
       }
-      recordTransportIntent(true);
-      session.playPressedAt = session.pauseCount;
-      await instance.play();
-      pauseIfUpdateRequired();
+      await resume(instance);
     },
 
     async pause(): Promise<void> {
       recordTransportIntent(false);
       // A parked or signed-out session has no player to pause.
       pausePlayback();
-      getMusic()?.pause();
+      const instance = getMusic();
+      if (instance) silence(instance);
     },
 
     /**
@@ -1753,7 +1865,7 @@ export function createPlayback(context: ControllerContext) {
           await seek(0);
           return;
         }
-        await skipToPrevious(requireMusic());
+        await skipSong(false);
       } catch (error) {
         log(`Previous failed: ${errorMessage(error)}`);
         throw error;
@@ -1819,7 +1931,7 @@ export function createPlayback(context: ControllerContext) {
           return;
         }
         if (pauseIfUpdateRequired()) return;
-        await skipToNext(requireMusic());
+        await skipSong(true);
       } catch (error) {
         log(`Next failed: ${errorMessage(error)}`);
         throw error;
@@ -1883,8 +1995,7 @@ export function createPlayback(context: ControllerContext) {
       cleanResumeIntent = undefined;
       const instance = getMusic();
       if (resumeAfterAuto && current.status === "paused" && instance) {
-        void instance
-          .play()
+        void playSpaced(instance)
           .then(() => {
             if (isUpdateRequired()) instance.pause();
           })

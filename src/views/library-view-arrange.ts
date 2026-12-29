@@ -3,8 +3,8 @@ import type { LibrarySection } from "../routing/router.ts";
 import type { RuntimeAppState } from "../state.ts";
 import {
   matchesContent,
-  matchesText,
   sortItems,
+  textMatcher,
   type LibraryViewOptions,
 } from "../library/view-options.ts";
 import type { ResourceLike } from "./library-view-convert.ts";
@@ -43,11 +43,12 @@ export function arrangeResources(
     const key = ratingKeyFor(resource, section);
     return key !== undefined && ratings[key] === 1;
   };
+  const matches = textMatcher(text);
   const folders = resources.filter((resource) => resource.isFolder);
   const items = resources.filter(
     (resource) =>
       !resource.isFolder &&
-      matchesText(resource, text) &&
+      matches(resource) &&
       matchesContent(resource, options.content) &&
       (!options.favorites || isFavorite(resource)),
   );

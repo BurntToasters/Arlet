@@ -48,7 +48,8 @@ export interface CuratorPlaylistsPage {
 /** The curator of a catalog playlist, from its curator relationship. */
 export interface PlaylistCuratorRef {
   id: string;
-  kind: CuratorKind;
+  /** An activity has its own page; the other two are curator pages. */
+  kind: CuratorKind | "activity";
 }
 
 type UnknownRecord = Record<string, unknown>;
@@ -207,7 +208,12 @@ export async function loadCuratorPage(
       ? await readAppleCurator(context, path)
       : await context.request(path, { include: "playlists" }),
   )[0];
-  if (!resource) throw new Error("This curator could not be found.");
+  if (!resource) {
+    // Read like a 404, so a link can go on to try the other kind.
+    throw Object.assign(new Error("This curator could not be found."), {
+      status: 404,
+    });
+  }
 
   const attributes = asRecord(resource.attributes) ?? {};
   const groupBlocks = (viewBlockOf(resource, "grouped-playlists")?.data ?? [])
@@ -287,8 +293,14 @@ export async function loadPlaylistCurator(
   ][0];
   const id = stringValue(asRecord(curator)?.id);
   if (!id) return undefined;
+  const type = asRecord(curator)?.type;
   return {
     id,
-    kind: asRecord(curator)?.type === "apple-curators" ? "apple" : "curator",
+    kind:
+      type === "apple-curators"
+        ? "apple"
+        : type === "activities"
+          ? "activity"
+          : "curator",
   };
 }

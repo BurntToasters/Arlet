@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpToLine,
   Clipboard,
   Copy,
   Disc3,
@@ -41,6 +42,7 @@ import {
   trackRatingTarget,
 } from "../app/ratings.ts";
 import { idSource, type Track } from "../domain/music.ts";
+import { isUnplayableAlbum } from "../musickit/normalize.ts";
 import { catalogSongIdOf } from "../musickit/song-info.ts";
 import type { TrackNavigation } from "../musickit/song-navigation.ts";
 import type { Route } from "../routing/router.ts";
@@ -54,6 +56,12 @@ import {
 } from "./action-errors.ts";
 import { nameArtistLinks } from "./artist-links.ts";
 import {
+  CONTEXT_MENU_REQUEST,
+  type ContextMenuRequestDetail,
+} from "./context-menu-events.ts";
+import { closeNowPlayingLeavingFullscreen } from "./window-fullscreen.ts";
+import {
+  closestContextTarget,
   ratingTargetOf,
   type ContextKind,
   type ContextTarget,
@@ -80,6 +88,58 @@ export type MenuEntry = MenuItem | MenuSeparator;
 
 export function isSeparator(entry: MenuEntry): entry is MenuSeparator {
   return "separator" in entry;
+}
+
+// A menu is built from the row's data alone. Its element is kept here, so
+// "Play now" can press the row's own play button.
+let menuRow: HTMLElement | null = null;
+window.addEventListener(
+  "contextmenu",
+  (event) => {
+    const node = event.target instanceof Element ? event.target : null;
+    if (node?.closest(".context-menu")) return;
+    menuRow = closestContextTarget(node);
+  },
+  true,
+);
+window.addEventListener(
+  CONTEXT_MENU_REQUEST,
+  (event) => {
+    const { detail } = event as CustomEvent<ContextMenuRequestDetail>;
+    menuRow = closestContextTarget(detail?.target ?? null);
+  },
+  true,
+);
+
+/** "Play now" on the song already playing: from the start, or on if paused. */
+function replayCurrent(controller: AppController): void {
+  const { status, current } = getState().playback;
+  if (status === "loading") return;
+  if (status !== "playing") {
+    void controller.togglePlayback().catch(reportActionError);
+  } else if (!current?.isLive) {
+    void controller.seek(0).catch(reportActionError);
+  }
+}
+
+/** A page opened from a menu would otherwise stay behind Now Playing. */
+function leaveNowPlaying(): void {
+  if (getState().ui.nowPlayingOpen) void closeNowPlayingLeavingFullscreen();
+}
+
+/** Moves the song to the head of Playing Next, wherever it is by now. */
+function moveToTop(
+  controller: AppController,
+  queueIndex: number,
+  trackId: string,
+): void {
+  const { queue, queueIndex: current } = getState().playback;
+  const from =
+    queue[queueIndex]?.id === trackId
+      ? queueIndex
+      : queue.findIndex((item, at) => at > current && item.id === trackId);
+  if (from <= current + 1) return;
+  reportQueueEdit(controller.moveQueueItem(from, current + 1, trackId));
 }
 
 /** Kinds whose Apple Music web link can be copied. */
@@ -166,6 +226,7 @@ export function buildItems({
   restoreFocus: () => void;
   restoreTarget?: HTMLElement;
 }): MenuEntry[] {
+  const row = menuRow;
   const run =
     (action: () => void): (() => void) =>
     () => {
@@ -368,6 +429,29 @@ export function buildItems({
         ).catch(reportActionError);
         return;
       }
+      // "Play now" does what a click on the row does, so the queue or the list
+      // stays. Without a row it plays the one song.
+      if (row?.isConnected) {
+        // The row holds another song by now: it and the queue are left alone.
+        const held = row.dataset.contextId ?? row.dataset.contextTrackId;
+        if (held !== track.id) return;
+        const { current, stationPlaying } = getState().playback;
+        // Any row of a station's own song: a click on it could start over.
+        if (
+          row.dataset.contextCurrent !== undefined ||
+          (stationPlaying && current?.id === track.id)
+        ) {
+          replayCurrent(controller);
+          return;
+        }
+        const button = row.querySelector<HTMLButtonElement>(
+          "[data-row-play]:not(:disabled)",
+        );
+        if (button) {
+          button.click();
+          return;
+        }
+      }
       void statefulPlay(controller, track).catch(reportActionError);
     };
     const playable = target.playable !== false;
@@ -425,6 +509,16 @@ export function buildItems({
     }
     const queueIndex = target.queueIndex;
     if (queueIndex !== undefined) {
+      const { queue, queueIndex: current } = getState().playback;
+      // Not for the song already next, nor for an Autoplay song.
+      if (queueIndex > current + 1 && queue[queueIndex]?.autoplay !== true) {
+        playbackItems.push({
+          id: "move-to-top",
+          label: "Move to top",
+          icon: ArrowUpToLine,
+          action: run(() => moveToTop(controller, queueIndex, track.id)),
+        });
+      }
       playbackItems.push({
         id: "remove-from-queue",
         label: "Remove from queue",
@@ -446,13 +540,14 @@ export function buildItems({
         label: album.name ? `Go to album: ${album.name}` : "Go to album",
         icon: Disc3,
         targetId: album.id,
-        action: run(() =>
+        action: run(() => {
+          leaveNowPlaying();
           router.navigate({
             kind: "album",
             id: album.id,
             ...(album.source === "catalog" ? { source: "catalog" } : {}),
-          }),
-        ),
+          });
+        }),
       });
     }
     // The same artist can be listed twice with one source; one entry each.
@@ -477,13 +572,14 @@ export function buildItems({
         label: artist.name ? `Go to artist: ${artist.name}` : "Go to artist",
         icon: UserRound,
         targetId: artist.id,
-        action: run(() =>
+        action: run(() => {
+          leaveNowPlaying();
           router.navigate({
             kind: "artist",
             id: artist.id,
             ...(artist.source === "catalog" ? { source: "catalog" } : {}),
-          }),
-        ),
+          });
+        }),
       });
     }
   }
@@ -595,7 +691,16 @@ export function buildItems({
     });
   }
 
-  if ((target.kind === "playlist" || target.kind === "album") && target.id) {
+  // An album with nothing to stream offers no Play or Shuffle.
+  const unplayableAlbum =
+    target.kind === "album" &&
+    target.id !== undefined &&
+    isUnplayableAlbum(target.id);
+  if (
+    (target.kind === "playlist" || target.kind === "album") &&
+    target.id &&
+    !unplayableAlbum
+  ) {
     const kind = target.kind;
     const collectionId = target.id;
     const source =

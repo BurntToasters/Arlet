@@ -12,6 +12,11 @@ import {
   waitFor,
   leaveNoParkedQueue,
 } from "./e2e-helpers.js";
+import {
+  clickSignOut,
+  reloadHeld,
+  reloadWithFixtureOptions,
+} from "./e2e-account-session.js";
 
 const FIXTURE = "window.__ARLET_E2E_MUSIC__";
 const ARTIST_PATH = "/v1/catalog/us/artists/artist-views";
@@ -451,38 +456,38 @@ async function libraryArtistViewsFail(page, check) {
   }
 }
 
-// The second full-albums page fails: the first 25 stay on the page.
+// The second full-albums page fails on a refresh: the saved 30 stay.
 async function artistAlbumPageFails(page, check) {
   await fixtureCall(page, "reset");
   await home(page);
-  await fixtureCall(page, "configure", [
-    { rejectPaths: ["/view/full-albums?offset=25"] },
-  ]);
+  const thirty = `document.querySelectorAll(${q(ALBUM_CARDS)}).length === 30`;
   try {
     const ready = await openHash(
       page,
       "#/artist/library-artist-views",
-      `${heroIs("Discovery Artist")} && document.querySelectorAll(${q(ALBUM_CARDS)}).length >= 25`,
+      `${heroIs("Discovery Artist")} && ${thirty}`,
       20_000,
     );
-    // The failed page must have settled before the count is final.
+    // Its own read is over, so the refresh below is the one that fails.
+    await sleep(1500);
+    await fixtureCall(page, "configure", [
+      { rejectPaths: ["/view/full-albums?offset=25"] },
+    ]);
+    await page.evaluate(
+      `document.querySelector('button[aria-label="Refresh this page"]')?.click(); return true;`,
+    );
     const settled = await waitFor(
       page,
       `window.__ARLET_E2E_MUSIC__.snapshot().requests.some((item) => item.path.includes("/view/full-albums?offset=25") && item.error)`,
       20_000,
     );
-    // An earlier visit may have cached 30 albums; this load settles on 25.
-    const kept = await waitFor(
-      page,
-      `document.querySelectorAll(${q(ALBUM_CARDS)}).length === 25`,
-      5_000,
-    );
+    await sleep(1500);
     const count = await page.evaluate(
       `return document.querySelectorAll(${q(ALBUM_CARDS)}).length;`,
     );
     check(
-      "artist page keeps the albums it loaded when a later album page fails",
-      ready && settled && kept && count === 25,
+      "artist page keeps its saved albums when a later album page fails",
+      ready && settled && count === 30,
       { ready, settled, count, titles: (await albumTitles(page)).slice(0, 5) },
     );
   } finally {
@@ -1499,15 +1504,16 @@ async function catalogLanguage(page, check) {
       path: pathOnly(item),
       l: item.query?.l ?? null,
     }));
+    const appleList =
+      /^\/v1\/me\/(recommendations|recent|history\/heavy-rotation|music-summaries)(\/|$)/u;
     check(
-      "Home recommendations are read in that language, and other library reads carry none",
+      "Home reads Apple's own lists in that language, and library reads carry none",
       refreshed &&
         answered &&
-        sent.length > 1 &&
+        sent.some((item) => item.path.startsWith("/v1/me/recent/")) &&
+        sent.some((item) => item.path === "/v1/me/music-summaries") &&
         sent.every(
-          (item) =>
-            item.l ===
-            (item.path === "/v1/me/recommendations" ? "es-MX" : null),
+          (item) => item.l === (appleList.test(item.path) ? "es-MX" : null),
         ),
       { refreshed, answered, sent },
     );
@@ -1853,6 +1859,45 @@ async function curatorPages(page, check) {
       linkOpened,
     { linkReady, linkText, linkClicked, linkOpened },
   );
+
+  await home(page);
+  await patchMusic(
+    page,
+    `if (query?.include === "curator" && String(path).includes("/playlists/pl.discovery-apple-1")) {
+      const data = JSON.parse(JSON.stringify(response.data));
+      data.data[0].relationships = { ...data.data[0].relationships, curators: undefined, curator: { data: [{ id: "act-fixture-1", type: "activities" }] } };
+      response = { ...response, data };
+    }`,
+  );
+  try {
+    const ready = await openHash(
+      page,
+      "#/playlist/pl.discovery-apple-1?source=catalog",
+      `Boolean(document.querySelector(".library-detail-meta .curator-link"))`,
+      15_000,
+    );
+    const clicked = await page.evaluate(
+      `const link = document.querySelector(".library-detail-meta .curator-link"); if (!link) return false; link.click(); return true;`,
+    );
+    const listed = await waitFor(
+      page,
+      `location.hash === "#/activity/act-fixture-1" && document.querySelectorAll('[aria-label="Activity playlists"] .library-card').length > 0`,
+      10_000,
+    );
+    check(
+      "a playlist curated by an activity links to the activity page",
+      ready && clicked && listed,
+      {
+        ready,
+        clicked,
+        listed,
+        hash: await page.evaluate("return location.hash;"),
+      },
+    );
+  } finally {
+    await unpatchMusic(page);
+    await home(page);
+  }
 }
 
 async function homeLists(page, check) {
@@ -2128,6 +2173,17 @@ async function signedOutPages(page, check) {
     { offline },
   );
 
+  await home(page);
+  await waitFor(page, `Boolean(document.querySelector(".welcome-card"))`, 8000);
+  const welcome = await page.evaluate(
+    `return [...document.querySelectorAll(".welcome-actions button")].map((node) => node.textContent.trim());`,
+  );
+  check(
+    "the welcome offers only sign-in, not a page that asks for it",
+    sameList(welcome, ["Sign in to Apple Music"]),
+    { welcome },
+  );
+
   const signInButton = `(() => { const button = document.querySelector(".content-scroll .empty-action .primary-button"); return button ? { text: button.textContent.trim(), disabled: button.disabled } : null; })()`;
   const pending = {};
   try {
@@ -2228,6 +2284,19 @@ function patchMusic(page, body) {
     return true;`);
 }
 
+/** As patchMusic, but `body` answers or refuses before the fixture is asked. */
+function answerMusic(page, body) {
+  return page.evaluate(`
+    const api = window.MusicKit.getInstance().api;
+    const real = api.music;
+    window.__ARLET_E2E_UNPATCH__ = () => { api.music = real; };
+    api.music = async (path, query, options) => {
+      ${body}
+      return real.call(api, path, query, options);
+    };
+    return true;`);
+}
+
 const unpatchMusic = (page) =>
   page.evaluate(
     `window.__ARLET_E2E_UNPATCH__?.(); delete window.__ARLET_E2E_UNPATCH__; return true;`,
@@ -2235,8 +2304,8 @@ const unpatchMusic = (page) =>
 
 /**
  * A genre whose charts fail, and See all. Failure modes: the error replaces the
- * genre picker, so no other genre can be chosen; "Try again" and "Back to
- * Browse" leave focus on the page body; one item reads "All 1 songs are shown."
+ * genre picker, so no other genre can be chosen; "Try again" or "Back to
+ * Browse" leaves focus on the page body; one item reads "All 1 songs are shown."
  */
 async function browseGenreFailure(page, check) {
   await fixtureCall(page, "reset");
@@ -2313,7 +2382,9 @@ async function browseGenreFailure(page, check) {
       `${rows}.length === 1 && ${REFRESH_IDLE}`,
       10_000,
     );
-    await clickSelector(page, TOP_SONGS_SEE_ALL);
+    await page.evaluate(
+      `const button = document.querySelector(${q(TOP_SONGS_SEE_ALL)}); button?.focus(); button?.click(); return true;`,
+    );
     await waitFor(
       page,
       `Boolean(document.querySelector(".browse-see-all-end"))`,
@@ -2330,9 +2401,13 @@ async function browseGenreFailure(page, check) {
       `!document.querySelector(".browse-see-all-view")`,
       8000,
     );
-    const backFocus = await page.evaluate(`return ${onHeading};`);
+    const backFocus = await waitFor(
+      page,
+      `document.activeElement === document.querySelector(${q(TOP_SONGS_SEE_ALL)})`,
+      3000,
+    );
     check(
-      "See all with one song says so, and Back to Browse focuses the heading",
+      "See all with one song says so, and Back to Browse returns to See all",
       single && end === "The only top song is shown." && closed && backFocus,
       { single, end, closed, backFocus },
     );
@@ -2389,7 +2464,12 @@ async function radioShelves(page, check) {
           : station("ra.e2e-live", "E2E Live")] } };
       }
       if (String(path) === ${q(recentPath)}) {
-        response = { data: { data: [station("ra.e2e-recent", "E2E Recent")] } };
+        const described = station("ra.e2e-described", "E2E Described");
+        described.attributes.editorialNotes = { short: "<b>Night</b> shows<br>&amp; more" };
+        const broadcast = station("ra.e2e-broadcast", "E2E Broadcast");
+        broadcast.attributes.streamingRadioSubType = "Shoutcast";
+        broadcast.attributes.stationProviderName = "E2E Radio Co";
+        response = { data: { data: [station("ra.e2e-recent", "E2E Recent"), described, broadcast] } };
       }`,
     );
     const filled = await refresh(
@@ -2409,6 +2489,18 @@ async function radioShelves(page, check) {
         shelves.subtitles["E2E Personal"] === "Station" &&
         shelves.subtitles["E2E Live"] === "Live radio" &&
         shelves.subtitles["E2E Recent"] === "Station",
+      { filled, subtitles: shelves.subtitles },
+    );
+    check(
+      "a station card shows Apple's editorial text as one plain line",
+      filled && shelves.subtitles["E2E Described"] === "Night shows & more",
+      { filled, subtitles: shelves.subtitles },
+    );
+    check(
+      "a broadcast station from another provider is not offered",
+      filled &&
+        "E2E Described" in shelves.subtitles &&
+        !("E2E Broadcast" in shelves.subtitles),
       { filled, subtitles: shelves.subtitles },
     );
     check(
@@ -2870,6 +2962,93 @@ async function appleLinks(page, check) {
       results,
     );
 
+    const albumHash = (id) => `#/album/${id}?source=catalog`;
+    const forms = [
+      {
+        name: "geo host",
+        link: "https://geo.music.apple.com/us/album/fixture-album/1440857781?app=music",
+        id: "1440857781",
+      },
+      {
+        name: "old iTunes link",
+        link: "https://itunes.apple.com/us/album/fixture-album/id1440857782?uo=4",
+        id: "1440857782",
+      },
+      {
+        name: "plain http",
+        link: "http://music.apple.com/us/album/fixture-album/1440857781",
+        id: "1440857781",
+      },
+      {
+        name: "embed host",
+        link: "https://embed.music.apple.com/us/album/fixture-album/1440857782",
+        id: "1440857782",
+      },
+      {
+        name: "shared words around it",
+        link: "Listen: https://music.apple.com/us/album/fixture-album/1440857781 (Apple Music)",
+        id: "1440857781",
+      },
+    ];
+    const formResults = [];
+    for (const item of forms) {
+      await openEarlierSearch(page);
+      await putInSearch(page, item.link, "insertFromPaste");
+      const opened = await waitFor(page, at(albumHash(item.id)), 5000);
+      const back = opened && (await goBack(page));
+      formResults.push({ name: item.name, opened, back });
+    }
+    check(
+      "the other forms of an Apple Music link that Apple shares open like any other",
+      formResults.every((item) => item.opened && item.back),
+      formResults,
+    );
+
+    await openEarlierSearch(page);
+    const beforePaste = await requestCount(page);
+    await page.evaluate(
+      `const input = document.querySelector(${q(SEARCH_INPUT)}); input.focus(); input.setSelectionRange(input.value.length, input.value.length); return true;`,
+    );
+    await page.send("Input.insertText", {
+      text: "https://music.apple.com/us/album/fixture-album/1440857781",
+    });
+    const besideOpened = await waitFor(page, at(albumHash("1440857781")), 5000);
+    await sleep(700);
+    const besideSearches = sinceOf(await snapshot(page), beforePaste)
+      .filter((item) => pathOnly(item).includes("/search"))
+      .map((item) => item.path);
+    const besideBack = besideOpened && (await goBack(page));
+    check(
+      "a link pasted after other text in the box opens, and nothing is searched",
+      besideOpened && besideSearches.length === 0 && besideBack,
+      { besideOpened, besideSearches, besideBack },
+    );
+
+    await dismissToasts(page);
+    await openEarlierSearch(page);
+    await fixtureCall(page, "configure", [
+      {
+        failPaths: [{ path: "/songs/1700000099", status: 503, times: 2 }],
+      },
+    ]);
+    await putInSearch(
+      page,
+      "https://music.apple.com/us/song/fixture-song/1700000099",
+    );
+    const outage = await waitFor(
+      page,
+      toastShown("Apple Music is having a problem"),
+      8000,
+    );
+    const toasts = await textOf(page, LINK_TOAST);
+    check(
+      "a link that Apple Music could not look up says why, not that it is missing",
+      outage &&
+        !toasts.some((text) => text.includes("couldn't find the album")),
+      { outage, toasts },
+    );
+    await dismissToasts(page);
+
     // Held first: once resolved, the song's album is remembered.
     await openEarlierSearch(page);
     await fixtureCall(page, "configure", [
@@ -2928,6 +3107,39 @@ async function appleLinks(page, check) {
       { songMissing, ...missingState },
     );
 
+    // Apple answers 404 for another country's ID and names its own.
+    await answerMusic(
+      page,
+      `const route = String(path).split("?")[0];
+      const equivalent = query?.["filter[equivalents]"];
+      if (route === "/v1/catalog/us/albums/1440857791" || route === "/v1/catalog/us/songs/1700000098") {
+        throw Object.assign(new Error("404"), { status: 404 });
+      }
+      if (equivalent === "1440857791") return { data: { data: [{ id: "cat-album-1", type: "albums" }] } };
+      if (equivalent === "1700000098") return { data: { data: [{ id: "1700000001", type: "songs" }] } };`,
+    );
+    const foreign = [];
+    for (const [name, link] of [
+      ["album", "https://music.apple.com/jp/album/fixture-album/1440857791"],
+      ["song", "https://music.apple.com/jp/song/fixture-song/1700000098"],
+    ]) {
+      await dismissToasts(page);
+      await openEarlierSearch(page);
+      await putInSearch(page, link, "insertFromPaste");
+      const opened = await waitFor(page, at(albumHash("cat-album-1")), 8000);
+      foreign.push({
+        name,
+        opened,
+        hash: await page.evaluate("return location.hash;"),
+      });
+    }
+    await unpatchMusic(page);
+    check(
+      "a link from another country's store opens the matching album in this one",
+      foreign.every((item) => item.opened),
+      foreign,
+    );
+
     await dismissToasts(page);
     await openEarlierSearch(page);
     await fixtureCall(page, "configure", [
@@ -2935,7 +3147,7 @@ async function appleLinks(page, check) {
     ]);
     await fixtureCall(page, "configure", [
       {
-        rejectPaths: ["/apple-curators/976439526", "/curators/976439526"],
+        failPaths: [{ path: "curators/976439526", status: 404, times: 20 }],
       },
     ]);
     const curatorLink =
@@ -2943,8 +3155,8 @@ async function appleLinks(page, check) {
     await putInSearch(page, curatorLink);
     await sleep(300);
     await typeInto(page, SEARCH_INPUT, "discovery");
-    // Both reads are held 1.5 s each; a stale failure would report by now.
-    await sleep(3800);
+    // Each read is held 1.5 s; a stale failure would report by now.
+    await sleep(5500);
     const staleReported = await page.evaluate(
       `return ${toastShown(CANT_OPEN)};`,
     );
@@ -3273,6 +3485,848 @@ async function staleRadio(page, check) {
   }
 }
 
+const GENRE_CHIPS =
+  '[role="group"][aria-labelledby="radio-genres-heading"] .browse-chip';
+
+const waitForConnected = (page) =>
+  waitFor(
+    page,
+    `document.querySelector(".titlebar-status")?.textContent.includes("Connected") === true`,
+    30_000,
+  );
+
+/**
+ * Lists that fail or answer late during a fresh start. Failure modes: a failed
+ * genre or station read is never asked for again, or everything is read again
+ * with it; a refused language lookup is repeated before every read; Browse or
+ * Radio waits for the genre list before showing anything.
+ */
+async function optionalLists(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const rows = `document.querySelectorAll(${q(`${BROWSE_SONGS} .library-track-row`)}).length > 0`;
+  const options = `document.querySelectorAll("#browse-genre option").length`;
+  const chips = `document.querySelectorAll(${q(GENRE_CHIPS)}).length`;
+  const radioIdle = idleRefresh('button[aria-label="Refresh Radio"]');
+  const note = `Boolean(document.querySelector(".content-scroll .library-stale-note"))`;
+  const lookup = "/v1/storefronts/us";
+  const genres = "/v1/catalog/us/genres";
+  const stationGenres = "/v1/catalog/us/station-genres";
+  const recent = "/v1/me/recent/radio-stations";
+  const catalogStations = "/v1/catalog/us/stations";
+  const refusedLookup = { path: lookup, status: 429, times: 20 };
+  try {
+    await reloadWithFixtureOptions(page, { failPaths: [refusedLookup] });
+    await waitForConnected(page);
+    await fixtureCall(page, "configure", [
+      {
+        failPaths: [
+          refusedLookup,
+          { path: genres, status: 404, times: 1 },
+          { path: stationGenres, status: 404, times: 1 },
+          { path: recent, status: 404, times: 1 },
+        ],
+      },
+    ]);
+
+    const browseShown = await openHash(
+      page,
+      "#/browse",
+      `${rows} && ${REFRESH_IDLE}`,
+      20_000,
+    );
+    await sleep(500);
+    const optionsFirst = await page.evaluate(`return ${options};`);
+    await home(page);
+    let since = await requestCount(page);
+    await openHash(page, "#/browse", rows, 8000);
+    const optionsAgain = await waitFor(page, `${options} > 1`, 8000);
+    const genreReads = (await readsOf(page, since, genres)).length;
+
+    const radioShown = await openHash(
+      page,
+      "#/radio",
+      `${note} && ${radioIdle}`,
+      20_000,
+    );
+    const chipsFirst = await page.evaluate(`return ${chips};`);
+    await home(page);
+    since = await requestCount(page);
+    await openHash(page, "#/radio", radioIdle, 8000);
+    const filled = await waitFor(page, `${chips} > 0 && !${note}`, 8000);
+    const again = {
+      recent: (await readsOf(page, since, recent)).length,
+      genres: (await readsOf(page, since, stationGenres)).length,
+      stations: (await readsOf(page, since, catalogStations)).length,
+    };
+    check(
+      "a genre list or station shelf that failed is asked for again on the next visit, and only that",
+      browseShown &&
+        optionsFirst === 1 &&
+        optionsAgain &&
+        genreReads === 1 &&
+        radioShown &&
+        chipsFirst === 0 &&
+        filled &&
+        again.recent === 1 &&
+        again.genres === 1 &&
+        again.stations === 0,
+      {
+        browseShown,
+        optionsFirst,
+        optionsAgain,
+        genreReads,
+        radioShown,
+        chipsFirst,
+        filled,
+        again,
+      },
+    );
+    const lookups = (await snapshot(page)).requests.filter(
+      (item) => pathOnly(item) === lookup,
+    ).length;
+    check(
+      "a refused language lookup is left alone instead of holding up every read",
+      lookups === 1,
+      { lookups },
+    );
+
+    await reloadWithFixtureOptions(page, {
+      delayPaths: [genres, stationGenres],
+      delayMs: 8000,
+    });
+    await waitForConnected(page);
+    const browseEarly = await openHash(page, "#/browse", rows, 4000);
+    await page.evaluate(`location.hash = "#/radio"; return true;`);
+    // Time for the page to start its reads.
+    await sleep(300);
+    const radioEarly = await waitFor(
+      page,
+      `${radioIdle} && !document.querySelector(".content-scroll .skeleton-status")`,
+      3700,
+    );
+    check(
+      "Browse and Radio show their lists without waiting for the genre names",
+      browseEarly && radioEarly,
+      { browseEarly, radioEarly },
+    );
+  } finally {
+    await fixtureCall(page, "reset");
+    await home(page);
+    await leaveNoParkedQueue(page);
+  }
+}
+
+const termOf = (item) =>
+  String(
+    item.query?.term ??
+      new URLSearchParams(String(item.path).split("?")[1]).get("term"),
+  );
+
+/**
+ * Searches Apple refuses or that a newer term replaced. Failure modes: the old
+ * term is still retried; a refusal shows a bare status; a term of any length
+ * is sent.
+ */
+async function searchReads(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const search = "/v1/catalog/us/search";
+  const panel = `document.querySelector("#search-source-panel")?.textContent`;
+  try {
+    await openHash(
+      page,
+      "#/search",
+      `Boolean(document.querySelector("#search-source-tab-catalog"))`,
+      15_000,
+    );
+    await page.evaluate(
+      `document.querySelector("#search-source-tab-catalog")?.click(); return true;`,
+    );
+
+    await fixtureCall(page, "configure", [
+      { failPaths: [{ path: search, status: 429, retryAfter: 3, times: 10 }] },
+    ]);
+    let since = await requestCount(page);
+    await typeInto(page, SEARCH_INPUT, "abortfirst");
+    const asked = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === ${q(search)} && item.status === 429)`,
+      8000,
+    );
+    await fixtureCall(page, "configure", [{ failPaths: [] }]);
+    await typeInto(page, SEARCH_INPUT, "discovery");
+    const second = await waitFor(
+      page,
+      `${panel}?.includes("Discovery Search Song 1") === true`,
+      10_000,
+    );
+    // Past the pause before the old term's retry.
+    await sleep(3500);
+    const oldReads = (await readsOf(page, since, search)).filter(
+      (item) => termOf(item) === "abortfirst",
+    ).length;
+    check(
+      "a search replaced by a newer term is not retried",
+      asked && second && oldReads === 1,
+      { asked, second, oldReads },
+    );
+
+    await fixtureCall(page, "configure", [
+      { failPaths: [{ path: search, status: 400, times: 10 }] },
+    ]);
+    since = await requestCount(page);
+    await typeInto(page, SEARCH_INPUT, "refused term");
+    const worded = await waitFor(
+      page,
+      `${panel}?.includes("Apple Music couldn't answer this request.") === true`,
+      10_000,
+    );
+    const limit = await page.evaluate(
+      `return document.querySelector(${q(SEARCH_INPUT)})?.maxLength ?? null;`,
+    );
+    check(
+      "a refused search says so in words, and the box limits the length of a term",
+      worded && limit === 1000,
+      {
+        worded,
+        limit,
+        panel: await page.evaluate(`return ${panel} ?? null;`),
+      },
+    );
+  } finally {
+    await fixtureCall(page, "reset");
+    await home(page);
+  }
+}
+
+/**
+ * What Apple sends that a card must not offer. Failure modes: an album with
+ * nothing to stream offers Play; a second Recently Played shelf shows up.
+ */
+async function withheldContent(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  const cards = `document.querySelectorAll('section[aria-labelledby="browse-albums-heading"] .card-shell')`;
+  try {
+    await openHash(page, "#/browse", `${cards}.length > 1`, 15_000);
+    await waitFor(page, REFRESH_IDLE, 10_000);
+    await patchMusic(
+      page,
+      `if (String(path).endsWith("/charts")) {
+        const data = JSON.parse(JSON.stringify(response.data));
+        const album = data.results.albums[0].data[0];
+        delete album.attributes.playParams;
+        delete album.attributes.playable;
+        album.attributes.name = "E2E Unreleased Album";
+        response = { ...response, data };
+      }`,
+    );
+    await clickSelector(page, REFRESH_BUTTON);
+    const patched = await waitFor(
+      page,
+      `${cards}[0]?.textContent.includes("E2E Unreleased Album") === true && ${REFRESH_IDLE}`,
+      10_000,
+    );
+    const offered = await page.evaluate(`
+      const [first, second] = ${cards};
+      return {
+        first: Boolean(first?.querySelector(".card-action-play")),
+        second: Boolean(second?.querySelector(".card-action-play")),
+      };`);
+    await page.evaluate(
+      `${cards}[0]?.querySelector(".card-action-more")?.click(); return true;`,
+    );
+    await waitFor(
+      page,
+      `Boolean(document.querySelector(".context-menu [data-menu-item]"))`,
+      5000,
+    );
+    const menu = await page.evaluate(
+      `return [...document.querySelectorAll(".context-menu [data-menu-item]")].map((node) => node.getAttribute("data-menu-item"));`,
+    );
+    await page.evaluate(
+      `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true;`,
+    );
+    check(
+      "an album with nothing to stream offers no Play or Shuffle",
+      patched &&
+        offered.first === false &&
+        offered.second === true &&
+        menu.length > 0 &&
+        !menu.includes("play-now") &&
+        !menu.includes("shuffle-collection"),
+      { patched, offered, menu },
+    );
+    await unpatchMusic(page);
+    await clickSelector(page, REFRESH_BUTTON);
+    await waitFor(page, REFRESH_IDLE, 10_000);
+
+    await openHash(page, "#/home", `Boolean(${sectionFor("Recently Played")})`);
+    const refresh = 'button[aria-label="Refresh Home"]';
+    await waitFor(page, idleRefresh(refresh), 15_000);
+    await fixtureCall(page, "configure", [
+      { recentlyPlayedRecommendation: true },
+    ]);
+    const since = await requestCount(page);
+    await clickSelector(page, refresh);
+    const read = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === "/v1/me/recommendations" && item.completedAt !== undefined)`,
+      15_000,
+    );
+    await waitFor(page, idleRefresh(refresh), 15_000);
+    await sleep(500);
+    const groups = await textOf(page, ".home-recommendation-group h3");
+    check(
+      "a recently played recommendation group does not add a second shelf",
+      read &&
+        groups.includes("Discovery Albums") &&
+        !groups.includes("Recently Played"),
+      { read, groups },
+    );
+  } finally {
+    await unpatchMusic(page);
+    await fixtureCall(page, "reset");
+    await home(page);
+  }
+}
+
+/**
+ * A search sent while Apple Music is starting. Failure modes: the page shows
+ * an error and never searches once it can.
+ */
+async function searchBeforeStart(page, check) {
+  await fixtureCall(page, "reset");
+  try {
+    // The address is kept over the reload, so the search is sent at launch.
+    await openHash(page, "#/search?q=discovery", "true");
+    await reloadWithFixtureOptions(page, { startDelayMs: 5000 });
+    const starting = await page.evaluate(
+      "return !window.MusicKit.getInstance();",
+    );
+    const results = await waitFor(
+      page,
+      `document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
+      20_000,
+    );
+    check(
+      "a search sent while Apple Music is starting runs once it is ready",
+      starting && results,
+      {
+        starting,
+        results,
+        page: await page.evaluate(
+          `return document.querySelector(".content-scroll")?.textContent.slice(0, 200) ?? null;`,
+        ),
+      },
+    );
+  } finally {
+    await waitForConnected(page);
+    await fixtureCall(page, "reset");
+    await home(page);
+    await leaveNoParkedQueue(page);
+  }
+}
+
+/**
+ * A search typed before sign-in. Failure modes: after sign-in the term stays
+ * in the box over a page with no results.
+ */
+async function searchThenSignIn(page, check) {
+  await fixtureCall(page, "reset");
+  await home(page);
+  try {
+    const signedOut = await clickSignOut(page);
+    const asks = `[...document.querySelectorAll(".content-scroll h2")].some((node) => node.textContent === "Sign in to search Apple Music")`;
+    await openHash(page, "#/search", asks, 15_000);
+    await typeInto(page, SEARCH_INPUT, "discovery");
+    // Past the typing delay, so the search has already been sent once.
+    await sleep(1000);
+    const clicked = await clickByText(
+      page,
+      ".content-scroll .empty-action button",
+      "Sign in",
+    );
+    const results = await waitFor(
+      page,
+      `document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
+      15_000,
+    );
+    check(
+      "a term typed before sign-in is searched once Apple Music can be asked",
+      signedOut && clicked && results,
+      {
+        signedOut,
+        clicked,
+        results,
+        value: await searchValue(page),
+      },
+    );
+  } finally {
+    const restored = await restoreSignedIn(page);
+    if (!restored.signedIn) {
+      check("search sign-in ends signed in", false, restored);
+    }
+    await home(page);
+  }
+}
+
+/**
+ * Browse: menus, "See all" and its cards. Failure modes: a song queued from a
+ * row's menu arrives without album, artwork or length; the shelves touch; a
+ * playlist card hides its curator and says "Apple Music" twice; an explicit
+ * album looks like its clean edition; a card is read twice; Back from something
+ * opened in "See all" loses the list or the card; Back from the list leaves
+ * Browse; a genre change or a reload keeps or loses the list wrongly.
+ */
+async function browseViews(page, check) {
+  await fixtureCall(page, "reset");
+  // A song stays playing, so "Play next" adds to a queue.
+  await leaveNoParkedQueue(page, { reset: false });
+  await home(page);
+  const seeAllAlbums = `document.querySelector('button[aria-label="See all top albums"]')`;
+  const listCard = `document.querySelector(".browse-see-all-view .home-discovery-card")`;
+  const listOpen = `location.hash === "#/browse?all=albums" && Boolean(${listCard})`;
+  const front = `location.hash === "#/browse" && !document.querySelector(".browse-see-all-view") && Boolean(${seeAllAlbums})`;
+  try {
+    await patchMusic(
+      page,
+      `if (String(path).endsWith("/charts") && response.data?.results) {
+        const data = JSON.parse(JSON.stringify(response.data));
+        for (const song of data.results.songs?.[0]?.data ?? []) {
+          song.attributes.artwork = { url: "https://is1-ssl.mzstatic.com/image/thumb/Music/e2e/chart/{w}x{h}bb.jpg", width: 300, height: 300 };
+        }
+        const album = data.results.albums?.[0]?.data?.[0];
+        if (album) album.attributes.contentRating = "explicit";
+        const playlist = data.results.playlists?.[0]?.data?.[0];
+        if (playlist) playlist.attributes.curatorName = "E2E Curator";
+        response = { ...response, data };
+      }`,
+    );
+    await openHash(page, "#/browse", `Boolean(${seeAllAlbums})`, 15_000);
+    await waitFor(page, REFRESH_IDLE, 10_000);
+    await clickSelector(page, REFRESH_BUTTON);
+    const patched = await waitFor(
+      page,
+      `${REFRESH_IDLE} && document.body.textContent.includes("E2E Curator")`,
+      10_000,
+    );
+
+    const gaps = await page.evaluate(`
+      const sections = [...document.querySelectorAll(".content-scroll .home-feed-section")];
+      return sections.slice(1).map((section, index) => Math.round(section.getBoundingClientRect().top - sections[index].getBoundingClientRect().bottom));`);
+    check(
+      "Browse leaves space between its shelves",
+      patched && gaps.length >= 4 && gaps.every((gap) => gap >= 20),
+      { patched, gaps },
+    );
+
+    const cards = await page.evaluate(`
+      const inShelf = (id) => [...document.querySelectorAll('section[aria-labelledby="' + id + '"] .home-discovery-card')];
+      return {
+        playlists: inShelf("browse-playlists-heading").map((card) => ({
+          byline: card.querySelector("small")?.textContent ?? null,
+          source: card.textContent.split("Apple Music").length - 1,
+        })),
+        explicit: inShelf("browse-albums-heading").map((card) => card.querySelectorAll('.explicit-badge[aria-label="Explicit"]').length),
+        readTwice: [...document.querySelectorAll(".content-scroll .home-discovery-card")].filter((card) => card.querySelector('img:not([alt=""]), [role="img"][aria-label$=" artwork"]')).length,
+      };`);
+    check(
+      "a Browse playlist card names its curator, and Apple Music at most once",
+      cards.playlists.length > 0 &&
+        cards.playlists[0].byline === "E2E Curator" &&
+        cards.playlists.every((card) => card.source <= 1),
+      cards.playlists,
+    );
+    check(
+      "an explicit album card is marked, and only that one",
+      cards.explicit.length === 3 && cards.explicit.join() === "1,0,0",
+      cards.explicit,
+    );
+    check(
+      "the artwork in a Browse card is not read beside its title",
+      cards.playlists.length > 0 && cards.readTwice === 0,
+      { readTwice: cards.readTwice },
+    );
+
+    const mark = (await snapshot(page)).transitions.length;
+    await page.evaluate(
+      `window.__ARLET_E2E_CAPTURE_CONTEXT_PLAY_NEXT__ = true;
+       document.querySelectorAll(${q(`${BROWSE_SONGS} .song-row-more`)})[2]?.click(); return true;`,
+    );
+    const playNext = `document.querySelector('.context-menu [data-menu-item="play-next"]:not(:disabled)')`;
+    await waitFor(page, playNext, 5000);
+    await page.evaluate(`${playNext}?.click(); return true;`);
+    await waitFor(
+      page,
+      `${FIXTURE}.snapshot().transitions.slice(${mark}).some((item) => item.type === "playNext")`,
+      8000,
+    );
+    const queued = (await snapshot(page)).transitions
+      .slice(mark)
+      .find((item) => item.type === "playNext");
+    const attributes = queued?.options?.items?.[0]?.attributes ?? {};
+    check(
+      "a Browse song queued from its menu keeps its album, artwork and length",
+      attributes.albumName === "Chart Song Album" &&
+        attributes.durationInMillis === 200_000 &&
+        String(attributes.artwork?.url).includes("/e2e/chart/"),
+      { queued: queued?.ids, attributes },
+    );
+
+    await page.evaluate(
+      `const button = ${seeAllAlbums}; button?.focus(); button?.click(); return true;`,
+    );
+    const listed = await waitFor(page, listOpen, 8000);
+    await page.evaluate(
+      `const card = ${listCard}; card?.focus(); card?.click(); return true;`,
+    );
+    const opened = await waitFor(
+      page,
+      `location.hash.startsWith("#/album/chart-album-1")`,
+      8000,
+    );
+    await page.evaluate("history.back(); return true;");
+    const listBack = await waitFor(
+      page,
+      `${listOpen} && document.activeElement === ${listCard}`,
+      8000,
+    );
+    await page.evaluate("history.back(); return true;");
+    const frontBack = await waitFor(
+      page,
+      `${front} && document.activeElement === ${seeAllAlbums}`,
+      8000,
+    );
+    check(
+      "Back returns from an album to the See all list, and from the list to Browse",
+      listed && opened && listBack && frontBack,
+      { listed, opened, listBack, frontBack },
+    );
+
+    await clickSelector(page, 'button[aria-label="See all top albums"]');
+    const again = await waitFor(page, listOpen, 8000);
+    await setSelect(page, "#browse-genre", "14");
+    const dropped = await waitFor(
+      page,
+      `${front} && document.body.textContent.includes("Pop Album 1")`,
+      10_000,
+    );
+    check("choosing a genre closes See all", again && dropped, {
+      again,
+      dropped,
+      hash: await page.evaluate("return location.hash;"),
+    });
+    await setSelect(page, "#browse-genre", "");
+    await waitFor(page, REFRESH_IDLE, 10_000);
+  } finally {
+    await unpatchMusic(page);
+  }
+
+  await openHash(page, "#/browse?all=albums", listOpen, 8000);
+  await reloadWithFixtureOptions(page, {});
+  const kept = await waitFor(page, listOpen, 20_000);
+  check("a reload under See all stays there", kept, {
+    hash: await page.evaluate("return location.hash;"),
+  });
+  await fixtureCall(page, "reset");
+  await home(page);
+}
+
+/**
+ * Home as it arrives and as it ages. Failure modes: nothing shows until the
+ * slowest read answers; a first load with one failed shelf claims saved data;
+ * a failed shelf is not asked for again; a window left open keeps old lists.
+ */
+async function homeArrival(page, check) {
+  const recentPath = "/v1/me/recent/played";
+  const heavyPath = "/v1/me/history/heavy-rotation";
+  const replayPath = "/v1/me/music-summaries";
+  const cardsIn = (title) =>
+    `Boolean(${sectionFor(title)}?.querySelector(".home-discovery-card"))`;
+  const answered = (path) =>
+    `${FIXTURE}.snapshot().requests.some((item) => item.path.split("?")[0] === ${q(path)} && item.completedAt !== undefined)`;
+  await home(page);
+  try {
+    await reloadWithFixtureOptions(page, {
+      delayPaths: [heavyPath, replayPath],
+      delayMs: 8000,
+    });
+    const early = await waitFor(
+      page,
+      `${cardsIn("Recently Played")} && !(${answered(heavyPath)}) && !(${answered(replayPath)}) && Boolean(${sectionFor("Heavy Rotation")}?.querySelector(".skeleton-status"))`,
+      15_000,
+    );
+    const late = await waitFor(
+      page,
+      `${cardsIn("Heavy Rotation")} && Boolean(document.querySelector('[data-shelf="replay-songs"]'))`,
+      20_000,
+    );
+    check(
+      "each Home shelf shows when its own read ends, without waiting for Replay",
+      early && late,
+      { early, late },
+    );
+
+    await reloadWithFixtureOptions(page, { rejectPaths: [recentPath] });
+    const failed = await waitFor(
+      page,
+      `Boolean(${sectionFor("Recently Played")}?.querySelector(".home-section-error")) && ${cardsIn("Heavy Rotation")}`,
+      15_000,
+    );
+    await sleep(500);
+    const claims = await page.evaluate(
+      `return [...document.querySelectorAll(".home-section-stale")].map((node) => node.textContent.trim());`,
+    );
+    check(
+      "a first load with one failed shelf shows its error and claims no saved data",
+      failed && claims.length === 0,
+      { failed, claims },
+    );
+
+    await fixtureCall(page, "configure", [{ rejectPaths: [] }]);
+    let since = await requestCount(page);
+    await openHash(page, "#/radio", `location.hash === "#/radio"`, 5000);
+    await sleep(300);
+    await home(page);
+    const retried = await waitFor(page, cardsIn("Recently Played"), 10_000);
+    const reads = (await readsOf(page, since, recentPath)).length;
+    check(
+      "a failed Home shelf is asked for again on the next visit",
+      retried && reads > 0,
+      { retried, reads },
+    );
+
+    // A shelf that keeps failing is not read again on every return.
+    await reloadWithFixtureOptions(page, { rejectPaths: [heavyPath] });
+    const broken = await waitFor(
+      page,
+      `Boolean(${sectionFor("Heavy Rotation")}?.querySelector(".home-section-error")) && ${cardsIn("Recently Played")}`,
+      15_000,
+    );
+    await sleep(500);
+    since = await requestCount(page);
+    await page.evaluate(
+      `window.dispatchEvent(new Event("focus")); return true;`,
+    );
+    await sleep(500);
+    const soon = (await readsOf(page, since, heavyPath)).length;
+    await setClockAhead(page, 2);
+    await page.evaluate(
+      `window.dispatchEvent(new Event("focus")); return true;`,
+    );
+    const later = await waitFor(
+      page,
+      `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === ${q(heavyPath)})`,
+      8000,
+    );
+    check(
+      "a failing Home shelf is not read again within a minute of a window return",
+      broken && soon === 0 && later,
+      { broken, soon, later },
+    );
+    await setClockAhead(page, 0);
+    await reloadWithFixtureOptions(page, {});
+
+    // The window comes back after 16 minutes on each page.
+    const returns = {};
+    const focusWindow = `window.dispatchEvent(new Event("focus")); return true;`;
+    for (const [name, hash, path, ready] of [
+      ["home", "#/home", "/v1/me/recommendations", cardsIn("Recently Played")],
+      [
+        "browse",
+        "#/browse",
+        "/v1/catalog/us/charts",
+        `document.querySelectorAll(${q(`${BROWSE_SONGS} .library-track-row`)}).length > 0 && ${REFRESH_IDLE}`,
+      ],
+      [
+        "radio",
+        "#/radio",
+        "/v1/me/recent/radio-stations",
+        `Boolean(document.querySelector(".radio-feed .home-discovery-card")) && ${idleRefresh('button[aria-label="Refresh Radio"]')}`,
+      ],
+    ]) {
+      const opened = await openHash(page, hash, ready, 15_000);
+      await sleep(500);
+      await setClockAhead(page, 16);
+      since = await requestCount(page);
+      await page.evaluate(focusWindow);
+      await sleep(50);
+      const kept = await page.evaluate(
+        `return !document.querySelector(".content-scroll .skeleton-status");`,
+      );
+      await waitFor(
+        page,
+        `${FIXTURE}.snapshot().requests.slice(${since}).some((item) => item.path.split("?")[0] === ${q(path)} && item.completedAt !== undefined)`,
+        8000,
+      );
+      // A second return finds the page fresh.
+      await page.evaluate(focusWindow);
+      await sleep(500);
+      returns[name] = {
+        opened,
+        kept,
+        reads: (await readsOf(page, since, path)).length,
+      };
+      await setClockAhead(page, 0);
+    }
+    check(
+      "Home, Browse and Radio read again when an old window gets focus",
+      Object.values(returns).every(
+        (item) => item.opened && item.kept && item.reads === 1,
+      ),
+      returns,
+    );
+  } finally {
+    await setClockAhead(page, 0);
+    await fixtureCall(page, "reset");
+    await home(page);
+  }
+}
+
+/**
+ * Cards in Library and Search. Failure modes: no mark, so an explicit and a
+ * clean edition look the same; a live station's tile hides its description.
+ */
+async function markedCards(page, check) {
+  await fixtureCall(page, "reset");
+  await fixtureCall(page, "configure", [{ librarySize: 6 }]);
+  await home(page);
+  // The titles carrying a mark, and the one the patch made explicit.
+  const marksIn = (scope, list) =>
+    page.evaluate(
+      `return {
+        explicit: window.__ARLET_E2E_MARKED__?.[${q(list)}] ?? null,
+        marked: [...document.querySelectorAll(${q(scope)})]
+          .filter((card) => card.querySelector('.explicit-badge[aria-label="Explicit"]'))
+          .map((card) => card.querySelector("strong")?.textContent ?? null),
+      };`,
+    );
+  try {
+    await patchMusic(
+      page,
+      `const route = String(path).split("?")[0];
+      const list = route === "/v1/me/library/albums"
+        ? "library"
+        : route.endsWith("/search") && response.data?.results?.albums
+          ? "search"
+          : null;
+      if (list) {
+        const data = JSON.parse(JSON.stringify(response.data));
+        const albums = list === "library" ? data.data : data.results.albums.data;
+        albums.forEach((album, index) => {
+          if (index === 0) album.attributes.contentRating = "explicit";
+          else delete album.attributes.contentRating;
+        });
+        const marked = (window.__ARLET_E2E_MARKED__ ??= {});
+        marked[list] = albums[0]?.attributes.name;
+        const station = data.results?.stations?.data[0];
+        if (station) {
+          station.attributes.isLive = true;
+          station.attributes.editorialNotes = { short: "Marked station text" };
+          marked.station = station.attributes.name;
+        }
+        response = { ...response, data };
+      }`,
+    );
+    const libraryCards =
+      '.content-scroll section[aria-label="Albums"] .library-card';
+    const refresh = `document.querySelector('button[aria-label="Refresh library"]:not(:disabled):not([aria-disabled="true"])')`;
+    await openHash(page, "#/library/albums", `Boolean(${refresh})`, 15_000);
+    await page.evaluate(`${refresh}?.click(); return true;`);
+    await waitFor(
+      page,
+      `Boolean(document.querySelector(${q(`${libraryCards} .explicit-badge`)}))`,
+      10_000,
+    );
+    const library = await marksIn(libraryCards, "library");
+    const searchCards =
+      'section[aria-labelledby="search-albums-heading"] .home-discovery-card';
+    await openHash(
+      page,
+      "#/search?q=explicit%20mark",
+      `Boolean(document.querySelector(${q(searchCards)}))`,
+      15_000,
+    );
+    const search = await marksIn(searchCards, "search");
+    const station = await page.evaluate(`
+      const name = window.__ARLET_E2E_MARKED__?.station;
+      const tile = [...document.querySelectorAll('section[aria-labelledby="search-stations-heading"] .search-tile')]
+        .find((node) => node.querySelector("strong")?.textContent === name);
+      const line = tile?.querySelector("small:not(.search-tile-kind)");
+      return {
+        name: name ?? null,
+        kind: tile?.querySelector(".search-tile-kind")?.textContent ?? null,
+        text: line?.textContent ?? null,
+        oneLine: line ? getComputedStyle(line).whiteSpace === "nowrap" : false,
+      };
+    `);
+    check(
+      "a live station's search tile shows its description on one line",
+      station.kind === "Live radio" &&
+        station.text === "Marked station text" &&
+        station.oneLine,
+      station,
+    );
+    const onlyThat = ({ explicit, marked }) =>
+      explicit !== null && sameList(marked, [explicit]);
+    check(
+      "explicit albums are marked in Library and Search too",
+      onlyThat(library) && onlyThat(search),
+      { library, search },
+    );
+  } finally {
+    await unpatchMusic(page);
+    await fixtureCall(page, "reset");
+    // The patched list is replaced by the fixture's own.
+    await openHash(page, "#/library/albums", "true", 2000);
+    await page.evaluate(
+      `delete window.__ARLET_E2E_MARKED__; document.querySelector('button[aria-label="Refresh library"]')?.click(); return true;`,
+    );
+    await sleep(1000);
+    await home(page);
+  }
+}
+
+/**
+ * Cards of the saved library while MusicKit starts. Failure modes: their Play
+ * buttons are offered and can only answer "still starting".
+ */
+async function savedCards(page, check) {
+  const options = { librarySize: 6 };
+  const cards = `document.querySelectorAll('.content-scroll section[aria-label="Albums"] .library-card')`;
+  const plays = `document.querySelectorAll('.content-scroll section[aria-label="Albums"] .card-action-play')`;
+  const connected = `document.querySelector(".titlebar-status")?.textContent.includes("Connected")`;
+  try {
+    await fixtureCall(page, "configure", [options]);
+    const refresh = `document.querySelector('button[aria-label="Refresh library"]:not(:disabled):not([aria-disabled="true"])')`;
+    await openHash(page, "#/library/albums", `Boolean(${refresh})`, 15_000);
+    await page.evaluate(`${refresh}?.click(); return true;`);
+    const filled = await waitFor(page, `${cards}.length === 6`, 15_000);
+    await sleep(1000);
+    await home(page);
+    const held = await reloadHeld(page, options);
+    await page.evaluate(`location.hash = "#/library/albums"; return true;`);
+    const shown = await waitFor(page, `${cards}.length === 6`, 8000);
+    const offered = await page.evaluate(`return ${plays}.length;`);
+    await page.evaluate("window.__ARLET_E2E_START__?.run(); return true;");
+    const unlocked = await waitFor(
+      page,
+      `${connected} && ${plays}.length === 6`,
+      20_000,
+    );
+    check(
+      "saved library cards offer Play only once MusicKit is ready",
+      filled && held && shown && offered === 0 && unlocked,
+      { filled, held, shown, offered, unlocked },
+    );
+  } finally {
+    await reloadWithFixtureOptions(page, {});
+    await home(page);
+  }
+}
+
 /** Runs the Apple Music discovery checks. Called with `{ page, check, dataDir }`. */
 export async function runDiscovery({ page, check, dataDir }) {
   await leaveNoParkedQueue(page);
@@ -3316,11 +4370,25 @@ export async function runDiscovery({ page, check, dataDir }) {
   await group(check, "browse genre failure", () =>
     browseGenreFailure(page, check),
   );
+  await group(check, "browse views", () => browseViews(page, check));
+  await group(check, "marked cards", () => markedCards(page, check));
   await group(check, "radio shelves", () => radioShelves(page, check));
   await group(check, "apple music links", () => appleLinks(page, check));
   await group(check, "stale browse", () => staleBrowse(page, check));
   await group(check, "stale radio", () => staleRadio(page, check));
   await group(check, "offline start", () => offlineStart(page, check));
+  await group(check, "search reads", () => searchReads(page, check));
+  await group(check, "withheld content", () => withheldContent(page, check));
+  // Reloads the app, so no list is kept from an earlier check.
+  await group(check, "optional lists", () => optionalLists(page, check));
+  await group(check, "home arrival", () => homeArrival(page, check));
+  await group(check, "saved library cards", () => savedCards(page, check));
+  await group(check, "search before start", () =>
+    searchBeforeStart(page, check),
+  );
+  await group(check, "search then sign in", () =>
+    searchThenSignIn(page, check),
+  );
   // Last: it signs out, and restores the account in its finally block.
   await group(check, "external sign-out", () => externalSignOut(page, check));
 }

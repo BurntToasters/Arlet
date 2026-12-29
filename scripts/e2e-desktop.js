@@ -762,6 +762,137 @@ async function checkBrowserKeys(page, check) {
   });
 }
 
+const BAR_TITLE = `document.querySelector(".player-bar .player-track-copy strong")?.textContent`;
+const BAR_BUTTON = `document.querySelector(".player-bar .play-button")?.getAttribute("aria-label")`;
+const transitionsFrom = (page, mark) =>
+  page.evaluate(
+    `return window.__ARLET_E2E_MUSIC__.snapshot().transitions.slice(${mark}).map((t) => t.type);`,
+  );
+
+/**
+ * Failure modes: Repeat One's stop and replay eats the pause, so End of song
+ * never stops the music; choosing another song pauses that song at once.
+ */
+async function checkSleepTimerFollowsTheUser(page, check) {
+  await startPlayback(page, ["song-a", "song-c"]);
+  await page.evaluate(`
+    window.MusicKit.getInstance().repeatMode = window.MusicKit.PlayerRepeatMode.one;
+    window.__ARLET_E2E_MUSIC__.configure({ replayDelayMs: 300 });
+    return true;`);
+  await waitFor(
+    page,
+    `document.querySelector('.player-bar button[aria-label="Repeat one"]')`,
+  );
+  await chooseSleepOption(page, "End of song");
+  await sleepLabelShown(page, "End of song");
+  let mark = (await transitionTypes(page)).length;
+  await page.evaluate(
+    "window.__ARLET_E2E_MUSIC__.finishCurrentTrack(); return true;",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const repeatPaused = await waitFor(page, `${BAR_BUTTON} === "Play"`, 3000);
+  const repeatTypes = await transitionsFrom(page, mark);
+  check(
+    "end of song stops a Repeat One song instead of its replay",
+    repeatPaused && repeatTypes.includes("pause"),
+    { repeatPaused, repeatTypes },
+  );
+  await page.evaluate(`
+    window.MusicKit.getInstance().repeatMode = window.MusicKit.PlayerRepeatMode.none;
+    window.__ARLET_E2E_MUSIC__.configure({ replayDelayMs: 0 });
+    return true;`);
+
+  await startPlayback(page, ["song-a", "song-c", "song-e"]);
+  await chooseSleepOption(page, "End of song");
+  await sleepLabelShown(page, "End of song");
+  const first = await page.evaluate(`return ${BAR_TITLE};`);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await page.evaluate(
+    `document.querySelector('.player-bar button[aria-label="Next song"]')?.click(); return true;`,
+  );
+  const moved = await waitFor(
+    page,
+    `${BAR_TITLE} !== ${JSON.stringify(first)}`,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  const stillPlaying = await page.evaluate(`return ${BAR_BUTTON};`);
+  const stillArmed = await sleepLabelShown(page, "End of song");
+  mark = (await transitionTypes(page)).length;
+  await page.evaluate(
+    "window.__ARLET_E2E_MUSIC__.finishCurrentTrack(); return true;",
+  );
+  const pausedAfter = await waitFor(page, `${BAR_BUTTON} === "Play"`, 3000);
+  check(
+    "end of song moves to the song the user skips to",
+    moved && stillPlaying === "Pause" && stillArmed && pausedAfter,
+    {
+      moved,
+      stillPlaying,
+      stillArmed,
+      pausedAfter,
+      types: await transitionsFrom(page, mark),
+    },
+  );
+}
+
+/** Failure modes: Arlet ignores the song Autoplay adds, or plays on when off. */
+async function checkAutoplayContinues(page, check) {
+  const read = () =>
+    page.evaluate(`
+      const snapshot = window.__ARLET_E2E_MUSIC__.snapshot();
+      return {
+        added: snapshot.queue.items[snapshot.queue.index]?.title ?? null,
+        shown: ${BAR_TITLE} ?? null,
+        button: ${BAR_BUTTON} ?? null,
+        types: snapshot.transitions.slice(-6).map((t) => t.type),
+      };`);
+  const finish = () =>
+    page.evaluate(
+      "window.__ARLET_E2E_MUSIC__.finishWithAutoplay(); return true;",
+    );
+  await startPlayback(page, ["song-c"]);
+  const before = await page.evaluate(`return ${BAR_TITLE};`);
+  await finish();
+  const continued = await waitFor(
+    page,
+    `${BAR_TITLE} !== ${JSON.stringify(before)} && ${BAR_BUTTON} === "Pause"`,
+    3000,
+  );
+  const on = await read();
+  check(
+    "autoplay continues past the queue end when enabled",
+    continued && on.shown === on.added && on.types.includes("finishAutoplay"),
+    on,
+  );
+
+  const setAutoplay = async (wanted) => {
+    await openSettings(page);
+    await page.evaluate(`
+      const input = [...document.querySelectorAll("label")]
+        .find((node) => node.textContent.includes("Autoplay"))
+        ?.querySelector("input[type=checkbox]");
+      if (input && input.checked !== ${wanted}) input.click();
+      return true;`);
+    return waitFor(
+      page,
+      `window.MusicKit.getInstance().autoplayEnabled === ${wanted}`,
+    );
+  };
+  const turnedOff = await setAutoplay(false);
+  await startPlayback(page, ["song-c"]);
+  const mark = (await transitionTypes(page)).length;
+  await finish();
+  const ended = await waitFor(page, `${BAR_BUTTON} === "Play"`, 3000);
+  const types = await transitionsFrom(page, mark);
+  check(
+    "with autoplay off, playback ends at the end of the queue",
+    turnedOff && ended && !types.includes("finishAutoplay"),
+    { turnedOff, ended, types },
+  );
+  await setAutoplay(true);
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+}
+
 export async function runDesktop({ page, check }) {
   try {
     await leaveNoParkedQueue(page);
@@ -867,17 +998,8 @@ export async function runDesktop({ page, check }) {
       { queueEndCleared },
     );
 
-    // Autoplay keeps playback going past the queue end when it is enabled.
-    await startPlayback(page, ["song-c"]);
-    await page.evaluate(
-      "window.__ARLET_E2E_MUSIC__.finishWithAutoplay(); return true;",
-    );
-    const continued = await waitFor(
-      page,
-      `window.MusicKit.getInstance().playbackState === window.MusicKit.PlaybackStates.playing && window.__ARLET_E2E_MUSIC__.snapshot().transitions.some((t) => t.type === "finishAutoplay")`,
-      3000,
-    );
-    check("autoplay continues past the queue end when enabled", continued);
+    await checkSleepTimerFollowsTheUser(page, check);
+    await checkAutoplayContinues(page, check);
 
     // System-media requests route to the controller; invalid seeks are dropped.
     await startPlayback(page, ["song-a", "song-c"]);

@@ -16,7 +16,7 @@
 //
 // Flags: --require-clean-proof --skip-e2e
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
@@ -25,6 +25,7 @@ import {
   missingQualityGateStages,
   recordSuccessfulQualityGate,
 } from "./release-session.js";
+import { isDirectExecution } from "./script-utils.js";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const root = resolve(scriptDir, "..");
@@ -79,19 +80,39 @@ function printTail(output, label) {
   console.log(`${colors.red}${tail}${colors.reset}`);
 }
 
-function runCommand(name, command, args, parser, results, options = {}) {
+/** Runs a command to its end and keeps its output; never rejects. */
+function capture(command, args, options) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { ...options, stdio: "pipe" });
+    const output = { stdout: "", stderr: "" };
+    for (const stream of ["stdout", "stderr"]) {
+      child[stream].setEncoding("utf8");
+      child[stream].on("data", (chunk) => {
+        output[stream] += chunk;
+      });
+    }
+    child.stdin.end();
+    let error;
+    child.on("error", (cause) => {
+      error = cause;
+    });
+    child.on("close", (status, signal) => {
+      resolve({ ...output, status, signal, error });
+    });
+  });
+}
+
+async function runCommand(name, command, args, parser, results, options = {}) {
   console.log(`${colors.blue}${colors.bold}Running ${name}...${colors.reset}`);
   const useShell = process.platform === "win32" && /\.cmd$/i.test(command);
-  const run = spawnSync(command, args, {
+  const run = await capture(command, args, {
     cwd: root,
-    encoding: "utf8",
-    stdio: "pipe",
     shell: useShell,
     windowsHide: true,
     timeout: options.timeout ?? defaultTimeoutMs,
     env: options.env ? { ...process.env, ...options.env } : process.env,
   });
-  const output = `${run.stdout || ""}${run.stderr || ""}`;
+  const output = `${run.stdout}${run.stderr}`;
   if (parser) parser(output, results);
   if (!run.error && run.status === 0) {
     results[name].status = "passed";
@@ -105,8 +126,8 @@ function runCommand(name, command, args, parser, results, options = {}) {
       ? `signal ${run.signal || "unknown"}`
       : `exit code ${run.status}`;
   console.log(`${colors.red}✗ ${name} failed (${reason})${colors.reset}`);
-  printTail(run.stdout || "", "stdout tail");
-  printTail(run.stderr || "", "stderr tail");
+  printTail(run.stdout, "stdout tail");
+  printTail(run.stderr, "stderr tail");
   console.log("");
   return false;
 }
@@ -143,7 +164,7 @@ function isSshSession(env = process.env) {
   return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
 }
 
-function main({
+async function main({
   requireCleanProof = false,
   skipE2e = false,
   sshSession = isSshSession(),
@@ -168,25 +189,34 @@ function main({
   const results = createInitialResults();
   const npm = getNpmCommand();
 
-  runner(
+  await runner(
     "version",
     npm,
     ["run", "sync-version", "--", "--check"],
     null,
     results,
   );
-  runner(
-    "deps",
-    process.execPath,
-    ["scripts/check-webview2-com.cjs"],
-    null,
-    results,
+  // The second check runs only after a pass, so it cannot hide a failure.
+  for (const script of [
+    "scripts/check-webview2-com.cjs",
+    "scripts/check-tauri-alignment.mjs",
+  ]) {
+    if (!(await runner("deps", process.execPath, [script], null, results))) {
+      break;
+    }
+  }
+  // These do not depend on each other; the cargo stages share a build lock.
+  await Promise.all(
+    [
+      ["typecheck", "typecheck"],
+      ["lint", "lint"],
+      ["format", "format:check"],
+      ["scripts", "test:scripts"],
+    ].map(([stage, script]) =>
+      runner(stage, npm, ["run", script], null, results),
+    ),
   );
-  runner("typecheck", npm, ["run", "typecheck"], null, results);
-  runner("lint", npm, ["run", "lint"], null, results);
-  runner("format", npm, ["run", "format:check"], null, results);
-  runner("scripts", npm, ["run", "test:scripts"], null, results);
-  runner(
+  await runner(
     "rustfmt",
     "cargo",
     [
@@ -201,7 +231,7 @@ function main({
     results,
     { timeout: rustTimeoutMs },
   );
-  runner(
+  await runner(
     "clippy",
     "cargo",
     [
@@ -218,7 +248,7 @@ function main({
     results,
     { timeout: rustTimeoutMs },
   );
-  runner(
+  await runner(
     "rust",
     "cargo",
     [
@@ -236,7 +266,7 @@ function main({
     results.e2e.status = "skipped";
     console.log(`${colors.blue}Skipping E2E (--skip-e2e).${colors.reset}\n`);
   } else {
-    runner("e2e", npm, ["run", "test:e2e"], null, results);
+    await runner("e2e", npm, ["run", "test:e2e"], null, results);
   }
   // The native suite drives a release build of the real app and needs a
   // Windows desktop; it gates every release proof but not everyday runs.
@@ -248,7 +278,7 @@ function main({
 `,
     );
   } else if (requireCleanProof && platform === "win32") {
-    runner("e2eApp", npm, ["run", "test:e2e:app"], null, results, {
+    await runner("e2eApp", npm, ["run", "test:e2e:app"], null, results, {
       timeout: E2E_APP_TIMEOUT_MS,
     });
   } else {
@@ -288,15 +318,9 @@ function main({
   }
   return exitCode;
 }
-
-function isDirectExecution() {
-  if (!process.argv[1]) return false;
-  return fileURLToPath(import.meta.url) === resolve(process.argv[1]);
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   process.exit(
-    main({
+    await main({
       requireCleanProof: process.argv.includes("--require-clean-proof"),
       skipE2e: process.argv.includes("--skip-e2e"),
     }),

@@ -3,6 +3,7 @@ import { getState, setUiState } from "../state.ts";
 import { readPlaybackModes } from "../musickit/player.ts";
 import { resolveCleanTracks } from "../musickit/catalog.ts";
 import { LIBRARY_PAGE_LIMIT } from "../musickit/library.ts";
+import { CATALOG_TRACK_PAGE_LIMIT } from "../musickit/library-pages.ts";
 import type { LibraryLoader } from "./library-loader.ts";
 import {
   FIRST_BATCH_LENGTH,
@@ -60,12 +61,20 @@ export interface CollectionPlayOptions {
   shown?: readonly Track[];
 }
 
-/** Reads a playlist or album one page at a time, refusing a repeated cursor. */
+const trackPageLimit = (source: MusicSource): number =>
+  source === "catalog" ? CATALOG_TRACK_PAGE_LIMIT : LIBRARY_PAGE_LIMIT;
+
+/**
+ * Reads a playlist or album one page at a time, refusing a repeated cursor.
+ * Unless the `whole` list is needed first, page one stays small so audio
+ * starts sooner.
+ */
 function createTrackPager(
   kind: "playlist" | "album",
   id: string,
   source: MusicSource,
   client: ReturnType<LibraryLoader["requireLibrary"]>,
+  whole: boolean,
 ) {
   const cursors = new Set<string>();
   let cursor: string | undefined;
@@ -75,17 +84,12 @@ function createTrackPager(
       return done;
     },
     async next(): Promise<Track[]> {
+      const limit =
+        cursor || whole ? trackPageLimit(source) : LIBRARY_PAGE_LIMIT;
       const page =
         kind === "playlist"
-          ? await client.getPlaylistTracks(
-              id,
-              { cursor, limit: LIBRARY_PAGE_LIMIT },
-              source,
-            )
-          : await client.getAlbumTracks(id, source, {
-              cursor,
-              limit: LIBRARY_PAGE_LIMIT,
-            });
+          ? await client.getPlaylistTracks(id, { cursor, limit }, source)
+          : await client.getAlbumTracks(id, source, { cursor, limit });
       cursor = page.next;
       if (!cursor) done = true;
       else if (cursors.has(cursor)) {
@@ -111,18 +115,12 @@ export async function loadAllTracks(
   const tracks: Track[] = [];
   const cursors = new Set<string>();
   let cursor: string | undefined;
+  const limit = trackPageLimit(source);
   do {
     const page =
       kind === "playlist"
-        ? await client.getPlaylistTracks(
-            id,
-            { cursor, limit: LIBRARY_PAGE_LIMIT },
-            source,
-          )
-        : await client.getAlbumTracks(id, source, {
-            cursor,
-            limit: LIBRARY_PAGE_LIMIT,
-          });
+        ? await client.getPlaylistTracks(id, { cursor, limit }, source)
+        : await client.getAlbumTracks(id, source, { cursor, limit });
     if (isStale()) return undefined;
     onPage();
     tracks.push(...page.items);
@@ -226,15 +224,15 @@ export function createCollectionPlayback(deps: CollectionPlaybackDeps) {
       // shuffle needs the whole collection, and in order Play starts once
       // the chosen song's page is in; the rest loads while it plays.
       const shown = options.shown?.length ? options.shown : undefined;
-      const pager = shown
-        ? undefined
-        : createTrackPager(kind, id, source, client);
       // With shuffle on, MusicKit or Arlet shuffles the whole collection,
       // so every page is needed first.
       const shuffleOn =
         options.shuffle === true ||
         (stationShuffle.get(instance) ??
           readPlaybackModes(instance).shuffleMode === "songs");
+      const pager = shown
+        ? undefined
+        : createTrackPager(kind, id, source, client, shuffleOn);
       const tracks: Track[] = shown ? [...shown] : [];
       let pages = 0;
       // Under Clean, pages keep loading past the chosen window until a

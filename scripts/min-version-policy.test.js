@@ -14,30 +14,39 @@ import {
   validateMinimumVersionPolicy,
   verifyMinimumVersionPolicy,
 } from "./min-version-policy.js";
+import {
+  pinnedRoot,
+  publicKeyText,
+  signMinisign,
+  throwawayKey,
+} from "./minisign-fixture.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const signatureEnvelope = Buffer.from(
-  [
-    "untrusted comment: signature",
-    Buffer.from([0x45, 0x64, ...Array(72).fill(0)]).toString("base64"),
-    "trusted comment: timestamp:0",
-    Buffer.alloc(64).toString("base64"),
-  ].join("\n"),
-).toString("base64");
+const KEY = throwawayKey();
+const verifyRoot = pinnedRoot(publicKeyText(KEY));
+test.after(() => fs.rmSync(verifyRoot, { recursive: true, force: true }));
 
 function tempDirectory() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "arlet-min-version-test-"));
 }
 
 function validPolicy(overrides = {}) {
-  return {
+  const policy = {
     issuedAt: 1_800_000_000,
     stable: "0.0.0",
     beta: "0.5.0-beta.2",
-    signature: signatureEnvelope,
     ...overrides,
   };
+  // Signed by hand, so deliberately invalid fields can still be built.
+  return {
+    signature: signMinisign(
+      KEY,
+      `arlet-minimum-version-v1\n${policy.issuedAt}\n${policy.stable}\n${policy.beta}`,
+    ),
+    ...policy,
+  };
 }
+const signatureEnvelope = validPolicy().signature;
 
 // Failure modes the future-issuedAt guard must catch, written before its tests:
 // - a milliseconds timestamp (e.g. 1764547200000) is accepted by validate or sign;
@@ -311,58 +320,27 @@ test("signer fails closed when the updater private key is missing", () => {
   );
 });
 
-test("verifier sends the exact signed payload and minisign envelope to Cargo", () => {
-  const directory = tempDirectory();
-  try {
-    const policy = validPolicy();
-    let verifiedBytes;
-    const result = verifyMinimumVersionPolicy({
-      root,
-      policy,
-      now: NOW,
-      tempRoot: directory,
-      runner(command, args) {
-        assert.equal(command, "cargo");
-        verifiedBytes = fs.readFileSync(args.at(-2));
-        assert.equal(
-          fs.readFileSync(args.at(-1), "utf8"),
-          "untrusted comment: signature\n" +
-            Buffer.from([0x45, 0x64, ...Array(72).fill(0)]).toString("base64") +
-            "\ntrusted comment: timestamp:0\n" +
-            Buffer.alloc(64).toString("base64"),
-        );
-        return { status: 0 };
-      },
-    });
-
-    assert.equal(result, true);
-    assert.equal(
-      verifiedBytes.toString("utf8"),
-      "arlet-minimum-version-v1\n1800000000\n0.0.0\n0.5.0-beta.2",
-    );
-    assert.deepEqual(fs.readdirSync(directory), []);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("verifier rejects a cryptographic failure and removes its temporary files", () => {
-  const directory = tempDirectory();
-  try {
+test("verifier accepts only a signature over exactly the signed policy", () => {
+  const policy = validPolicy();
+  assert.equal(
+    verifyMinimumVersionPolicy({ root: verifyRoot, policy, now: NOW }),
+    true,
+  );
+  for (const changed of [
+    { issuedAt: policy.issuedAt + 1 },
+    { stable: "0.0.1" },
+    { beta: "0.5.0-beta.3" },
+    { signature: signMinisign(throwawayKey(), "arlet-minimum-version-v1") },
+  ]) {
     assert.throws(
       () =>
         verifyMinimumVersionPolicy({
-          root,
-          policy: validPolicy(),
+          root: verifyRoot,
+          policy: { ...policy, ...changed },
           now: NOW,
-          tempRoot: directory,
-          runner: () => ({ status: 1 }),
         }),
       /signature does not verify/i,
     );
-    assert.deepEqual(fs.readdirSync(directory), []);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
@@ -373,19 +351,13 @@ test("verifier rejects a cryptographic failure and removes its temporary files",
 // - an unreachable host or a 500 fails the check;
 // - a 200 body that is not JSON, has extra keys, or has a non-canonical floor fails;
 // - a far-future issuedAt on the live file fails;
-// - a 200 body whose signature does not verify fails, and temp files are removed;
-// - the check needs no secrets: only cargo runs (no signer, no doctl, no upload), the
-//   child env carries no signing key, and every request is a GET with no-store;
-// - the CLI `check-live` resolves on a verified policy and rejects on a 403;
-// - verification hands cargo any release secret, not only the signing key.
+// - a 200 body whose signature does not verify fails;
+// - the check needs no secrets: no signer, no doctl, no upload, and every request
+//   is a GET with no-store;
+// - the CLI `check-live` resolves on a verified policy and rejects on a 403.
 
-function liveWorld({
-  status = 200,
-  body,
-  throws = false,
-  verifyStatus = 0,
-} = {}) {
-  const calls = { http: [], runs: [] };
+function liveWorld({ status = 200, body, throws = false } = {}) {
+  const calls = { http: [] };
   const fetchFn = async (url, init = {}) => {
     calls.http.push({
       url,
@@ -395,88 +367,40 @@ function liveWorld({
     if (throws) throw new TypeError("fetch failed");
     return new Response(body ?? "", { status });
   };
-  const runner = (cmd, args, opts = {}) => {
-    calls.runs.push({ cmd, args, env: opts.env });
-    if (cmd !== "cargo") throw new Error(`unexpected command ${cmd}`);
-    return { status: verifyStatus };
-  };
-  return { calls, fetchFn, runner };
+  return { calls, fetchFn };
 }
 
-function checkOptions(world, directory, overrides = {}) {
-  return {
-    root,
-    fetchFn: world.fetchFn,
-    runner: world.runner,
-    tempRoot: directory,
-    env: {},
-    now: NOW,
-    ...overrides,
-  };
+function checkOptions(world, overrides = {}) {
+  return { root: verifyRoot, fetchFn: world.fetchFn, now: NOW, ...overrides };
 }
 
 test("live check reports only 404 as not published and 403 as an error", async () => {
-  const directory = tempDirectory();
-  try {
-    const missing = liveWorld({ status: 404 });
-    assert.deepEqual(
-      await fetchLiveMinimumVersionPolicy(checkOptions(missing, directory)),
-      { published: false, httpStatus: 404 },
-    );
-    await assert.rejects(
-      checkLiveMinimumVersionPolicy(checkOptions(missing, directory)),
-      /min-version\.json is not published \(HTTP 404\)/,
-    );
-    await assert.rejects(
-      fetchLiveMinimumVersionPolicy(
-        checkOptions(liveWorld({ status: 403 }), directory),
-      ),
-      /min-version\.json answered HTTP 403/,
-    );
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("verification gives cargo no release secret", async () => {
-  const directory = tempDirectory();
-  const world = liveWorld({ body: JSON.stringify(validPolicy()) });
-  try {
-    await checkLiveMinimumVersionPolicy(
-      checkOptions(world, directory, {
-        env: {
-          PATH: "bin",
-          TAURI_SIGNING_PRIVATE_KEY: "secret",
-          GPG_PASSPHRASE: "secret",
-          AZURE_CLIENT_SECRET: "secret",
-          ARLET_TOKEN_SPACES_SECRET: "secret",
-        },
-      }),
-    );
-    assert.deepEqual(world.calls.runs[0].env, { PATH: "bin" });
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+  const missing = liveWorld({ status: 404 });
+  assert.deepEqual(await fetchLiveMinimumVersionPolicy(checkOptions(missing)), {
+    published: false,
+    httpStatus: 404,
+  });
+  await assert.rejects(
+    checkLiveMinimumVersionPolicy(checkOptions(missing)),
+    /min-version\.json is not published \(HTTP 404\)/,
+  );
+  await assert.rejects(
+    fetchLiveMinimumVersionPolicy(checkOptions(liveWorld({ status: 403 }))),
+    /min-version\.json answered HTTP 403/,
+  );
 });
 
 test("live check refuses an unreachable host and a server error", async () => {
-  const directory = tempDirectory();
-  try {
-    await assert.rejects(
-      checkLiveMinimumVersionPolicy(
-        checkOptions(liveWorld({ throws: true }), directory),
-      ),
-      /unreachable/,
-    );
-    await assert.rejects(
-      checkLiveMinimumVersionPolicy(
-        checkOptions(liveWorld({ status: 500, body: "oops" }), directory),
-      ),
-      /answered HTTP 500/,
-    );
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+  await assert.rejects(
+    checkLiveMinimumVersionPolicy(checkOptions(liveWorld({ throws: true }))),
+    /unreachable/,
+  );
+  await assert.rejects(
+    checkLiveMinimumVersionPolicy(
+      checkOptions(liveWorld({ status: 500, body: "oops" })),
+    ),
+    /answered HTTP 500/,
+  );
 });
 
 test("live check refuses 200 bodies that are not a valid policy", async () => {
@@ -497,67 +421,33 @@ test("live check refuses 200 bodies that are not a valid policy", async () => {
       JSON.stringify(validPolicy({ issuedAt: NOW + 2 * ONE_DAY })),
       /more than 24 hours in the future/,
     ],
-  ];
-  for (const [label, body, pattern] of cases) {
-    const directory = tempDirectory();
-    try {
-      await assert.rejects(
-        checkLiveMinimumVersionPolicy(
-          checkOptions(liveWorld({ body }), directory),
-        ),
-        pattern,
-        label,
-      );
-    } finally {
-      fs.rmSync(directory, { recursive: true, force: true });
-    }
-  }
-});
-
-test("live check refuses a policy whose signature does not verify and removes temp files", async () => {
-  const directory = tempDirectory();
-  try {
-    await assert.rejects(
-      checkLiveMinimumVersionPolicy(
-        checkOptions(
-          liveWorld({ body: JSON.stringify(validPolicy()), verifyStatus: 1 }),
-          directory,
-        ),
+    [
+      "signature from another key",
+      JSON.stringify(
+        validPolicy({ signature: signMinisign(throwawayKey(), "policy") }),
       ),
       /signature does not verify/i,
+    ],
+  ];
+  for (const [label, body, pattern] of cases) {
+    await assert.rejects(
+      checkLiveMinimumVersionPolicy(checkOptions(liveWorld({ body }))),
+      pattern,
+      label,
     );
-    assert.deepEqual(fs.readdirSync(directory), []);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
-test("live check returns the verified fields with no secrets, no signer, and no upload", async () => {
-  const directory = tempDirectory();
+test("live check returns the verified fields and only reads", async () => {
   const world = liveWorld({ body: JSON.stringify(validPolicy()) });
-  try {
-    const live = await checkLiveMinimumVersionPolicy(
-      checkOptions(world, directory, {
-        env: { TAURI_SIGNING_PRIVATE_KEY: "synthetic test key" },
-      }),
-    );
-    assert.deepEqual(
-      { issuedAt: live.issuedAt, stable: live.stable, beta: live.beta },
-      { issuedAt: 1_800_000_000, stable: "0.0.0", beta: "0.5.0-beta.2" },
-    );
-    assert.deepEqual(
-      world.calls.runs.map((run) => run.cmd),
-      ["cargo"],
-      "only the updater verifier runs",
-    );
-    assert.deepEqual(world.calls.runs[0].env, {}, "signing key is stripped");
-    assert.deepEqual(world.calls.http, [
-      { url: MINIMUM_VERSION_PUBLIC_URL, method: "GET", cache: "no-store" },
-    ]);
-    assert.deepEqual(fs.readdirSync(directory), []);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+  const live = await checkLiveMinimumVersionPolicy(checkOptions(world));
+  assert.deepEqual(
+    { issuedAt: live.issuedAt, stable: live.stable, beta: live.beta },
+    { issuedAt: 1_800_000_000, stable: "0.0.0", beta: "0.5.0-beta.2" },
+  );
+  assert.deepEqual(world.calls.http, [
+    { url: MINIMUM_VERSION_PUBLIC_URL, method: "GET", cache: "no-store" },
+  ]);
 });
 
 test("the public min-version URL is the Spaces CDN file beside the token", () => {
@@ -568,34 +458,27 @@ test("the public min-version URL is the Spaces CDN file beside the token", () =>
 });
 
 test("check-live command resolves on a verified policy and rejects on a 403", async () => {
-  const directory = tempDirectory();
-  try {
-    const ok = liveWorld({ body: JSON.stringify(validPolicy()) });
-    const logs = [];
-    assert.equal(
-      await main(["check-live"], {
-        now: NOW,
-        fetchFn: ok.fetchFn,
-        runner: ok.runner,
-        tempRoot: directory,
-        log: (line) => logs.push(line),
-      }),
-      0,
-    );
-    assert.match(logs.join("\n"), /min-version:check: ok/);
-    await assert.rejects(
-      main(["check-live"], {
-        now: NOW,
-        fetchFn: liveWorld({ status: 403 }).fetchFn,
-        runner: ok.runner,
-        tempRoot: directory,
-        log: () => {},
-      }),
-      /min-version\.json answered HTTP 403/,
-    );
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+  const ok = liveWorld({ body: JSON.stringify(validPolicy()) });
+  const logs = [];
+  assert.equal(
+    await main(["check-live"], {
+      now: NOW,
+      fetchFn: ok.fetchFn,
+      root: verifyRoot,
+      log: (line) => logs.push(line),
+    }),
+    0,
+  );
+  assert.match(logs.join("\n"), /min-version:check: ok/);
+  await assert.rejects(
+    main(["check-live"], {
+      now: NOW,
+      fetchFn: liveWorld({ status: 403 }).fetchFn,
+      root: verifyRoot,
+      log: () => {},
+    }),
+    /min-version\.json answered HTTP 403/,
+  );
 });
 
 test("package.json wires min-version:check to the live read-only command", () => {

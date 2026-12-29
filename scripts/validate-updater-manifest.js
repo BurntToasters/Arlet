@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import releaseAssets from "./release-assets.cjs";
+import { isDirectExecution } from "./script-utils.js";
 
 const { publishedInstallerName } = releaseAssets;
 
@@ -251,10 +252,7 @@ function main(paths) {
   if (failed) process.exit(1);
 }
 
-const isDirect =
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
-if (isDirect) {
+if (isDirectExecution(import.meta.url)) {
   main(process.argv.slice(2));
 }
 

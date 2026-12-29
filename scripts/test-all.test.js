@@ -9,7 +9,11 @@ import { main } from "./test-all.js";
 // - SSH release runs (the release VM) skip only the native app E2E and record
 //   it as deferred, never as verified; every other stage must still pass;
 // - only a desktop run with every mandatory stage passed may record proof;
-// - a runner reporting a skipped required stage cannot bypass proof coverage.
+// - a runner reporting a skipped required stage cannot bypass proof coverage;
+// - the independent checks still wait for each other, or a cargo stage starts
+//   before they have all ended;
+// - a mismatch of the Tauri npm and Rust versions passes the deps stage, or the
+//   second deps check overwrites a failure of the first.
 
 function successfulRunner(calls, { skipped = [] } = {}) {
   return (name, _command, _args, _parser, results) => {
@@ -19,13 +23,13 @@ function successfulRunner(calls, { skipped = [] } = {}) {
   };
 }
 
-function runQuietly(options) {
+async function runQuietly(options) {
   const originalLog = console.log;
   const originalError = console.error;
   console.log = () => {};
   console.error = () => {};
   try {
-    return main(options);
+    return await main(options);
   } finally {
     console.log = originalLog;
     console.error = originalError;
@@ -44,10 +48,10 @@ function baseOptions(overrides = {}) {
   };
 }
 
-test("ordinary runs can pass without creating release-quality proof", () => {
+test("ordinary runs can pass without creating release-quality proof", async () => {
   const calls = [];
   let proofAttempts = 0;
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       runner: successfulRunner(calls),
       recordProof() {
@@ -62,9 +66,9 @@ test("ordinary runs can pass without creating release-quality proof", () => {
   assert.equal(proofAttempts, 0);
 });
 
-test("ordinary --skip-e2e runs pass without creating release-quality proof", () => {
+test("ordinary --skip-e2e runs pass without creating release-quality proof", async () => {
   let proofAttempts = 0;
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       skipE2e: true,
       runner: successfulRunner([]),
@@ -78,9 +82,9 @@ test("ordinary --skip-e2e runs pass without creating release-quality proof", () 
   assert.equal(proofAttempts, 0);
 });
 
-test("required proof rejects --skip-e2e", () => {
+test("required proof rejects --skip-e2e", async () => {
   let proofAttempts = 0;
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       requireCleanProof: true,
       skipE2e: true,
@@ -95,10 +99,10 @@ test("required proof rejects --skip-e2e", () => {
   assert.equal(proofAttempts, 0);
 });
 
-test("required proof fails when native E2E is unavailable off Windows", () => {
+test("required proof fails when native E2E is unavailable off Windows", async () => {
   let proofAttempts = 0;
   const calls = [];
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       requireCleanProof: true,
       platform: "linux",
@@ -114,10 +118,10 @@ test("required proof fails when native E2E is unavailable off Windows", () => {
   assert.equal(proofAttempts, 0);
 });
 
-test("SSH release runs defer only the native E2E in the recorded proof", () => {
+test("SSH release runs defer only the native E2E in the recorded proof", async () => {
   const calls = [];
   let recorded;
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       requireCleanProof: true,
       sshSession: true,
@@ -135,9 +139,9 @@ test("SSH release runs defer only the native E2E in the recorded proof", () => {
   assert.deepEqual(recorded.options, { deferredStages: ["e2eApp"] });
 });
 
-test("SSH release runs still fail when another stage fails or is skipped", () => {
+test("SSH release runs still fail when another stage fails or is skipped", async () => {
   let proofAttempts = 0;
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       requireCleanProof: true,
       sshSession: true,
@@ -152,9 +156,9 @@ test("SSH release runs still fail when another stage fails or is skipped", () =>
   assert.equal(proofAttempts, 0);
 });
 
-test("SSH release runs still reject --skip-e2e", () => {
+test("SSH release runs still reject --skip-e2e", async () => {
   let proofAttempts = 0;
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       requireCleanProof: true,
       sshSession: true,
@@ -170,10 +174,10 @@ test("SSH release runs still reject --skip-e2e", () => {
   assert.equal(proofAttempts, 0);
 });
 
-test("required proof records only after every stage passes on desktop", () => {
+test("required proof records only after every stage passes on desktop", async () => {
   const calls = [];
   let recordedResults;
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       requireCleanProof: true,
       runner: successfulRunner(calls),
@@ -194,9 +198,9 @@ test("required proof records only after every stage passes on desktop", () => {
   );
 });
 
-test("required proof cannot be recorded when a required stage is skipped", () => {
+test("required proof cannot be recorded when a required stage is skipped", async () => {
   let proofAttempts = 0;
-  const status = runQuietly(
+  const status = await runQuietly(
     baseOptions({
       requireCleanProof: true,
       runner: successfulRunner([], { skipped: ["e2eApp"] }),
@@ -208,4 +212,52 @@ test("required proof cannot be recorded when a required stage is skipped", () =>
   );
   assert.equal(status, 1);
   assert.equal(proofAttempts, 0);
+});
+
+test("typecheck, lint, format and script tests run together, cargo after them", async () => {
+  const events = [];
+  const status = await runQuietly(
+    baseOptions({
+      async runner(name, _command, _args, _parser, results) {
+        events.push(`start ${name}`);
+        await new Promise((resolve) => setImmediate(resolve));
+        events.push(`end ${name}`);
+        results[name].status = "passed";
+        return true;
+      },
+    }),
+  );
+  assert.equal(status, 0);
+  const from = events.indexOf("start typecheck");
+  assert.deepEqual(events.slice(from, from + 4), [
+    "start typecheck",
+    "start lint",
+    "start format",
+    "start scripts",
+  ]);
+  const cargo = events.indexOf("start rustfmt");
+  for (const name of ["typecheck", "lint", "format", "scripts"]) {
+    assert.ok(events.indexOf(`end ${name}`) < cargo, name);
+  }
+});
+
+test("the deps stage checks the Tauri versions and keeps a first failure", async () => {
+  for (const failing of [
+    "scripts/check-webview2-com.cjs",
+    "scripts/check-tauri-alignment.mjs",
+  ]) {
+    const checks = [];
+    const status = await runQuietly(
+      baseOptions({
+        runner(name, _command, args, _parser, results) {
+          const passed = args[0] !== failing;
+          if (name === "deps") checks.push(args[0]);
+          results[name].status = passed ? "passed" : "failed";
+          return passed;
+        },
+      }),
+    );
+    assert.equal(status, 1, failing);
+    assert.equal(checks.at(-1), failing);
+  }
 });

@@ -15,7 +15,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   REQUIRED_BETA_MANIFEST_NAMES,
   REQUIRED_MANIFEST_NAMES,
@@ -35,13 +35,20 @@ import {
   MINIMUM_VERSION_PUBLIC_URL,
   validateMinimumVersionPolicy,
 } from "./min-version-policy.js";
-import { verifyUpdaterSignatures } from "./updater-signature-verifier.js";
-import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
+import {
+  normalizeUpdaterSignature,
+  verifyUpdaterSignatures,
+} from "./updater-signature-verifier.js";
+import {
+  RELEASE_REPOSITORY,
+  assertStableReleaseOverridesAllowed,
+} from "./release-policy.cjs";
 import {
   assertUpdaterTargetArtifact,
   hasMinisignEnvelope,
   validateUpdaterManifest,
 } from "./validate-updater-manifest.js";
+import { isDirectExecution } from "./script-utils.js";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(scriptDir, "..");
@@ -56,8 +63,7 @@ const EXPECTED_VERSION =
   REQUESTED_EXPECTED_VERSION === "current"
     ? CURRENT_VERSION
     : REQUESTED_EXPECTED_VERSION;
-const REPO_OWNER = process.env.GH_REPO_OWNER || "BurntToasters";
-const REPO_NAME = process.env.GH_REPO_NAME || "Arlet";
+const { owner: REPO_OWNER, name: REPO_NAME } = RELEASE_REPOSITORY;
 const BASE = (
   process.env.UPDATER_LIVE_BASE_URL ||
   `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download`
@@ -87,13 +93,6 @@ export function requiredLiveTargets(version = EXPECTED_VERSION) {
   return /-beta\.\d+$/.test(String(version))
     ? [...BETA_TARGETS]
     : [...STABLE_TARGETS, ...BETA_TARGETS];
-}
-
-function normalizeUpdaterSignature(value) {
-  const text = String(value || "").trim();
-  return text.includes("untrusted comment:")
-    ? Buffer.from(text, "utf8").toString("base64")
-    : text;
 }
 
 async function getText(url, accept = "application/json", fetchFn = fetch) {
@@ -592,10 +591,7 @@ async function main() {
   );
 }
 
-if (
-  process.argv[1] &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
-) {
+if (isDirectExecution(import.meta.url)) {
   main().catch((error) => {
     console.error(
       `[verify-release-published] FAILED: ${error instanceof Error ? error.message : String(error)}`,

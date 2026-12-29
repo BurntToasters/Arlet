@@ -3,6 +3,7 @@ import { useAppController, useAppRouter } from "../app/context.tsx";
 import { reportActionError } from "../components/action-errors.ts";
 import { Artwork } from "../components/Artwork.tsx";
 import { CardActions, CardShell } from "../components/CardActions.tsx";
+import { CardTitle } from "../components/SearchCards.tsx";
 import type { AlbumShelves, MusicSource } from "../domain/music.ts";
 import { detailContext, resourceSource } from "./detail-context.ts";
 import { releaseYear } from "./detail-meta.ts";
@@ -29,6 +30,7 @@ export function AlbumCard({
   album,
   fallbackSource,
   featured = false,
+  showArtist = false,
   listItem,
 }: {
   album: ResourceLike;
@@ -36,12 +38,19 @@ export function AlbumCard({
   fallbackSource: MusicSource;
   /** The larger card that leads a page, such as the latest release. */
   featured?: boolean;
+  /** For a shelf that mixes artists. */
+  showArtist?: boolean;
   /** For a card in a grid with role="list". */
   listItem?: boolean;
 }): JSX.Element {
   const router = useAppRouter();
   const controller = useAppController();
   const source = resourceSource(album) ?? fallbackSource;
+  const year = releaseYear(album.releaseDate);
+  // The artist comes first, so a narrow card cuts the year instead.
+  const caption = showArtist
+    ? [album.artistName, year].filter(Boolean).join(" · ") || "Album"
+    : (year ?? album.artistName ?? "Album");
   return (
     <CardShell
       listItem={listItem}
@@ -56,14 +65,12 @@ export function AlbumCard({
         <Artwork
           track={toTrack(album)}
           size="lg"
-          alt={`${album.title} artwork`}
+          alt=""
           className="library-card-art"
         />
         <span className="library-card-copy">
-          <strong>{album.title}</strong>
-          <small>
-            {releaseYear(album.releaseDate) ?? album.artistName ?? "Album"}
-          </small>
+          <CardTitle title={album.title} explicit={album.explicit === true} />
+          <small title={caption}>{caption}</small>
         </span>
       </button>
       <CardActions
@@ -85,9 +92,11 @@ export function AlbumCard({
 export function AlbumCardGrid({
   albums,
   fallbackSource,
+  showArtist,
 }: {
   albums: readonly ResourceLike[];
   fallbackSource: MusicSource;
+  showArtist?: boolean;
 }): JSX.Element {
   return (
     <div className="library-card-grid" role="list">
@@ -97,6 +106,7 @@ export function AlbumCardGrid({
           key={album.id}
           album={album}
           fallbackSource={fallbackSource}
+          showArtist={showArtist}
         />
       ))}
     </div>
@@ -129,6 +139,7 @@ export function AlbumPageShelves({
       id: "album-related",
       title: "Related Albums",
       albums: shelfResources(shelves?.relatedAlbums),
+      showArtist: true,
     },
   ].filter((section) => section.albums.length > 0);
   if (sections.length === 0) return null;
@@ -142,7 +153,11 @@ export function AlbumPageShelves({
           aria-labelledby={`${section.id}-heading`}
         >
           <h2 id={`${section.id}-heading`}>{section.title}</h2>
-          <AlbumCardGrid albums={section.albums} fallbackSource="catalog" />
+          <AlbumCardGrid
+            albums={section.albums}
+            fallbackSource="catalog"
+            showArtist={section.showArtist}
+          />
         </section>
       ))}
     </>

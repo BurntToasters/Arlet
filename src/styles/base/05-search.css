@@ -135,6 +135,11 @@
 .search-suggestions-list li[role="option"].is-active {
   background: var(--surface-active);
 }
+/* The fill alone is faint, and forced colors drop it. */
+.search-suggestions-list li[role="option"].is-active {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
 .search-suggestions-list li[aria-disabled="true"] {
   color: var(--text-muted);
   cursor: default;
@@ -581,19 +586,22 @@ button.search-row {
   color: var(--accent-text);
 }
 
+/* Scaled rather than resized, so the moving bars cause no layout. */
 .now-playing-bars span {
   width: 3px;
-  height: 45%;
+  height: 100%;
   border-radius: 1px;
   background: currentColor;
+  transform: scaleY(0.45);
+  transform-origin: bottom;
 }
 
 .now-playing-bars span:nth-child(2) {
-  height: 100%;
+  transform: scaleY(1);
 }
 
 .now-playing-bars span:nth-child(3) {
-  height: 70%;
+  transform: scaleY(0.7);
 }
 
 .now-playing-bars.is-playing span {
@@ -610,10 +618,10 @@ button.search-row {
 
 @keyframes now-playing-bar {
   from {
-    height: 25%;
+    transform: scaleY(0.25);
   }
   to {
-    height: 100%;
+    transform: scaleY(1);
   }
 }
 

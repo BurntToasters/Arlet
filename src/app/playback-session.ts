@@ -7,6 +7,7 @@ import {
   savePlaybackSessionPayload,
   type InvokeFunction,
 } from "../platform/playback-session.ts";
+import { subscribeWindowShown } from "../platform/window.ts";
 import {
   accountDataReadVersion,
   isAccountDataBlocked,
@@ -425,6 +426,7 @@ export function createPlaybackSession(
   };
   let unsubscribeState: (() => void) | undefined;
   let unsubscribePosition: (() => void) | undefined;
+  let unsubscribeShown: (() => void) | undefined;
 
   const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
     const result = chain.then(() => task());
@@ -728,6 +730,10 @@ export function createPlaybackSession(
       };
       unsubscribeState = subscribe(onStateChange);
       unsubscribePosition = subscribePlaybackPosition(onPosition);
+      // Minimizing or hiding to the tray leaves the page "visible".
+      unsubscribeShown = subscribeWindowShown((shown) => {
+        if (!shown) flushSave();
+      });
       if (typeof window !== "undefined") {
         window.addEventListener("pagehide", onPageHide);
       }
@@ -741,6 +747,8 @@ export function createPlaybackSession(
       started = false;
       unsubscribeState?.();
       unsubscribePosition?.();
+      unsubscribeShown?.();
+      unsubscribeShown = undefined;
       unsubscribeState = undefined;
       unsubscribePosition = undefined;
       if (typeof window !== "undefined") {

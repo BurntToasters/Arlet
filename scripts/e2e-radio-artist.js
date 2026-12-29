@@ -186,6 +186,69 @@ async function checkShuffleAcrossStations(page, check) {
 }
 
 /** Run radio, whole-item queueing, artist page, and shortcut-list checks. */
+/**
+ * Failure mode: a station that never started stays recorded as playing after
+ * MusicKit dropped the old queue, so Play next refuses and Shuffle hides.
+ */
+async function checkFailedStationForgotten(page, check) {
+  await fixtureCall(page, "reset");
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await openMenuAndClick(page, "song-e", "play-now");
+  await waitFor(
+    page,
+    `${FIXTURE}.snapshot().transitions.some((item) => item.type === "play")`,
+  );
+  await fixtureCall(page, "configure", [{ rejectSetQueueAfterStop: true }]);
+  await openMenuAndClick(page, "nav-multi", "start-station");
+  const rejected = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().transitions.some((item) => item.type === "setQueueRejected")`,
+  );
+  await fixtureCall(page, "configure", [{ rejectSetQueueAfterStop: false }]);
+  const shuffleShown = await waitFor(page, `${SHUFFLE_BUTTON}`);
+  await openMenuAndClick(page, "song-c", "play-next");
+  const queued = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().queue.items.some((item) => item.id === "song-c")`,
+  );
+  const toasts = await page.evaluate(
+    `return [...document.querySelectorAll('.action-toast-message')].map((node) => node.textContent);`,
+  );
+  check(
+    "a station that failed to start is forgotten: Play next works and Shuffle shows",
+    rejected &&
+      shuffleShown &&
+      queued &&
+      !toasts.some((text) => text.includes("while a station is playing")),
+    { rejected, shuffleShown, queued, toasts },
+  );
+}
+
+/** Live publishes a bare object with `performer`, and nothing when it ends. */
+async function checkLiveTextEnds(page, check) {
+  await fixtureCall(page, "reset");
+  await page.evaluate(`location.hash = "#/home"; return true;`);
+  await openMenuAndClick(page, "nav-multi", "start-station");
+  await waitFor(page, `${FIXTURE}.snapshot().queue.isStation`);
+  await fixtureCall(page, "setLive", [true]);
+  await fixtureCall(page, "emitTimedMetadata", [
+    { title: "On Air Song", artist: "On Air Performer" },
+  ]);
+  const text = `(document.querySelector(".player-bar .live-metadata-text")?.textContent ?? "")`;
+  const shown = await waitFor(
+    page,
+    `${text}.includes("On Air Song") && ${text}.includes("On Air Performer")`,
+  );
+  await fixtureCall(page, "emitTimedMetadata", [null]);
+  const cleared = await waitFor(page, `!${text}.includes("On Air")`);
+  check(
+    "live radio shows the performer and drops the text when the song's data ends",
+    shown && cleared,
+    { shown, cleared, text: await page.evaluate(`return ${text};`) },
+  );
+  await fixtureCall(page, "reset");
+}
+
 export async function runRadioArtist({ page, check }) {
   await leaveNoParkedQueue(page);
   // Song station: the station URL is queued once, then played.
@@ -356,9 +419,9 @@ export async function runRadioArtist({ page, check }) {
   check(
     "playlist Play later appends every page in order at the end",
     JSON.stringify(queueIds.slice(5)) ===
+      // MusicKit keeps one copy of the repeated ID, at its last place.
       JSON.stringify([
         "song-a",
-        "song-duplicate",
         "song-c",
         "song-duplicate",
         "song-e",
@@ -572,5 +635,7 @@ export async function runRadioArtist({ page, check }) {
     { keys },
   );
   await checkShuffleAcrossStations(page, check);
+  await checkFailedStationForgotten(page, check);
+  await checkLiveTextEnds(page, check);
   await page.evaluate(`location.hash = "#/home"; return true;`);
 }

@@ -5,13 +5,13 @@ import { ratingKeyOf, trackRatingTarget } from "../app/ratings.ts";
 import { Artwork } from "./Artwork.tsx";
 import { requestContextMenu } from "./context-menu-events.ts";
 import { useNowPlayingStatus } from "./now-playing.ts";
-import { useSerializedContextRefs } from "./context-refs.ts";
 import {
   activeSelectionFor,
   endTrackDrag,
   startTrackDrag,
   TRACK_DRAG_TYPE,
 } from "./track-selection.ts";
+import { trackContextAttributes } from "./track-context.ts";
 import { useVisibleRatingLookup } from "./use-visible-ratings.ts";
 import type { Track } from "../domain/music.ts";
 
@@ -35,6 +35,7 @@ export interface SongRowProps {
   numberClassName: string;
   copyClassName: string;
   durationClassName: string;
+  /** Attributes about the list the row is in; the track's own are built in. */
   contextData?: Record<string, string>;
   /**
    * Multi-disc album lists: show the track's position on its disc instead of
@@ -71,7 +72,6 @@ export function SongRow({
 }: SongRowProps): JSX.Element {
   const trackLabel = `${track.title} by ${track.artistName}`;
   const nowPlaying = useNowPlayingStatus(track);
-  const refs = useSerializedContextRefs(track.albumRef, track.artistRefs);
   const current = nowPlaying !== "none";
   // Apple marks songs it cannot stream; the menu still offers navigation.
   const unavailable = track.playable === false;
@@ -115,14 +115,8 @@ export function SongRow({
           .filter(Boolean)
           .join(" ")}
         title={unavailable ? "Not available on Apple Music" : undefined}
+        {...trackContextAttributes(track)}
         {...contextData}
-        data-context-playable={unavailable ? "false" : undefined}
-        data-context-explicit={
-          track.explicit === undefined ? undefined : String(track.explicit)
-        }
-        data-context-album-ref={refs.album}
-        data-context-artist-refs={refs.artists}
-        data-context-catalog-url={track.catalogUrl}
         draggable
         onDragStart={(event) => {
           // A selected row drags the whole selection; any other row drags alone.
@@ -147,6 +141,7 @@ export function SongRow({
         <button
           className={rowClassName}
           type="button"
+          data-row-play
           disabled={disabled || unavailable}
           aria-label={
             unavailable

@@ -191,8 +191,8 @@ test("stable validation rejects a beta section heading outside code fences", () 
   ]);
 });
 
-// The parser reads the RC marker inside the backticks. The outside form is not a section
-// it accepts, but it is still stale beta notes on a stable.
+// The parser accepts only the two plain headings. An RC-marked one, inside or outside
+// the backticks, is still stale beta notes on a stable.
 test("stable validation rejects a beta section heading with an RC marker", () => {
   for (const heading of [
     "## Changes in `v0.5.0-beta.3 (RC2):`",
@@ -206,6 +206,20 @@ test("stable validation rejects a beta section heading with an RC marker", () =>
       heading,
     );
   }
+});
+
+// sync-version looks for the exact heading, so a marked one would gain a second,
+// placeholder section and could never pass preflight.
+test("beta validation rejects its own heading with an RC marker", () => {
+  const contents = releaseNotes("0.5.0-beta.2").replace(
+    "## Changes in `v0.5.0-beta.2:`",
+    "## Changes in `v0.5.0-beta.2 (RC1):`",
+  );
+  assert.match(contents, /\(RC1\)/);
+  assert.match(
+    validateChangelogForVersion(contents, "0.5.0-beta.2").join("\n"),
+    /missing the exact heading/,
+  );
 });
 
 test("stable validation accepts beta sections from an older core version", () => {

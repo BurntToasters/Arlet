@@ -10,15 +10,24 @@ export function catalogSongIdOf(track: Track): string | undefined {
   );
 }
 
-/** The ID of the first related resource in a relationship, or undefined. */
-function firstRelatedId(
+/** The first related resource in a relationship, or undefined. */
+function firstRelated(
   resource: AppleMusicResource,
   name: string,
-): string | undefined {
+): (AppleMusicResource & { id: string }) | undefined {
   const data = asRecord(asRecord(resource.relationships)?.[name])?.data;
-  const first = Array.isArray(data) ? data[0] : data;
-  const id = asRecord(first)?.id;
-  return typeof id === "string" && id ? id : undefined;
+  const first = asRecord(Array.isArray(data) ? data[0] : data);
+  return typeof first?.id === "string" && first.id
+    ? { ...first, id: first.id }
+    : undefined;
+}
+
+/** True when the included album already says what its record label is. */
+function carriesLabel(album: AppleMusicResource): boolean {
+  return (
+    asRecord(album.attributes) !== undefined &&
+    asRecord(album.relationships)?.["record-labels"] !== undefined
+  );
 }
 
 /** The resource with `id` in a response, or undefined. */
@@ -52,10 +61,10 @@ async function loadAlbumWithLabel(
 }
 
 /**
- * Get Info for a song. Reads the catalog song with its album, then the album
- * with its record label. Rejects for a library song with no catalog entry, or
- * when Apple does not return the song. A failed album request leaves out only
- * the label and copyright.
+ * Get Info for a song. Reads the catalog song with its album and that album's
+ * record label; the album is read again only when the answer lacks them.
+ * Rejects for a library song with no catalog entry, or when Apple does not
+ * return the song. A failed album request leaves out only what it would add.
  */
 export async function loadSongInfo(
   instance: MusicKit.MusicKitInstance,
@@ -69,14 +78,16 @@ export async function loadSongInfo(
   const song = resourceWithId(
     await request(`${base}/songs/${encodeURIComponent(songId)}`, {
       include: "albums",
+      "include[albums]": "record-labels",
     }),
     songId,
   );
   if (!song) throw new Error("This song could not be found.");
-  const albumId = firstRelatedId(song, "albums");
-  const album = albumId
-    ? await loadAlbumWithLabel(request, base, albumId)
-    : undefined;
+  const included = firstRelated(song, "albums");
+  const album =
+    included && !carriesLabel(included)
+      ? ((await loadAlbumWithLabel(request, base, included.id)) ?? included)
+      : included;
   const info = normalizeSongInfo(song, album);
   if (!info) throw new Error("This song could not be found.");
   return info;

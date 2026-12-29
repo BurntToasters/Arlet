@@ -1,16 +1,12 @@
 #!/usr/bin/env node
 // Stream handoff and expired sign-in against the MusicKit fixture
-// (docs/TESTING.md "Stream handoff and sign-in expiry"): the handoff stops
-// MusicKit and Play resumes in place; a rejected token shows the banner with
-// one probe and keeps data until reauthorization; a license error with a
-// healthy token does not; every successful Sign in again clears old pins and
-// the saved queue. The 60 s delay is shortened by remapping setTimeout
-// (removed before Play). The 30 s probe cooldown uses the app's own Date.now,
-// so the page reloads first and the one second-probe check waits. Leaves the
-// app signed in and healthy. Failure modes for overlapping failed sign-ins:
-// cancelling one popup drops the fence while another is pending; rejecting
-// the last popup leaves data fenced so the next startup deletes the library
-// cache, pins and queue; an early rejection unblocks before the other ends.
+// (docs/TESTING.md "Stream handoff and sign-in expiry"). Sign in again clears
+// the saved queue and keeps pins only for the Apple ID that owns them. The 60 s
+// delay is shortened by remapping setTimeout (removed before Play); the 30 s
+// probe cooldown uses the app's own Date.now, so the page reloads first. Leaves
+// the app signed in and healthy. A cancelled sign-in whose window stays open
+// must keep data fenced and be taken up by the next sign-in. Apple's window and
+// a MusicKit that is still starting are stood in for by added page scripts.
 
 import {
   fixtureCall,
@@ -483,7 +479,14 @@ export async function signInFromSettings(page) {
  * Apple ID keeps the pins; another Apple ID shows none of them, and a Sign out
  * leaves none to bring back.
  */
-async function freshSignIn(page, check) {
+/** Whether the library database or its log still holds `text` on disk. */
+const libraryFilesHold = (dataDir, text) =>
+  ["", "-wal"].some((suffix) => {
+    const file = path.join(dataDir, "..", "local", `arlet-library.db${suffix}`);
+    return fs.existsSync(file) && fs.readFileSync(file).includes(text);
+  });
+
+async function freshSignIn(page, check, dataDir) {
   const pinned = await pinFixturePlaylist(page);
   const seeded = (await storedPinIds(page))?.includes(FIXTURE_PIN_ID) === true;
   check(
@@ -566,8 +569,19 @@ async function freshSignIn(page, check) {
   );
 
   const repinned = await pinFixturePlaylist(page);
+  // The saved library names the playlist until sign-out wipes it.
+  const listed = await cachedLibraryShown(page);
+  await sleep(1000);
+  const namedBefore = libraryFilesHold(dataDir, "Fixture Playlist");
   const signedOutClicked = await clickSignOut(page);
   const signedOut = await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
+  await sleep(1000);
+  const namedAfter = libraryFilesHold(dataDir, "Fixture Playlist");
+  check(
+    "sign-out leaves no library title in the database or its log",
+    listed && namedBefore && signedOut && !namedAfter,
+    { listed, namedBefore, signedOut, namedAfter },
+  );
   const signedInAgain = await signInFromSettings(page);
   await sleep(1000);
   const afterSignOut = await pinKept(page);
@@ -949,6 +963,41 @@ async function signInAgain(page, check) {
     },
   );
   await fixtureCall(page, "configure", [{ otherAccount: false }]);
+
+  const sameReady =
+    (await pinFixturePlaylist(page)) && (await startPlayback(page));
+  await sleep(2500);
+  await openHash(page, "#/settings");
+  const sameAt = await mark(page);
+  const sameStarted = await startHeldSignInAgain(page);
+  const sameAsked = await waitForTransition(page, sameAt, "authorize");
+  const sameDone = await waitFor(
+    page,
+    `[...document.querySelectorAll("button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled) && document.querySelector(${q(STATUS)})?.textContent.includes("Connected")`,
+    15_000,
+  );
+  const samePins = await storedPinIds(page);
+  const sameShown = await pinKept(page);
+  const sameSession = await savedPlaybackSession(page);
+  check(
+    "Sign in again with the same Apple ID keeps the pins and drops the queue",
+    sameReady &&
+      sameStarted.clicked &&
+      sameAsked &&
+      sameDone &&
+      sameShown &&
+      samePins?.includes(FIXTURE_PIN_ID) === true &&
+      sameSession === null,
+    {
+      sameReady,
+      sameStarted,
+      sameAsked,
+      sameDone,
+      shown: sameShown,
+      pins: samePins,
+      session: sameSession,
+    },
+  );
 }
 
 /** A parked station resumes as a station, not as loose songs. */
@@ -1058,6 +1107,12 @@ async function startHeldSignInAgain(page) {
 
 /** Cancels the pending re-auth from the account card, leaving its popup held. */
 async function cancelHeldSignInAgain(page) {
+  // The route or the pending state may not have rendered yet.
+  await waitFor(
+    page,
+    `Boolean(document.querySelector('.account-card button[data-action="cancel-sign-in"]'))`,
+    8000,
+  );
   const clicked = await page.evaluate(`
     const button = document.querySelector('.account-card button[data-action="cancel-sign-in"]');
     button?.click();
@@ -1091,6 +1146,7 @@ async function overlappingSignIns(page, check) {
     { ...seed, pins: seedPins, session: seedSession },
   );
 
+  await page.evaluate("window.__ARLET_E2E_WINDOW_STUCK__ = true; return true;");
   await openHash(
     page,
     "#/settings",
@@ -1128,21 +1184,37 @@ async function overlappingSignIns(page, check) {
     },
   );
 
+  const againAt = await mark(page);
   const second = await clickNotice(page, "Sign in again");
-  const secondHeld = await waitFor(
-    page,
-    `${FIXTURE}.snapshot().authorizeHeld === 2`,
-    8000,
-  );
   const pendingSecond = await waitFor(
     page,
     `Boolean(document.querySelector('.account-card button[data-action="cancel-sign-in"]'))`,
     8000,
   );
+  await sleep(500);
+  const againTrace = await since(page, againAt);
+  const takenUp = await page.evaluate(`return {
+    held: ${FIXTURE}.snapshot().authorizeHeld,
+    focused: window.__ARLET_E2E_POPUPS__?.at(-1)?.focused ?? null,
+  };`);
+  check(
+    "Sign in again while the cancelled window is still open takes it up and focuses it",
+    second &&
+      pendingSecond &&
+      takenUp.held === 1 &&
+      takenUp.focused > 0 &&
+      !againTrace.transitions.some((item) => item.type === "unauthorize"),
+    {
+      second,
+      pendingSecond,
+      takenUp,
+      types: againTrace.transitions.map((item) => item.type),
+    },
+  );
   await fixtureCall(page, "configure", [
     { hangAuthorize: false, rejectAuthorize: true },
   ]);
-  const releasedBoth = await fixtureCall(page, "releaseAuthorize");
+  const released = await fixtureCall(page, "releaseAuthorize");
   const settledBoth = await waitFor(
     page,
     `${FIXTURE}.snapshot().authorizeHeld === 0 && !document.querySelector('.account-card button[data-action="cancel-sign-in"]')`,
@@ -1160,36 +1232,12 @@ async function overlappingSignIns(page, check) {
     })()`,
     5000,
   );
-  const fenceAfterBoth = await accountDataFence(page);
-  const traceAfterBoth = await snapshot(page);
-  const rejectedAfterBoth = traceAfterBoth.transitions.filter(
-    (item) => item.type === "authorize" && item.rejected === true,
-  ).length;
-  const pinsAfterBoth = await pinsOf(page);
   check(
-    "rejecting both overlapping Sign in again popups restores the fence without clearing data",
-    second &&
-      secondHeld &&
-      pendingSecond &&
-      releasedBoth === 2 &&
-      settledBoth &&
-      fenceRestored &&
-      Array.isArray(fenceAfterBoth) &&
-      fenceAfterBoth.length === 0 &&
-      rejectedAfterBoth === 2 &&
-      (await pinKept(page)),
-    {
-      second,
-      secondHeld,
-      pendingSecond,
-      releasedBoth,
-      settledBoth,
-      fenceRestored,
-      fence: fenceAfterBoth,
-      rejected: rejectedAfterBoth,
-      pins: pinsAfterBoth,
-    },
+    "rejecting the taken-up Sign in again restores the fence without clearing data",
+    released === 1 && settledBoth && fenceRestored && (await pinKept(page)),
+    { released, settledBoth, fenceRestored, pins: await pinsOf(page) },
   );
+  await fixtureCall(page, "configure", [{ rejectAuthorize: false }]);
 
   const restarted = await reloadWithOfflineAccountData(page);
   const libraryShown = await cachedLibraryShown(page);
@@ -1228,149 +1276,10 @@ async function overlappingSignIns(page, check) {
     `document.querySelector(${q(STATUS)})?.textContent.includes("Connected") && ${FIXTURE}.snapshot().authorized === true`,
     20_000,
   );
-  const reseeded = await seedAccountData(page);
-  check(
-    "persisted data is ready again before the early-rejection overlap check",
-    healthy &&
-      connected &&
-      reseeded.library &&
-      reseeded.pinned &&
-      reseeded.playing,
-    { healthy, connected, reseeded },
-  );
-
-  await openHash(
-    page,
-    "#/settings",
-    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
-    15_000,
-  );
-  await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
-  const firstAgain = await startHeldSignInAgain(page);
-  const firstAgainHeld = await waitFor(
-    page,
-    `${FIXTURE}.snapshot().authorizeHeld === 1`,
-    8000,
-  );
-  const firstAgainCancelled = await cancelHeldSignInAgain(page);
-  const noticeAgain = await noticeShown(page);
-  const secondAgain = await clickNotice(page, "Sign in again");
-  const secondAgainHeld = await waitFor(
-    page,
-    `${FIXTURE}.snapshot().authorizeHeld === 2`,
-    8000,
-  );
-  await fixtureCall(page, "configure", [
-    { hangAuthorize: false, rejectAuthorize: true },
-  ]);
-  const releasedFirst = await fixtureCall(page, "releaseAuthorize", [1]);
-  const firstRejected = await waitFor(
-    page,
-    `(() => {
-      const trace = ${FIXTURE}.snapshot();
-      return trace.authorizeHeld === 1 &&
-        trace.transitions.filter((item) => item.type === "authorize" && item.rejected === true).length === 1;
-    })()`,
-    8000,
-  );
-  await sleep(150);
-  const fenceWhileSecondPending = await accountDataFence(page);
-  const secondPending = await waitFor(
-    page,
-    `Boolean(document.querySelector('.account-card button[data-action="cancel-sign-in"]')) && ${FIXTURE}.snapshot().authorizeHeld === 1`,
-    5000,
-  );
-  check(
-    "when the first overlapping popup rejects while the second is pending, the data stays fenced",
-    firstAgain.ready &&
-      firstAgain.clicked &&
-      firstAgainHeld &&
-      firstAgainCancelled.clicked &&
-      firstAgainCancelled.cleared &&
-      noticeAgain &&
-      secondAgain &&
-      secondAgainHeld &&
-      releasedFirst === 1 &&
-      firstRejected &&
-      secondPending &&
-      Array.isArray(fenceWhileSecondPending) &&
-      ACCOUNT_DATA_CATEGORIES.every((category) =>
-        fenceWhileSecondPending.includes(category),
-      ),
-    {
-      firstAgain,
-      firstAgainHeld,
-      firstAgainCancelled,
-      noticeAgain,
-      secondAgain,
-      secondAgainHeld,
-      releasedFirst,
-      firstRejected,
-      secondPending,
-      fence: fenceWhileSecondPending,
-    },
-  );
-
-  const releasedSecond = await fixtureCall(page, "releaseAuthorize", [1]);
-  const secondSettled = await waitFor(
-    page,
-    `(() => {
-      const trace = ${FIXTURE}.snapshot();
-      return trace.authorizeHeld === 0 &&
-        !document.querySelector('.account-card button[data-action="cancel-sign-in"]') &&
-        trace.transitions.filter((item) => item.type === "authorize" && item.rejected === true).length === 2;
-    })()`,
-    15_000,
-  );
-  const fenceAfterSecond = await waitFor(
-    page,
-    `(() => {
-      try {
-        const value = JSON.parse(localStorage.getItem(${q(ACCOUNT_DATA_FENCE_KEY)}));
-        return Array.isArray(value?.blocked) && value.blocked.length === 0;
-      } catch {
-        return false;
-      }
-    })()`,
-    5000,
-  );
-  const fenceAfterEarlyRejection = await accountDataFence(page);
-  const pinsAfterEarlyRejection = await storedPinIds(page);
-  const sessionAfterEarlyRejection = await savedPlaybackSession(page);
-  check(
-    "when the second overlapping popup rejects, the fence is restored and the data stays",
-    releasedSecond === 1 &&
-      secondSettled &&
-      fenceAfterSecond &&
-      Array.isArray(fenceAfterEarlyRejection) &&
-      fenceAfterEarlyRejection.length === 0 &&
-      Array.isArray(pinsAfterEarlyRejection) &&
-      pinsAfterEarlyRejection.includes(FIXTURE_PIN_ID) &&
-      Array.isArray(sessionAfterEarlyRejection?.items) &&
-      sessionAfterEarlyRejection.items.length > 0,
-    {
-      releasedSecond,
-      secondSettled,
-      fenceAfterSecond,
-      fence: fenceAfterEarlyRejection,
-      pins: pinsAfterEarlyRejection,
-      session: sessionAfterEarlyRejection,
-    },
-  );
-
-  await fixtureCall(page, "configure", [
-    { hangAuthorize: false, rejectAuthorize: false },
-  ]);
-  const recovered = await reloadWithFixtureOptions(page, {});
-  const healthyAgain = await waitFor(
-    page,
-    `document.querySelector(${q(STATUS)})?.textContent.includes("Connected") && ${FIXTURE}.snapshot().authorized === true`,
-    20_000,
-  );
   check(
     "overlapping failed sign-ins leave the app signed in and healthy",
-    recovered && healthyAgain,
-    { recovered, healthyAgain },
+    healthy && connected,
+    { healthy, connected },
   );
 }
 
@@ -1491,6 +1400,7 @@ async function signInLeftOpen(page, check) {
  * the button does nothing, with no window and no message.
  */
 async function signInWithOldWindowOpen(page, check) {
+  await page.evaluate("window.__ARLET_E2E_WINDOW_STUCK__ = true; return true;");
   await openHash(page, "#/settings");
   await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
   const started = await startHeldSignInAgain(page);
@@ -1512,7 +1422,7 @@ async function signInWithOldWindowOpen(page, check) {
     5000,
   );
   check(
-    "Sign in while an old Apple window is open after Sign out says to close it",
+    "Sign in while an Apple window that will not close is open after Sign out says to close it",
     started.clicked && held && signedOut && ready && clicked && told,
     { started, held, signedOut, ready, clicked, told },
   );
@@ -1813,6 +1723,714 @@ async function revocation(page, check, artifactDir, dataDir) {
   }
 }
 
+/**
+ * Live MusicKit opens Apple's window from authorize(), looks every 500 ms
+ * whether it closed, and then rejects with "Unauthorized", for the first of two
+ * attempts only. This stands in for that without a real window: close() on it
+ * is what the app calls, and __ARLET_E2E_WINDOW_STUCK__ makes it do nothing.
+ */
+const SIGN_IN_WINDOW_SCRIPT = `(() => {
+  const popups = [];
+  window.__ARLET_E2E_POPUPS__ = popups;
+  window.open = () => {
+    const popup = {
+      closed: false,
+      focused: 0,
+      close() {
+        if (!window.__ARLET_E2E_WINDOW_STUCK__) this.closed = true;
+      },
+      focus() {
+        this.focused += 1;
+      },
+    };
+    popups.push(popup);
+    return popup;
+  };
+  const musicKit = window.MusicKit;
+  if (!musicKit) return;
+  const configure = musicKit.configure.bind(musicKit);
+  musicKit.configure = (options) => {
+    const instance = configure(options);
+    const authorize = instance.authorize.bind(instance);
+    let polling = false;
+    instance.authorize = () => {
+      if (instance.isAuthorized) return authorize();
+      const before = popups.length;
+      const attempt = authorize();
+      const popup = popups.length > before ? popups.at(-1) : window.open("about:blank");
+      if (polling) return attempt;
+      polling = true;
+      return new Promise((resolve, reject) => {
+        const end = (settle, value) => {
+          clearInterval(timer);
+          polling = false;
+          popup.closed = true;
+          settle(value);
+        };
+        const timer = setInterval(() => {
+          if (popup.closed) end(reject, new Error("Unauthorized"));
+        }, 500);
+        attempt.then(
+          (token) => end(resolve, token),
+          (error) => end(reject, error),
+        );
+      });
+    };
+    return instance;
+  };
+})();`;
+
+/** MusicKit does not finish starting until the test lets it, or fails it. */
+const HELD_START_SCRIPT = `(() => {
+  const musicKit = window.MusicKit;
+  if (!musicKit) return;
+  const configure = musicKit.configure.bind(musicKit);
+  musicKit.configure = (options) =>
+    new Promise((resolve, reject) => {
+      window.__ARLET_E2E_START__ = {
+        run: () => resolve(configure(options)),
+        fail: () => reject(new Error("Fixture MusicKit failed to start")),
+      };
+    });
+})();`;
+
+/** Runs `body` with a script added to every page loaded meanwhile. */
+async function withPageScript(page, source, body) {
+  const script = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source,
+  });
+  try {
+    return await body();
+  } finally {
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", {
+      identifier: script.identifier,
+    });
+  }
+}
+
+/** Runs `body` with the stand-in sign-in window, then reloads without it. */
+async function withSignInWindow(page, body) {
+  try {
+    await withPageScript(page, SIGN_IN_WINDOW_SCRIPT, async () => {
+      await reloadWithFixtureOptions(page, {});
+      await waitFor(
+        page,
+        `document.querySelector(${q(STATUS)})?.textContent.includes("Connected")`,
+        20_000,
+      );
+      await body();
+    });
+  } finally {
+    await reloadWithFixtureOptions(page, {});
+  }
+}
+
+const popupState = (page) =>
+  page.evaluate(`
+    const popups = window.__ARLET_E2E_POPUPS__ ?? [];
+    return {
+      count: popups.length,
+      closed: popups.at(-1)?.closed ?? null,
+    };`);
+
+const toastShown = (page, text, timeoutMs = 5000) =>
+  waitFor(
+    page,
+    `[...document.querySelectorAll(".action-toast-message")].some((node) => node.textContent === ${q(text)})`,
+    timeoutMs,
+  );
+
+const clickButton = (page, text, scope = "") =>
+  page.evaluate(`
+    const button = [...document.querySelectorAll(${q(`${scope} button`.trim())})]
+      .find((node) => node.textContent.trim() === ${q(text)} && !node.disabled);
+    button?.click();
+    return Boolean(button);`);
+
+/** Ends the attempts the fixture still holds, so none authorizes it later. */
+async function drainHeldSignIns(page) {
+  await fixtureCall(page, "configure", [
+    { hangAuthorize: false, rejectAuthorize: true },
+  ]);
+  await fixtureCall(page, "releaseAuthorize");
+  await fixtureCall(page, "configure", [{ rejectAuthorize: false }]);
+}
+
+const FENCE_EMPTY = `(() => {
+  try {
+    return JSON.parse(localStorage.getItem(${q(ACCOUNT_DATA_FENCE_KEY)}))?.blocked?.length === 0;
+  } catch {
+    return false;
+  }
+})()`;
+
+/**
+ * Cancel and Sign out close Apple's window. Failure modes: the window stays
+ * and the attempt never ends; every later sign-in asks to close a window that
+ * is gone; a closed window shows MusicKit's own word as the message.
+ */
+async function signInWindow(page, check) {
+  await openHash(page, "#/settings");
+  await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
+  const started = await startHeldSignInAgain(page);
+  const held = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 1`,
+    8000,
+  );
+  const cancelled = await cancelHeldSignInAgain(page);
+  const ended = await waitFor(page, FENCE_EMPTY, 5000);
+  const afterCancel = await popupState(page);
+  check(
+    "Cancel closes Apple's sign-in window and ends the attempt",
+    started.clicked &&
+      held &&
+      cancelled.cleared &&
+      afterCancel.closed === true &&
+      ended,
+    { started, held, cancelled, afterCancel, ended },
+  );
+  await drainHeldSignIns(page);
+
+  await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
+  const again = await startHeldSignInAgain(page);
+  const heldAgain = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 1`,
+    8000,
+  );
+  // The banner's Sign out is off while a sign-in waits; Settings' is not.
+  const signedOut = await clickButton(page, "Sign out", ".account-card");
+  const ready = await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
+  const afterSignOut = await popupState(page);
+  await drainHeldSignIns(page);
+  const signedIn = await signInFromSettings(page);
+  check(
+    "Sign out closes Apple's sign-in window, and Sign in then works",
+    again.clicked &&
+      heldAgain &&
+      signedOut &&
+      ready &&
+      afterSignOut.closed === true &&
+      signedIn,
+    { again, heldAgain, signedOut, ready, afterSignOut, signedIn },
+  );
+
+  await clickSignOut(page);
+  await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
+  await fixtureCall(page, "configure", [{ hangAuthorize: true }]);
+  const asked = await clickButton(page, "Sign in", ".account-card");
+  const open = await waitFor(
+    page,
+    `${FIXTURE}.snapshot().authorizeHeld === 1`,
+    8000,
+  );
+  // The user closes Apple's window.
+  await page.evaluate(
+    "window.__ARLET_E2E_POPUPS__.at(-1).closed = true; return true;",
+  );
+  const plain = await toastShown(
+    page,
+    "Sign-in wasn't finished. Try again when you're ready.",
+  );
+  const toasts = await page.evaluate(
+    `return [...document.querySelectorAll(".action-toast-message")].map((node) => node.textContent);`,
+  );
+  check(
+    "closing Apple's sign-in window says in plain words that sign-in wasn't finished",
+    asked && open && plain,
+    { asked, open, plain, toasts },
+  );
+  await drainHeldSignIns(page);
+  await signInFromSettings(page);
+}
+
+/**
+ * Sign in pressed on Home with saved pins, cancelled, and then finished in the
+ * window that stayed open. Failure modes: Home offers no way out while the
+ * window waits; the finished sign-in deletes the pins without restoring them.
+ */
+async function cancelledThenFinished(page, check) {
+  const pinned = await pinFixturePlaylist(page);
+  await reloadWithFixtureOptions(page, { startUnauthorized: true });
+  await fixtureCall(page, "configure", [
+    { startUnauthorized: false, hangAuthorize: true },
+  ]);
+  await page.evaluate("window.__ARLET_E2E_WINDOW_STUCK__ = true; return true;");
+  await openHash(page, "#/home");
+  await waitFor(page, `Boolean(document.querySelector(".welcome-card"))`);
+  const clicked = await clickButton(
+    page,
+    "Sign in to Apple Music",
+    ".welcome-card",
+  );
+  const offered = await waitFor(
+    page,
+    `Boolean(document.querySelector('.welcome-card button[data-action="cancel-sign-in"]')) && document.querySelector(".welcome-card")?.textContent.includes("Finish signing in in the Apple Music window.")`,
+    5000,
+  );
+  check(
+    "Home offers Cancel and names Apple's window while a sign-in waits",
+    clicked && offered,
+    { clicked, offered },
+  );
+  await openHash(page, "#/settings");
+  const cancelled = await cancelHeldSignInAgain(page);
+
+  await fixtureCall(page, "configure", [{ hangAuthorize: false }]);
+  const released = await fixtureCall(page, "releaseAuthorize");
+  const connected = await waitFor(
+    page,
+    `document.querySelector(${q(STATUS)})?.textContent.includes("Connected")`,
+    15_000,
+  );
+  const shown = await waitFor(
+    page,
+    `[...document.querySelectorAll(${q(PINS)})].some((node) => node.textContent.startsWith("Fixture Playlist"))`,
+    10_000,
+  );
+  const saved = await storedPinIds(page);
+  check(
+    "a cancelled sign-in finished in its window keeps the pins",
+    pinned &&
+      cancelled.clicked &&
+      released === 1 &&
+      connected &&
+      shown &&
+      saved?.includes(FIXTURE_PIN_ID) === true,
+    { pinned, cancelled, released, connected, shown, saved },
+  );
+}
+
+/** Offline, Sign in again must not drop the sign-in that works. */
+async function offlineSignInAgain(page, check) {
+  await openHash(page, "#/settings");
+  const at = await mark(page);
+  let told = false;
+  let started;
+  try {
+    await page.evaluate(`
+      Object.defineProperty(navigator, "onLine", { configurable: true, get: () => false });
+      return true;`);
+    started = await startHeldSignInAgain(page);
+    told = await toastShown(
+      page,
+      "You're offline. Connect, then sign in again.",
+    );
+  } finally {
+    await page.evaluate("delete navigator.onLine; return true;");
+  }
+  await sleep(500);
+  const after = await since(page, at);
+  const ui = await uiOf(page);
+  check(
+    "Sign in again while offline says so and keeps the sign-in",
+    started?.clicked &&
+      told &&
+      !after.transitions.some((item) => item.type === "unauthorize") &&
+      after.trace.authorized === true &&
+      !ui.notice &&
+      ui.status?.includes("Connected"),
+    {
+      started,
+      told,
+      types: after.transitions.map((item) => item.type),
+      authorized: after.trace.authorized,
+      ui,
+    },
+  );
+}
+
+/** Apple's logout can take long; both buttons that wait for it must say so. */
+async function slowLogout(page, check) {
+  await openHash(page, "#/settings");
+  await fixtureCall(page, "configure", [{ unauthorizeDelayMs: 3000 }]);
+  const started = await startHeldSignInAgain(page);
+  const said = await waitFor(
+    page,
+    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Signing in…") && Boolean(document.querySelector('.account-card button[data-action="cancel-sign-in"]'))`,
+    1000,
+  );
+  check(
+    "Sign in again shows Signing in while Apple's logout runs",
+    started.clicked && said,
+    { started, said },
+  );
+  await waitFor(
+    page,
+    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Sign in again" && !node.disabled)`,
+    20_000,
+  );
+
+  const clicked = await clickSignOut(page);
+  const signingOut = await waitFor(
+    page,
+    `[...document.querySelectorAll(".account-card button")].some((node) => node.textContent.trim() === "Signing out…" && node.disabled)`,
+    1000,
+  );
+  const shown = await page.evaluate(`return {
+    card: document.querySelector(".account-card")?.textContent ?? null,
+    status: document.querySelector(${q(STATUS)})?.textContent.trim() ?? null,
+  };`);
+  check(
+    "Sign out shows Signing out, not an unstarted Apple Music, while the logout runs",
+    clicked &&
+      signingOut &&
+      !shown.card?.includes("has not started") &&
+      !shown.status?.includes("Starting"),
+    { clicked, signingOut, ...shown },
+  );
+  await waitFor(page, SIGN_IN_BUTTON_READY, 20_000);
+  await reloadWithFixtureOptions(page, {});
+}
+
+/** MusicKit keeps its queue through stop(); Arlet must not show it again. */
+async function oldQueueAfterSignOut(page, check) {
+  const playing = await startPlayback(page);
+  const signedOut = await clickSignOut(page);
+  const ready = await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
+  const toggle = 'input[aria-describedby="autoplay-help"]';
+  const toggled = await waitFor(
+    page,
+    `document.querySelector(${q(toggle)}) && !document.querySelector(${q(toggle)}).disabled`,
+    10_000,
+  );
+  await page.evaluate(
+    `document.querySelector(${q(toggle)})?.click(); return true;`,
+  );
+  await sleep(1000);
+  const ui = await uiOf(page);
+  check(
+    "switching Autoplay after Sign out does not bring the old queue back",
+    playing && signedOut && ready && toggled && ui.title === "Nothing playing",
+    { playing, signedOut, ready, toggled, ui },
+  );
+  await page.evaluate(
+    `document.querySelector(${q(toggle)})?.click(); return true;`,
+  );
+  await signInFromSettings(page);
+}
+
+/** Reloads with MusicKit held at its start, after `options` reach the fixture. */
+export async function reloadHeld(page, options = {}) {
+  const origin = await page.evaluate("return performance.timeOrigin;");
+  const source = `${HELD_START_SCRIPT}
+    window.__ARLET_E2E_MUSIC__?.configure(${q(options)});`;
+  return withPageScript(page, source, async () => {
+    await page.send("Page.reload", { ignoreCache: true });
+    return waitFor(
+      page,
+      `performance.timeOrigin !== ${q(origin)} && window.__ARLET_E2E_START__ && document.querySelector(".app-shell .player-bar")`,
+      30_000,
+    );
+  });
+}
+
+/** What a page that needs the sign-in shows right now. */
+async function pageState(page, hash) {
+  await openHash(page, hash);
+  await sleep(400);
+  return page.evaluate(`
+    const main = document.querySelector(".content-scroll") ?? document.body;
+    return {
+      headings: [...main.querySelectorAll("h1, h2")].map((node) => node.textContent.trim()),
+      welcome: Boolean(main.querySelector(".welcome-card")),
+      connecting: main.textContent.includes("Connecting to Apple Music"),
+      skeleton: Boolean(main.querySelector(".starting-state .skeleton-shape")),
+      reconnect: [...main.querySelectorAll("button")].some((node) => node.textContent.trim() === "Reconnect"),
+    };`);
+}
+
+const asksToSignIn = (state) =>
+  state.welcome ||
+  state.headings.some(
+    (text) => text.startsWith("Sign in") || text.startsWith("Connect your"),
+  );
+
+/**
+ * While MusicKit starts, and when it cannot. Failure modes: someone signed in
+ * is welcomed as new on every launch; a new user sees a welcome with a button
+ * that does nothing yet; a failed start leaves a dead Sign in button.
+ */
+async function startupStates(page, check) {
+  const routes = ["#/home", "#/browse", "#/radio", "#/album/album-1"];
+  await openHash(page, "#/home");
+  const held = await reloadHeld(page);
+  const starting = {};
+  for (const hash of routes) starting[hash] = await pageState(page, hash);
+  check(
+    "a signed-in user sees pages loading, not a sign-in welcome, while MusicKit starts",
+    held &&
+      Object.values(starting).every(
+        (state) =>
+          !asksToSignIn(state) &&
+          state.connecting &&
+          state.skeleton &&
+          state.headings.length > 0,
+      ),
+    { held, starting },
+  );
+  await page.evaluate("window.__ARLET_E2E_START__.run(); return true;");
+  await waitFor(
+    page,
+    `document.querySelector(${q(STATUS)})?.textContent.includes("Connected")`,
+    20_000,
+  );
+
+  await openHash(page, "#/home");
+  await clickSignOut(page);
+  await waitFor(page, SIGN_IN_BUTTON_READY, 15_000);
+  await openHash(page, "#/home");
+  const heldNew = await reloadHeld(page, { startUnauthorized: true });
+  const fresh = await pageState(page, "#/home");
+  await page.evaluate("window.__ARLET_E2E_START__.run(); return true;");
+  const welcomed = await waitFor(
+    page,
+    `Boolean(document.querySelector(".welcome-card"))`,
+    20_000,
+  );
+  check(
+    "a new user sees the welcome only once MusicKit is ready",
+    heldNew &&
+      !asksToSignIn(fresh) &&
+      fresh.connecting &&
+      !fresh.skeleton &&
+      welcomed,
+    { heldNew, fresh, welcomed },
+  );
+
+  const heldFailed = await reloadHeld(page, { startUnauthorized: true });
+  await page.evaluate("window.__ARLET_E2E_START__.fail(); return true;");
+  await waitFor(
+    page,
+    `document.querySelector(${q(STATUS)})?.textContent.includes("connect")`,
+    10_000,
+  );
+  const failed = {};
+  for (const hash of ["#/browse", "#/radio"]) {
+    failed[hash] = await pageState(page, hash);
+  }
+  check(
+    "when MusicKit cannot start, Browse and Radio say so and offer Reconnect",
+    heldFailed &&
+      Object.values(failed).every(
+        (state) =>
+          !asksToSignIn(state) &&
+          state.reconnect &&
+          state.headings.includes(
+            "Arlet can't connect to Apple Music right now",
+          ),
+      ),
+    { heldFailed, failed },
+  );
+  await page.evaluate(
+    `sessionStorage.removeItem("arlet-musickit-recovery-attempt"); location.hash = "#/home"; return true;`,
+  );
+  await reloadWithFixtureOptions(page, {});
+}
+
+const SEARCH_BOX = '.search-form input[role="combobox"]';
+
+const accountLine = (page) =>
+  page.evaluate(`
+    const link = document.querySelector(".account-link");
+    return {
+      title: link?.querySelector("strong")?.textContent ?? null,
+      detail: link?.querySelector("small")?.textContent ?? null,
+      label: link?.getAttribute("aria-label") ?? null,
+    };`);
+
+/**
+ * Search and the sidebar around a start and a sign-out. Failure modes: both
+ * ask someone who is signed in to sign in; a term typed early is lost or never
+ * searched; a waiting sign-in cannot be cancelled from Search.
+ */
+async function searchAndSidebar(page, check) {
+  await openHash(page, "#/home");
+  const held = await reloadHeld(page);
+  const startingLine = await accountLine(page);
+  const hint = await page.evaluate(`
+    const node = document.querySelector(".sidebar-search-open");
+    return {
+      title: node?.getAttribute("title") ?? null,
+      keys: node?.getAttribute("aria-keyshortcuts") ?? null,
+    };`);
+  check(
+    "the sidebar Search button names Ctrl+K",
+    hint.title === "Search (Ctrl+K)" && hint.keys === "Control+K",
+    hint,
+  );
+
+  await openHash(
+    page,
+    "#/search",
+    `Boolean(document.querySelector(${q(SEARCH_BOX)}))`,
+  );
+  await page.evaluate(`
+    const box = document.querySelector(${q(SEARCH_BOX)});
+    box.value = "discovery";
+    box.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    return true;`);
+  // Past the typing delay, so the search has been sent once already.
+  await sleep(1000);
+  const starting = await page.evaluate(`
+    const main = document.querySelector(".content-scroll");
+    return {
+      connecting: main?.textContent.includes("Connecting to Apple Music") === true,
+      asks: main?.textContent.includes("Sign in to search Apple Music") === true,
+      term: document.querySelector(${q(SEARCH_BOX)})?.value ?? null,
+    };`);
+  await page.evaluate("window.__ARLET_E2E_START__.run(); return true;");
+  const searched = await waitFor(
+    page,
+    `document.querySelector("#search-source-panel")?.textContent.includes("Discovery Search Song 1") === true`,
+    20_000,
+  );
+
+  await fixtureCall(page, "configure", [{ unauthorizeDelayMs: 3000 }]);
+  const signedOut = await clickSignOut(page);
+  const saysSigningOut = await waitFor(
+    page,
+    `document.querySelector(".account-link small")?.textContent === "Signing out…"`,
+    1500,
+  );
+  const signingOutLine = await accountLine(page);
+  const at = await mark(page);
+  await page.evaluate(
+    `document.querySelector(".account-link")?.click(); return true;`,
+  );
+  const signedOutReady = await waitFor(page, SIGN_IN_BUTTON_READY, 20_000);
+  const signedOutLine = await accountLine(page);
+  const asked = typesOf((await since(page, at)).transitions, "authorize");
+  check(
+    "the sidebar account line says Connecting and Signing out, not Sign in",
+    held &&
+      startingLine.title === "Apple Music" &&
+      startingLine.detail === "Connecting…" &&
+      signedOut &&
+      saysSigningOut &&
+      signingOutLine.title === "Apple Music" &&
+      asked.length === 0 &&
+      signedOutReady &&
+      signedOutLine.detail === "Connect account",
+    {
+      held,
+      startingLine,
+      signingOutLine,
+      signedOutLine,
+      asked: asked.length,
+    },
+  );
+
+  await fixtureCall(page, "configure", [
+    { unauthorizeDelayMs: 0, hangAuthorize: true },
+  ]);
+  await openHash(
+    page,
+    "#/search",
+    `document.querySelector(".content-scroll")?.textContent.includes("Sign in to search Apple Music")`,
+  );
+  const clicked = await clickButton(
+    page,
+    "Sign in",
+    ".content-scroll .empty-action",
+  );
+  const offered = await waitFor(
+    page,
+    `Boolean(document.querySelector('.content-scroll button[data-action="cancel-sign-in"]')) && document.querySelector(".content-scroll")?.textContent.includes("Finish signing in in the Apple Music window.")`,
+    5000,
+  );
+  await page.evaluate(
+    `document.querySelector('.content-scroll button[data-action="cancel-sign-in"]')?.click(); return true;`,
+  );
+  const offeredAgain = await waitFor(
+    page,
+    `!document.querySelector('.content-scroll button[data-action="cancel-sign-in"]') && [...document.querySelectorAll(".content-scroll .empty-action button")].some((node) => node.textContent.trim() === "Sign in" && !node.disabled)`,
+    5000,
+  );
+  check(
+    "Search waits for MusicKit with the typed term, and can cancel a sign-in",
+    held &&
+      starting.connecting &&
+      !starting.asks &&
+      starting.term === "discovery" &&
+      searched &&
+      clicked &&
+      offered &&
+      offeredAgain,
+    { held, starting, searched, clicked, offered, offeredAgain },
+  );
+  await drainHeldSignIns(page);
+  await signInFromSettings(page);
+}
+
+/** Holds back the answers of the clear and of the reads that run beside it. */
+const SLOW_STARTUP_IO_SCRIPT = `(() => {
+  const delays = {
+    library_cache_clear: 1500,
+    load_pins: 3000,
+    load_playback_session: 3000,
+  };
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    let wait;
+    try {
+      const url = new URL(String(input?.url ?? input));
+      if (url.hostname === "ipc.localhost") {
+        wait = delays[decodeURIComponent(url.pathname.slice(1))];
+      }
+    } catch {}
+    const sent = nativeFetch(input, init);
+    return wait
+      ? sent.then((answer) => new Promise((resolve) => setTimeout(() => resolve(answer), wait)))
+      : sent;
+  };
+})();`;
+
+/**
+ * Only the library cache is left to clear at startup. Finishing that clear
+ * must not make the pins and queue being read look like old data.
+ */
+async function clearRetryBesideReads(page, check) {
+  const seed = await seedAccountData(page);
+  const before = await savedPlaybackSession(page);
+  await openHash(page, "#/home");
+  await withPageScript(page, SLOW_STARTUP_IO_SCRIPT, async () => {
+    await page.evaluate(`
+      localStorage.setItem(${q(ACCOUNT_DATA_FENCE_KEY)},
+        JSON.stringify({ version: 1, blocked: ["library"] }));
+      return true;`);
+    await reloadWithFixtureOptions(page, {});
+  });
+  const cleared = await waitFor(page, FENCE_EMPTY, 15_000);
+  const pinShown = await waitFor(
+    page,
+    `[...document.querySelectorAll(${q(PINS)})].some((node) => node.textContent.startsWith("Fixture Playlist"))`,
+    10_000,
+  );
+  const queueShown = await waitFor(
+    page,
+    `document.querySelector(${q(NOW_PLAYING)})?.textContent === "Track A"`,
+    10_000,
+  );
+  check(
+    "clearing the library cache at startup keeps the pins and saved queue being read",
+    seed.pinned &&
+      seed.playing &&
+      before !== null &&
+      cleared &&
+      pinShown &&
+      queueShown,
+    {
+      seed,
+      queued: before?.items?.length ?? null,
+      cleared,
+      pinShown,
+      queueShown,
+    },
+  );
+}
+
 /** Leaves the app signed in with the fixture authorized and unrejected. */
 async function restoreSignedIn(page, check) {
   await fixtureCall(page, "configure", [
@@ -1893,16 +2511,36 @@ export async function runAccountSession({ page, check, artifactDir, dataDir }) {
       licenseError(page, check, lastProbeAt),
     );
     await group(check, "fresh sign-in after the token is lost", () =>
-      freshSignIn(page, check),
+      freshSignIn(page, check, dataDir),
     );
     await group(check, "overlapping failed sign-ins", () =>
-      overlappingSignIns(page, check),
+      withSignInWindow(page, () => overlappingSignIns(page, check)),
     );
     await group(check, "sign-in left open across a restart", () =>
       signInLeftOpen(page, check),
     );
     await group(check, "sign in with an old window open", () =>
-      signInWithOldWindowOpen(page, check),
+      withSignInWindow(page, () => signInWithOldWindowOpen(page, check)),
+    );
+    await group(check, "closing the sign-in window", () =>
+      withSignInWindow(page, () => signInWindow(page, check)),
+    );
+    await group(check, "sign-in cancelled, then finished", () =>
+      withSignInWindow(page, () => cancelledThenFinished(page, check)),
+    );
+    await group(check, "Sign in again offline", () =>
+      offlineSignInAgain(page, check),
+    );
+    await group(check, "slow logout", () => slowLogout(page, check));
+    await group(check, "queue after sign-out", () =>
+      oldQueueAfterSignOut(page, check),
+    );
+    await group(check, "startup states", () => startupStates(page, check));
+    await group(check, "search and sidebar", () =>
+      searchAndSidebar(page, check),
+    );
+    await group(check, "account clear retried at startup", () =>
+      clearRetryBesideReads(page, check),
     );
     await group(check, "revocation", () =>
       revocation(page, check, artifactDir, dataDir),

@@ -229,6 +229,8 @@ function resetWorld(t) {
     "finalize-reset.js",
     "release-session.js",
     "safe-child-env.cjs",
+    "script-utils.js",
+    "direct-execution.mjs",
   ]) {
     cpSync(
       path.join(repoRoot, "scripts", name),

@@ -54,8 +54,11 @@ export type CacheInvoke = <T>(
 export class NativeLibraryCache implements LibraryCache {
   constructor(private readonly call: CacheInvoke = invoke as CacheInvoke) {}
 
+  /** Rust opens and migrates on first use, so one cheap read does it early. */
   async initialize(): Promise<void> {
-    // Rust opens and migrates the database on first use.
+    await this.call("library_cache_get_meta", {
+      scope: LIBRARY_CACHE_SCOPE,
+    }).catch(() => undefined);
   }
 
   async readPage<T>(
