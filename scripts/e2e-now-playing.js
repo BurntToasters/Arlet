@@ -212,7 +212,10 @@ const click = (page, expression) =>
 
 async function openNowPlaying(page) {
   await click(page, OPEN_NP);
-  return waitFor(page, `${NP} && ${NP}.contains(document.activeElement)`);
+  return waitFor(
+    page,
+    `${NP} && ${NP}.contains(document.activeElement) && ${NP}.getAnimations().every((item) => item.playState === "finished")`,
+  );
 }
 
 async function closeOverlay(page) {
@@ -824,6 +827,8 @@ async function chooseItem(page, id) {
 }
 
 async function closeMenu(page) {
+  const open = await page.evaluate(`return Boolean(${MENU});`);
+  if (!open) return true;
   await pressKey(page, "Escape", "Escape", 27);
   return waitFor(page, `!${MENU}`);
 }

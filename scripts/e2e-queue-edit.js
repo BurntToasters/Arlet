@@ -1933,6 +1933,11 @@ async function checkRowTools(page, check) {
   await fixtureCall(page, "reset");
   await dismissToasts(page);
   await playFirstRow(page);
+  // The Play clears its pending state once its history and queue updates land.
+  const settled = await waitFor(
+    page,
+    `!document.querySelector('.library-detail-actions button[aria-busy="true"]')`,
+  );
   const opened = await showDrawerRows(page, 5);
   await page.send("Input.dispatchMouseEvent", {
     type: "mouseMoved",
@@ -1975,13 +1980,14 @@ async function checkRowTools(page, check) {
   );
   check(
     "a queue row keeps its title wide and shows its tools on hover and focus",
-    opened &&
+    settled &&
+      opened &&
       titleWidth >= 180 &&
       idle === "0" &&
       hovered === "1" &&
       tabbed === "1" &&
       onTool,
-    { titleWidth, idle, hovered, tabbed, onTool },
+    { settled, titleWidth, idle, hovered, tabbed, onTool },
   );
   await page.evaluate("document.activeElement?.blur(); return true;");
 

@@ -3984,7 +3984,7 @@ async function browseViews(page, check) {
     );
     const opened = await waitFor(
       page,
-      `location.hash.startsWith("#/album/chart-album-1")`,
+      `location.hash.startsWith("#/album/chart-album-1") && Boolean(document.querySelector('.content-area[data-route="album"]'))`,
       8000,
     );
     await page.evaluate("history.back(); return true;");

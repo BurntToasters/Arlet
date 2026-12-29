@@ -7,6 +7,8 @@ import type { HashRouter } from "../routing/router.ts";
 const positions = new Map<string, number>();
 // The control each entry was left from, described well enough to find it again.
 const marks = new Map<string, Mark>();
+// The active element when each entry committed, so a focus made after it wins.
+const commits = new Map<string, Element | null>();
 const MAX_ENTRIES = 50;
 /** Longest wait for late content to grow to the saved position. */
 const RESTORE_LIMIT_MS = 8000;
@@ -97,6 +99,17 @@ export function returnFocus(
     const node = found[mark.index] ?? found[0];
     return node?.matches(":disabled") ? undefined : node;
   };
+  const active = document.activeElement;
+  const committed = commits.get(entry);
+  if (
+    active instanceof HTMLElement &&
+    committed !== undefined &&
+    committed !== active &&
+    root.contains(active) &&
+    active.matches(CONTROLS)
+  ) {
+    return () => undefined;
+  }
   const known = find();
   // The scroll position belongs to usePageScroll.
   (known ?? heading())?.focus({ preventScroll: true });
@@ -235,6 +248,7 @@ export function usePageScroll(
     const scroller = scrollerOf(root);
     const previous = shown.current;
     if (!scroller) return;
+    remember(commits, entry, document.activeElement);
     shown.current = { entry, page };
     cancelRestore.current?.();
     // A replaced entry holds another page now, so its old position is stale.

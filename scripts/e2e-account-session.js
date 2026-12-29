@@ -613,11 +613,17 @@ async function freshSignIn(page, check, dataDir) {
  */
 async function recentSearchesAfterRestart(page, check) {
   await saveRecentSearch(page);
+  // Restart on Search with no typed query, so only the saved terms show.
+  await openHash(
+    page,
+    "#/search",
+    `location.hash === "#/search" && document.querySelector('.search-form input[role="combobox"]')?.value === ""`,
+  );
   const restarted = await reloadWithFixtureOptions(page, {});
   await openHash(
     page,
     "#/search",
-    `Boolean(document.querySelector('.search-form input[role="combobox"]'))`,
+    `location.hash === "#/search" && document.querySelector('.search-form input[role="combobox"]')?.value === ""`,
   );
   const boxEmpty = await page.evaluate(
     `return document.querySelector('.search-form input[role="combobox"]')?.value === "";`,
